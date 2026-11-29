@@ -231,6 +231,19 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 		ips, err = a.scanIPsExcludingBlacklist(ctx, job.CIDRs)
 	}
 	if err != nil {
+		if job.Input.Source == "asn_region" && err.Error() == "请选择至少一个网段" {
+			// Every address in this ASN chunk is already excluded by the IP
+			// blacklist or a /24 dead-prefix marker. That is a completed sweep,
+			// not an interrupted task.
+			finished := time.Now().UTC()
+			job.Status, job.Error = "completed", ""
+			job.Total, job.Completed, job.Success = 0, 0, 0
+			job.Results = []scanResult{}
+			job.FinishedAt = &finished
+			_ = a.persistScan(ctx, &job)
+			log.Printf("ASN 地区分片已被黑名单完整排除 job=%s ranges=%v", job.ID, job.CIDRs)
+			return nil
+		}
 		job.Status = "interrupted"
 		job.Error = err.Error()
 		_ = a.persistScan(ctx, &job)
