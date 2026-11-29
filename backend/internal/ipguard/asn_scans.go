@@ -226,22 +226,22 @@ func (a *app) replaceASNRegionChunks(ctx context.Context, asnID string, cidrs, c
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	if len(cidrs) == 0 {
-		if _, err = tx.Exec(ctx, `DELETE FROM asn_region_scan_chunks WHERE asn_id=$1`, asnID); err != nil {
+		if _, err = tx.Exec(ctx, `DELETE FROM asn_region_scan_chunks WHERE asn_id=$1::uuid`, asnID); err != nil {
 			return err
 		}
 	} else {
 		if _, err = tx.Exec(ctx, `DELETE FROM asn_region_scan_chunks
- WHERE asn_id=$1 AND NOT (cidr = ANY($2::cidr[]))`, asnID, cidrs); err != nil {
+ WHERE asn_id=$1::uuid AND NOT (cidr = ANY($2::cidr[]))`, asnID, cidrs); err != nil {
 			return err
 		}
 		if _, err = tx.Exec(ctx, `INSERT INTO asn_region_scan_chunks(asn_id,cidr,country)
- SELECT $1,c::cidr,cc FROM unnest($2::text[],$3::text[]) AS u(c,cc)
+ SELECT $1::uuid,c::cidr,cc FROM unnest($2::text[],$3::text[]) AS u(c,cc)
  ON CONFLICT(asn_id,cidr) DO UPDATE SET country=EXCLUDED.country`, asnID, cidrs, countries); err != nil {
 			return err
 		}
 	}
 	if _, err = tx.Exec(ctx, `INSERT INTO asn_region_scan_state(asn_id,source_hash,updated_at)
- VALUES($1,$2,now()) ON CONFLICT(asn_id) DO UPDATE SET source_hash=EXCLUDED.source_hash,updated_at=now()`, asnID, hash); err != nil {
+ VALUES($1::uuid,$2,now()) ON CONFLICT(asn_id) DO UPDATE SET source_hash=EXCLUDED.source_hash,updated_at=now()`, asnID, hash); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -321,7 +321,7 @@ func (a *app) launchNextASNRegionScan(ctx context.Context) error {
 
 	var cidr, country string
 	err = a.db.QueryRow(ctx, `SELECT cidr::text,country FROM asn_region_scan_chunks
- WHERE asn_id=$1 AND country=ANY($2::text[])
+ WHERE asn_id=$1::uuid AND country=ANY($2::text[])
  ORDER BY last_scan_at NULLS FIRST,cidr LIMIT 1`, asnID, countries).Scan(&cidr, &country)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
@@ -373,7 +373,7 @@ func (a *app) launchNextASNRegionScan(ctx context.Context) error {
 		return err
 	}
 	if _, err = a.db.Exec(ctx, `UPDATE asn_region_scan_chunks
- SET last_scan_at=now(),last_job_id=$2 WHERE asn_id=$1 AND cidr=$3::cidr`, asnID, job.ID, cidr); err != nil {
+ SET last_scan_at=now(),last_job_id=$2 WHERE asn_id=$1::uuid AND cidr=$3::cidr`, asnID, job.ID, cidr); err != nil {
 		log.Printf("更新 ASN 地区分片进度失败 asn=%d cidr=%s job=%s: %v", asnNumber, cidr, job.ID, err)
 	}
 	log.Printf("已排队 ASN 地区测试 asn=AS%d country=%s cidr=%s total=%d job=%s", asnNumber, country, cidr, job.Total, job.ID)
