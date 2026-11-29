@@ -224,16 +224,27 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 	if job.Input.PingFirst && len(ips) > 0 {
 		checked := len(ips)
 		passed, pingErr := pingFilterIPs(ctx, ips, asnPingTimeout, job.Input.Concurrency)
-		switch {
-		case pingErr != nil:
+		if pingErr != nil {
 			log.Printf("ASN 地区 Ping 预筛不可用，直接测连通性 job=%s error=%q", job.ID, pingErr)
-		case len(passed) == 0:
-			// 目标网络可能整体屏蔽 ICMP，不能让一次全零预筛把所有地址都跳过。
-			log.Printf("ASN 地区 Ping 预筛无响应，回退直接测连通性 job=%s checked=%d", job.ID, checked)
-		default:
+		} else if ctx.Err() != nil {
+			job.Status = "interrupted"
+			job.Error = scanRoundInterruptedMessage()
+			_ = a.persistScan(ctx, &job)
+			return ctx.Err()
+		} else {
 			job.Input.PingChecked = checked
 			job.Input.PingPassed = len(passed)
-			log.Printf("ASN 地区 Ping 预筛 job=%s checked=%d passed=%d skipped=%d", job.ID, checked, len(passed), checked-len(passed))
+			deadBlocks := pingDeadPrefixStats(ips, passed)
+			if len(deadBlocks) > 0 {
+				if err := a.markPingDeadPrefixes(ctx, job.Protocol, deadBlocks); err != nil {
+					log.Printf("标记 Ping 无响应 /24 失败 job=%s blocks=%d error=%q", job.ID, len(deadBlocks), err)
+				} else {
+					log.Printf("Ping 无响应 /24 已加入段级黑名单 job=%s blocks=%d retry_days=%d", job.ID, len(deadBlocks), int(deadPrefixRetry/(24*time.Hour)))
+				}
+			}
+			log.Printf("ASN 地区 Ping 预筛 job=%s checked=%d passed=%d skipped=%d dead_blocks=%d", job.ID, checked, len(passed), checked-len(passed), len(deadBlocks))
+			// 整批没有任何 ping 响应时，不再启动昂贵的代理探测；完整 /24
+			// 已写入段级黑名单，后续批次会通过 activeDeadPrefixes 跳过。
 			ips = passed
 		}
 	}

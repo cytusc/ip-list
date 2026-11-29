@@ -75,9 +75,11 @@ ALTER TABLE node_ip_pool SET (
   autovacuum_vacuum_threshold=1000,
   autovacuum_analyze_scale_factor=0.05
 );
--- A /24 is marked dead only after every address in it was tested in one round
--- while at least one other address succeeded. Active dead prefixes are skipped
--- by later scans and become eligible for a retry after seven days.
+-- A /24 is marked dead after a complete ping prefilter gets no response from
+-- any of its 256 addresses, or after every address in it was tested by a
+-- connectivity round while at least one other address succeeded. Active dead
+-- prefixes are skipped by later scans and become eligible for a retry after
+-- seven days.
 CREATE TABLE IF NOT EXISTS dead_prefixes (
  cidr cidr PRIMARY KEY CHECK (family(cidr::inet)=4 AND masklen(cidr)=24),
  protocol varchar(32) NOT NULL DEFAULT '',

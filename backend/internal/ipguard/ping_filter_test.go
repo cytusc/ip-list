@@ -17,6 +17,27 @@ func (f fakePingResponder) ping(_ context.Context, ip netip.Addr, _ time.Duratio
 
 func (fakePingResponder) close() error { return nil }
 
+func TestPingDeadPrefixStats(t *testing.T) {
+	var allA, allB, partial []netip.Addr
+	for i := 0; i < 256; i++ {
+		allA = append(allA, netip.AddrFrom4([4]byte{192, 0, 2, byte(i)}))
+		allB = append(allB, netip.AddrFrom4([4]byte{198, 51, 100, byte(i)}))
+	}
+	partial = append(partial, allA[:255]...)
+	if got := pingDeadPrefixStats(append(allA, allB...), []netip.Addr{allA[0], allB[0]}); len(got) != 0 {
+		t.Fatalf("blocks with a response must not be dead: %v", got)
+	}
+	if got := pingDeadPrefixStats(allA, nil); len(got) != 1 || got[0] != "192.0.2.0/24" {
+		t.Fatalf("complete unanswered block not marked: %v", got)
+	}
+	if got := pingDeadPrefixStats(partial, nil); len(got) != 0 {
+		t.Fatalf("partial block must not be marked: %v", got)
+	}
+	if got := pingDeadPrefixStats(append(allA, allB...), []netip.Addr{allB[0]}); len(got) != 1 || got[0] != "192.0.2.0/24" {
+		t.Fatalf("only unanswered block should be dead: %v", got)
+	}
+}
+
 func TestFilterPingResponses(t *testing.T) {
 	ips := []netip.Addr{
 		netip.MustParseAddr("192.0.2.1"),

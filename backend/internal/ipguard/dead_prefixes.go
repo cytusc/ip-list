@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net/netip"
+	"sort"
 	"time"
 )
 
@@ -11,6 +12,60 @@ const (
 	deadPrefixBits  = 24
 	deadPrefixRetry = 7 * 24 * time.Hour
 )
+
+const deadPrefixUpsertSQL = `INSERT INTO dead_prefixes(cidr,protocol,fail_count,first_failed_at,last_failed_at,retry_at,enabled,reason)
+ SELECT r.cidr::cidr,$2::varchar(32),1,$3::timestamptz,$3::timestamptz,$3::timestamptz + ($4::int * interval '1 day'),true,$5::varchar(200)
+ FROM unnest($1::text[]) AS r(cidr)
+ ON CONFLICT(cidr) DO UPDATE SET
+   protocol=excluded.protocol,
+   fail_count=dead_prefixes.fail_count+1,
+   last_failed_at=excluded.last_failed_at,
+   retry_at=excluded.retry_at,
+   enabled=true,
+   reason=excluded.reason`
+
+// pingDeadPrefixStats returns full /24 blocks whose every address was included
+// in this ping batch and none of them answered. A partial block is ignored so
+// blacklist exclusions or chunk edges can never mark a whole range dead.
+func pingDeadPrefixStats(ips, passed []netip.Addr) []string {
+	if len(ips) == 0 {
+		return nil
+	}
+	total := make(map[netip.Prefix]int)
+	answered := make(map[netip.Prefix]int)
+	for _, ip := range ips {
+		if !ip.Is4() {
+			continue
+		}
+		total[netip.PrefixFrom(ip, deadPrefixBits).Masked()]++
+	}
+	for _, ip := range passed {
+		if !ip.Is4() {
+			continue
+		}
+		answered[netip.PrefixFrom(ip, deadPrefixBits).Masked()]++
+	}
+	dead := make([]string, 0, len(total))
+	for block, count := range total {
+		if count == 1<<(32-deadPrefixBits) && answered[block] == 0 {
+			dead = append(dead, block.String())
+		}
+	}
+	sort.Strings(dead)
+	return dead
+}
+
+// markPingDeadPrefixes records /24 blocks that failed the ping prefilter. It is
+// deliberately best-effort: a database problem must not stop the remaining
+// connectivity scan.
+func (a *app) markPingDeadPrefixes(ctx context.Context, protocol string, blocks []string) error {
+	if len(blocks) == 0 {
+		return nil
+	}
+	_, err := a.db.Exec(ctx, deadPrefixUpsertSQL, blocks, protocol, time.Now().UTC(),
+		int(deadPrefixRetry/(24*time.Hour)), "整段 /24 Ping 无响应")
+	return err
+}
 
 // deadPrefixStats returns /24 blocks that failed every tested address and
 // blocks that had at least one success. A block is only considered when all
@@ -77,17 +132,8 @@ func (a *app) markDeadPrefixes(ctx context.Context, job scanJob) error {
 		}
 	}
 	if len(dead) > 0 {
-		if _, err = tx.Exec(ctx, `INSERT INTO dead_prefixes(cidr,protocol,fail_count,first_failed_at,last_failed_at,retry_at,enabled,reason)
- SELECT r.cidr::cidr,$2::varchar(32),1,$3::timestamptz,$3::timestamptz,$3::timestamptz + ($4::int * interval '1 day'),true,'整段 /24 连通失败'
- FROM unnest($1::text[]) AS r(cidr)
- ON CONFLICT(cidr) DO UPDATE SET
-   protocol=excluded.protocol,
-   fail_count=dead_prefixes.fail_count+1,
-   last_failed_at=excluded.last_failed_at,
-   retry_at=excluded.retry_at,
-   enabled=true,
-   reason=excluded.reason`,
-			dead, job.Protocol, finished, int(deadPrefixRetry/(24*time.Hour))); err != nil {
+		if _, err = tx.Exec(ctx, deadPrefixUpsertSQL, dead, job.Protocol, finished,
+			int(deadPrefixRetry/(24*time.Hour)), "整段 /24 连通失败"); err != nil {
 			return err
 		}
 	}
