@@ -118,9 +118,9 @@ export function ASNConfigDialog({
     setError("");
     if (!canSave) return;
     setSaving(true);
-    const countries = Array.from(selected).map((country) =>
-      country === "__unknown__" ? "" : country,
-    );
+    const countries = Array.from(
+      new Set(selectedRegions.map((region) => region.country)),
+    ).map((country) => country || "");
     saveASNConfig(asn.id, countries)
       .then((result) => {
         if (!result.ok) {
