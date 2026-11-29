@@ -155,6 +155,10 @@ struct RangeGeo {
 // Parsing helpers
 // ---------------------------------------------------------------------------
 
+pub(crate) fn normalize_v4_prefix(raw: &str) -> Option<String> {
+    parse_v4_prefix(raw).map(|prefix| prefix.text)
+}
+
 fn parse_v4_prefix(raw: &str) -> Option<V4Prefix> {
     let (ip, bits) = raw.trim().split_once('/')?;
     let bits: u8 = bits.parse().ok()?;
@@ -928,7 +932,23 @@ async fn asn_detail(
             })
         })
         .collect();
-    Json(json!({"asn": asn, "regions": regions})).into_response()
+    let dead_prefix_count: i64 = client
+        .query_one(
+            "SELECT count(*) FROM dead_prefixes d \
+             WHERE d.enabled AND d.retry_at>now() \
+             AND EXISTS(SELECT 1 FROM asn_prefixes p \
+                        WHERE p.asn_id=$1::text::uuid AND d.cidr <<= p.prefix)",
+            &[&id],
+        )
+        .await
+        .map(|row| row.get(0))
+        .unwrap_or(0);
+    Json(json!({
+        "asn": asn,
+        "regions": regions,
+        "dead_prefix_count": dead_prefix_count
+    }))
+    .into_response()
 }
 
 async fn create_asn(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
@@ -1160,8 +1180,13 @@ mod tests {
         let prefix = parse_v4_prefix("154.17.232.9/24").unwrap();
         assert_eq!(prefix.text, "154.17.232.0/24");
         assert_eq!(prefix.last, u32::from(Ipv4Addr::new(154, 17, 232, 255)));
-        assert!(parse_v4_prefix("2403:18c0::/32").is_none());
-        assert!(parse_v4_prefix("154.17.232.0/33").is_none());
+        assert_eq!(
+            normalize_v4_prefix(" 43.133.128.7/19 "),
+            Some("43.133.128.0/19".to_string())
+        );
+        assert!(normalize_v4_prefix("2403:18c0::/32").is_none());
+        assert!(normalize_v4_prefix("154.17.232.0/33").is_none());
+        assert!(normalize_v4_prefix("not-a-cidr").is_none());
     }
 
     #[test]

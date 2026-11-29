@@ -15,6 +15,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Settings2,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -43,6 +44,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { ASNForm } from "@/components/asn-form";
+import { ASNConfigDialog } from "@/components/asn-config";
 import { ListPagination } from "@/components/list-pagination";
 import { usePagedList } from "@/components/use-paged-list";
 import type { PageResult } from "@/lib/pagination";
@@ -62,6 +64,7 @@ export function ASNManager({ initial }: { initial: PageResult<ASNRecord> }) {
   const page = data as ASNPage;
   const items = data.items;
   const [editor, setEditor] = useState<{ item: ASNRecord | null } | null>(null);
+  const [configuring, setConfiguring] = useState<ASNRecord | null>(null);
   const [deleting, setDeleting] = useState<ASNRecord | null>(null);
   const [deleteError, setDeleteError] = useState("");
   const [syncing, setSyncing] = useState("");
@@ -121,7 +124,7 @@ export function ASNManager({ initial }: { initial: PageResult<ASNRecord> }) {
           <h1 className="text-[26px] font-semibold tracking-tight">ASN 管理</h1>
           <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
             添加 ASN 后自动拉取 RIPEstat 的 ASN 概况与宣告前缀，仅保留 IPv4，并按 IP
-            归属地区拆分网段，便于按地区查看和复制。
+            归属地区拆分网段；点击“配置”可直接对所选地区发起连通性测试。
           </p>
         </div>
         <Button onClick={() => setEditor({ item: null })} className="h-10">
@@ -174,7 +177,7 @@ export function ASNManager({ initial }: { initial: PageResult<ASNRecord> }) {
             </Badge>
           </div>
           <p className="text-xs text-muted-foreground">
-            详情按地区拆分网段；列表可手动重新同步
+            详情按地区拆分网段；配置可直接选择地区发起连通性测试
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
@@ -279,6 +282,22 @@ export function ASNManager({ initial }: { initial: PageResult<ASNRecord> }) {
                 <TableCell className="pr-5 text-right">
                   <div className="flex justify-end gap-1">
                     <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-8 gap-1.5 px-2.5"
+                      aria-label={`配置 AS${item.asn_number} 地区测试`}
+                      title={
+                        item.prefix_count
+                          ? "配置地区连通性测试"
+                          : "暂无可测试的地区前缀，请先同步"
+                      }
+                      disabled={!item.prefix_count}
+                      onClick={() => setConfiguring(item)}
+                    >
+                      <Settings2 className="size-3.5" />
+                      配置
+                    </Button>
+                    <Button
                       variant="ghost"
                       size="icon"
                       aria-label={`查看 AS${item.asn_number} 详情`}
@@ -380,6 +399,16 @@ export function ASNManager({ initial }: { initial: PageResult<ASNRecord> }) {
           onSaved={() => {
             if (!editor.item) setPage(1);
             refresh();
+          }}
+        />
+      )}
+
+      {configuring && (
+        <ASNConfigDialog
+          asn={configuring}
+          open
+          onOpenChange={(open) => {
+            if (!open) setConfiguring(null);
           }}
         />
       )}

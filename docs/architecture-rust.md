@@ -39,7 +39,7 @@ Rust `backend/rust/control/src/rest.rs` 已原生接管：
 - CF：检测目标 CRUD、共用池、扫描进度、启动/取消、按目标启动。
 - 探针：CRUD、密钥轮换、部署配置、历史查询、`/api/probe-agent/targets|results|heartbeat`；AES-256-GCM 保存凭据，Bearer 只比对 SHA-256 哈希。
 - DNS：配置读写、记录/候选/历史读取、计划入队；华为云凭据仅由 Go worker 在同步阶段读取。
-- 扫描：生成 job JSON、Redis 进度/锁、`engine_jobs(kind='node_scan'|'cf_scan')` 入队；扫描记录与详情查询。
+- 扫描：生成 job JSON、Redis 进度/锁、`engine_jobs(kind='node_scan'|'cf_scan')` 入队；扫描记录与详情查询。`POST /scans` 同时支持 `network_ids`（网段 ID）和 `cidrs`（ASN 地区测试的 IPv4 CIDR 列表），后者只允许单次检测。节点扫描会跳过 `dead_prefixes` 中仍处于冷却期的 `/24`；完整 `/24` 全失败且本轮存在成功地址时自动标记，7 天后复测。
 
 Go worker 只保留 mihomo 相关动作：
 
@@ -126,7 +126,7 @@ Rust SQL 覆盖节点、网段、证书异常、可用 IP、归属地、DNS、�
 
 归属来自 `/12` 块 `43.128.0.0/12` 的 MaxMind 数据；`43.133.128.0/19` 与其 `/20` 子段重叠，地址总数按并集去重，`unique_address_count` 单测覆盖该组数据。
 
-ASN 数据表 `asns`、`asn_prefixes`、`ip_block_locations` 由 `npm run db:init` 创建；首次添加或同步会访问 RIPEstat，需确保控制面可出网。
+ASN 数据表 `asns`、`asn_prefixes`、`ip_block_locations`，以及扫描优化表 `dead_prefixes`，由 `npm run db:init` 创建；首次添加或同步会访问 RIPEstat，需确保控制面可出网。
 
 ## 部署前必须配置
 

@@ -5,7 +5,7 @@
 //! left with mihomo scans and external network execution.
 
 use super::*;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
@@ -2469,12 +2469,47 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
         .and_then(Value::as_array)
         .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
         .unwrap_or_default();
-    if !valid_uuid(node_id) || networks.is_empty() || networks.len() > 64 || networks.iter().any(|id| !valid_uuid(id)) {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, "请选择节点和 1–64 个网段");
+    let raw_cidrs = input
+        .get("cidrs")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let cidr_mode = !raw_cidrs.is_empty();
+    if cidr_mode {
+        if !networks.is_empty() {
+            return error(StatusCode::UNPROCESSABLE_ENTITY, "网段与地区 CIDR 只能选择一种检测方式");
+        }
+        if raw_cidrs.len() > 1024 {
+            return error(StatusCode::UNPROCESSABLE_ENTITY, "单次最多选择 1024 个地区网段");
+        }
+    } else if !valid_uuid(node_id) || networks.is_empty() || networks.len() > 64 || networks.iter().any(|id| !valid_uuid(id)) {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "请选择节点和 1–64 个网段，或 1–1024 个地区网段");
+    }
+    if cidr_mode && !valid_uuid(node_id) {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "请选择检测节点");
+    }
+    let mut unique_cidrs = BTreeSet::new();
+    if cidr_mode {
+        for raw in &raw_cidrs {
+            match crate::asn::normalize_v4_prefix(raw) {
+                Some(prefix) => {
+                    unique_cidrs.insert(prefix);
+                }
+                None => {
+                    return error(StatusCode::UNPROCESSABLE_ENTITY, "地区网段格式无效，仅支持 IPv4 CIDR");
+                }
+            }
+        }
+        if unique_cidrs.is_empty() {
+            return error(StatusCode::UNPROCESSABLE_ENTITY, "请选择至少一个地区网段");
+        }
     }
     let incremental = input.get("incremental").and_then(Value::as_bool).unwrap_or(false);
     let interval = input.get("interval_minutes").and_then(Value::as_i64).unwrap_or(0);
     let full_every = input.get("full_every").and_then(Value::as_i64).unwrap_or(0);
+    if cidr_mode && interval != 0 {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "ASN 地区测试仅支持单次检测");
+    }
     if incremental && interval != 0 {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "增量检测请使用单次检测；自动巡检请使用全量检测");
     }
@@ -2525,19 +2560,24 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
     if protocol.is_empty() {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "连通性检测仅使用 gRPC 节点，结果供所有协议共用");
     }
-    let cidrs = client
-        .query(
-            "SELECT cidr::text FROM networks WHERE id=ANY($1::text[]::uuid[]) AND enabled AND NOT EXISTS(SELECT 1 FROM protocol_networks p WHERE p.network_id=networks.id AND p.cidr=networks.cidr AND p.protocol=$2) ORDER BY cidr",
-            &[&networks, &protocol],
-        )
-        .await;
-    let cidrs: Vec<String> = match cidrs {
-        Ok(rows) => rows.iter().map(|row| row.get(0)).collect(),
-        Err(err) => return db_failure(err),
+    let cidrs: Vec<String> = if cidr_mode {
+        unique_cidrs.into_iter().collect()
+    } else {
+        let cidrs = client
+            .query(
+                "SELECT cidr::text FROM networks WHERE id=ANY($1::text[]::uuid[]) AND enabled AND NOT EXISTS(SELECT 1 FROM protocol_networks p WHERE p.network_id=networks.id AND p.cidr=networks.cidr AND p.protocol=$2) ORDER BY cidr",
+                &[&networks, &protocol],
+            )
+            .await;
+        let cidrs: Vec<String> = match cidrs {
+            Ok(rows) => rows.iter().map(|row| row.get(0)).collect(),
+            Err(err) => return db_failure(err),
+        };
+        if cidrs.is_empty() {
+            return error(StatusCode::UNPROCESSABLE_ENTITY, "所选网段在当前协议池中均已禁用或删除，请恢复网段后重试");
+        }
+        cidrs
     };
-    if cidrs.is_empty() {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, "所选网段在当前协议池中均已禁用或删除，请恢复网段后重试");
-    }
     let mut connection = match redis_connection(&state).await {
         Ok(value) => value,
         Err(response) => return response,
@@ -2562,18 +2602,22 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
         return error(StatusCode::CONFLICT, "已有测试正在运行，请等待完成或停止当前任务");
     }
     let started_at = chrono::Utc::now();
+    let mut scan_input = json!({
+        "incremental": incremental,
+        "node_id": node_id,
+        "network_ids": networks,
+        "url": url,
+        "timeout_ms": timeout,
+        "concurrency": concurrency,
+        "interval_minutes": interval,
+        "full_every": full_every,
+    });
+    if cidr_mode {
+        scan_input["cidrs"] = json!(&cidrs);
+    }
     let job = json!({
         "id": id,
-        "input": {
-            "incremental": incremental,
-            "node_id": node_id,
-            "network_ids": networks,
-            "url": url,
-            "timeout_ms": timeout,
-            "concurrency": concurrency,
-            "interval_minutes": interval,
-            "full_every": full_every,
-        },
+        "input": scan_input,
         "protocol": protocol,
         "round": 1,
         "scope": if incremental { "incremental" } else { "full" },

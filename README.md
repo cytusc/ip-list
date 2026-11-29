@@ -2,7 +2,7 @@
 
 基于 **Next.js + shadcn/ui、Go、PostgreSQL、Redis** 的 IP 过滤配置管理系统。
 
-目前实现管理员登录/退出、节点增删改查、网段增删改查、ASN 管理与地区拆分、搜索和状态筛选。网段支持 IPv4/IPv6 CIDR、启停、ASN 和服务商信息。网段独立维护，节点测试和 CF 检测复用同一网段池，运行任务时选择对应网段。
+目前实现管理员登录/退出、节点增删改查、网段增删改查、ASN 管理与地区拆分、搜索和状态筛选。网段支持 IPv4/IPv6 CIDR、启停、ASN 和服务商信息。网段独立维护，节点测试和 CF 检测复用同一网段池；ASN 管理支持按所选地区直接发起节点连通性测试，无需先写入网段配置。
 
 已接入 mihomo v1.19.33 内核，用于批量筛选可用于代理节点的 IP。尚未实现规则下发或流量过滤，节点启用状态不表示在线状态。
 
@@ -107,7 +107,7 @@ Mihomo gRPC 探测使用 `ip-list/1.0` User-Agent：2026-11-17 实测内核默�
 - 巡检配置和进度快照持久化到 PostgreSQL，离开页面继续运行，服务重启后自动恢复。原样本已删除或停用时，恢复过程选用其他已启用 gRPC 节点。显式停止会关闭该池的自动恢复。
 - 页面显示轮次、范围、下轮时间及首次可用 / 恢复 / 失效变化。所有网段被禁用后等待恢复，仍可停止巡检。
 
-`POST /scans` 的 `interval_minutes` 为 0 时单次检测，否则范围 1–1440；`full_every` 范围 1–288。`GET /scans/latest?protocol=grpc` 获取对应池的最新任务，`GET /scan-records` 返回按轮次倒序的检测记录与仍在进行（或等待下一轮）的任务，`GET /scan-records/{id}` 返回单轮记录及该轮结果。`DELETE /protocol-networks/{id}?protocol=grpc` 恢复该池中的网段。升级后运行 `npm run db:init` 并重启 API：迁移会将历史 gRPC 结果按 IP 合并为最新状态，将自动队列收敛为一个 gRPC 队列，保留最近的 gRPC 巡检并停用其他协议巡检。历史检测记录保留，旧的非 gRPC 结果不再作为可用性依据。
+`POST /scans` 的 `interval_minutes` 为 0 时单次检测，否则范围 1–1440；`full_every` 范围 1–288。请求可使用 `network_ids`（最多 64 个网段），或直接传入 ASN 地区测试的 `cidrs`（最多 1024 个 IPv4 CIDR，仅支持单次检测）。`GET /scans/latest?protocol=grpc` 获取对应池的最新任务，`GET /scan-records` 返回按轮次倒序的检测记录与仍在进行（或等待下一轮）的任务，`GET /scan-records/{id}` 返回单轮记录及该轮结果。`DELETE /protocol-networks/{id}?protocol=grpc` 恢复该池中的网段。升级后运行 `npm run db:init` 并重启 API：迁移会将历史 gRPC 结果按 IP 合并为最新状态，将自动队列收敛为一个 gRPC 队列，保留最近的 gRPC 巡检并停用其他协议巡检。历史检测记录保留，旧的非 gRPC 结果不再作为可用性依据。
 
 ## ASN 管理
 
@@ -116,6 +116,10 @@ Mihomo gRPC 探测使用 `ip-list/1.0` User-Agent：2026-11-17 实测内核默�
 详情页显示 ASN 概况、IPv4 前缀数、地址总数和地区数量，并按地区卡片列出对应的 IPv4 网段和城市，可复制单个网段、单个地区或全部网段。添加是同步完成的：首次同步通常需要几秒，前缀较多的 ASN 可能十几秒；失败会保留 ASN 记录并显示原因，可稍后点击同步重试。
 
 地区来自 MaxMind 的网段级归属，仅保留 IPv4；一个网段可能跨多个国家或城市，卡片展示覆盖地址最多的地区，不代表单个 IP 的精确归属。地址总数按去重后的容量统计，父子网段重叠不会重复计数。升级后执行 `npm run db:init` 创建 `asns`、`asn_prefixes` 和 `ip_block_locations` 表，并重新构建 `control` 与前端。
+
+列表和详情提供「配置」入口：勾选 ASN 内的国家/地区，选择 gRPC 样本节点、检测网址、超时/并发和增量/全量后，直接以所选地区前缀作为 `cidrs` 发起连通性检测，不写入 `networks` 表。单次最多 1024 个地区网段；全量检测仍受单个网段 4096 个地址限制。左侧导航已由 ASN 管理取代「网段配置」；`/networks` 保留为兼容入口，供 CF 和手工网段维护使用。
+
+检测完成后，如果某个 `/24` 的 256 个地址在本轮全部失败，且本轮其他地址至少有一个成功，系统会将该 `/24` 写入 `dead_prefixes` 并暂时跳过，避免在明显不可用的段上重复消耗检测时间。失效块默认 7 天后自动复测；复测出现成功地址会立即恢复，仍然全失败则继续延期。部分检测、被黑名单排除的地址不足 256 个，或整轮没有任何成功地址时不会标记，以免把节点整体故障误判为网段失效。
 
 ## 本地启动
 
@@ -176,7 +180,7 @@ Rust 控制面默认 `127.0.0.1:8088`（生产 drop-in 设为 3000），Go worke
 | GET / PUT / DELETE | `/asns/{id}` | ASN 详情 / 编辑 / 删除   |
 | POST         | `/asns/{id}/sync` | 重新获取 ASN 概况与 IPv4 网段 |
 | POST         | `/nodes/import` | 批量导入 VLESS 链接 |
-| POST         | `/scans` | 开始批量测试 |
+| POST         | `/scans` | 开始批量测试（`network_ids` 或 ASN 地区 `cidrs`） |
 | GET          | `/scans/latest` | 最近一次任务 |
 | GET          | `/scans/{id}` | 进度与结果 |
 | POST         | `/scans/{id}/cancel` | 停止测试 |

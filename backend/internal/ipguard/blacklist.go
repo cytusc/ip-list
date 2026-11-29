@@ -143,7 +143,8 @@ func (a *app) scanIPsExcludingBlacklist(ctx context.Context, cidrs []string) ([]
 	if err != nil {
 		return nil, err
 	}
-	total, targets, err := scanTargetsExcluding(cidrs, blocked)
+	dead := a.activeDeadPrefixes(ctx, cidrs)
+	total, targets, err := scanTargetsExcludingBlocks(cidrs, blocked, dead)
 	if err != nil {
 		return nil, err
 	}

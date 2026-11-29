@@ -4,6 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
+  Ban,
   CircleAlert,
   CircleCheck,
   Copy,
@@ -14,6 +15,7 @@ import {
   MapPin,
   Network,
   RefreshCw,
+  Settings2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
@@ -25,6 +27,7 @@ import {
   formatNumber,
 } from "@/lib/format";
 import { countryFlag, countryName } from "@/components/ip-location";
+import { ASNConfigDialog } from "@/components/asn-config";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 
@@ -41,6 +44,7 @@ async function copyText(text: string, message: string) {
 export function ASNDetailView({ initial }: { initial: ASNDetail }) {
   const [detail, setDetail] = useState(initial);
   const [syncing, setSyncing] = useState(false);
+  const [config, setConfig] = useState<{ countries: string[] } | null>(null);
   const asn = detail.asn;
 
   async function handleSync() {
@@ -109,6 +113,16 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
               <Badge variant="secondary" className="rounded-md font-normal">
                 仅 IPv4
               </Badge>
+              {!!detail.dead_prefix_count && (
+                <Badge
+                  variant="outline"
+                  className="gap-1 rounded-md border-amber-200 bg-amber-50 font-normal text-amber-700"
+                  title="整段 /24 全部失败后自动跳过，7 天后复测"
+                >
+                  <Ban className="size-3" />
+                  自动跳过 {formatNumber(detail.dead_prefix_count)} 个失效 /24
+                </Badge>
+              )}
               {asn.last_error && (
                 <Badge className="gap-1 rounded-md border-0 bg-red-50 font-normal text-red-700">
                   <CircleAlert className="size-3" />
@@ -132,6 +146,15 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
             )}
           </div>
           <div className="flex flex-wrap gap-2">
+            <Button
+              variant="outline"
+              className="h-9"
+              disabled={!allPrefixes.length}
+              onClick={() => setConfig({ countries: [] })}
+            >
+              <Settings2 className="size-4" />
+              配置测试
+            </Button>
             <Button
               variant="outline"
               className="h-9"
@@ -297,6 +320,22 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
                     <Button
                       variant="ghost"
                       size="icon-sm"
+                      aria-label={`配置${title}的连通性测试`}
+                      title="配置本地区连通性测试"
+                      className="shrink-0 text-slate-500"
+                      onClick={() =>
+                        setConfig({
+                          countries: [
+                            region.country || "__unknown__",
+                          ],
+                        })
+                      }
+                    >
+                      <Settings2 className="size-3.5" />
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
                       aria-label={`复制${title}的网段`}
                       title="复制本地区全部网段"
                       className="shrink-0 text-slate-500"
@@ -372,6 +411,18 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
         数据，按网段归属地区拆分；网段可能跨多个城市或国家，这里展示覆盖地址最多的地区。ASN
         概况与宣告前缀来自 RIPEstat，同步结果仅保留 IPv4；地址总数按去重后的容量统计，重叠网段不重复计数。
       </p>
+
+      {config && (
+        <ASNConfigDialog
+          asn={asn}
+          open
+          initialDetail={detail}
+          initialCountries={config.countries}
+          onOpenChange={(open) => {
+            if (!open) setConfig(null);
+          }}
+        />
+      )}
     </>
   );
 }

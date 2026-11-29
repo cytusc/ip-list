@@ -31,6 +31,11 @@ func cfScanTargets(cidrs []string) (int, iter.Seq[netip.Addr], error) {
 }
 
 func scanTargetsExcluding(cidrs, checked []string) (int, iter.Seq[netip.Addr], error) {
+	return scanTargetsExcludingBlocks(cidrs, checked, nil)
+}
+
+// scanTargetsExcludingBlocks also removes automatically invalidated /24 blocks.
+func scanTargetsExcludingBlocks(cidrs, checked, dead []string) (int, iter.Seq[netip.Addr], error) {
 	var builder netipx.IPSetBuilder
 	for _, cidr := range cidrs {
 		prefix, err := netip.ParsePrefix(cidr)
@@ -45,6 +50,13 @@ func scanTargetsExcluding(cidrs, checked []string) (int, iter.Seq[netip.Addr], e
 			return 0, nil, err
 		}
 		builder.Remove(ip)
+	}
+	for _, raw := range dead {
+		prefix, err := netip.ParsePrefix(raw)
+		if err != nil || prefix.Addr().Is4In6() {
+			return 0, nil, errors.New("失效网段无效")
+		}
+		builder.RemovePrefix(prefix.Masked())
 	}
 	set, err := builder.IPSet()
 	if err != nil {

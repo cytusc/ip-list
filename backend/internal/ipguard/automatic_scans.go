@@ -182,7 +182,11 @@ func (a *app) processAutomaticScan(ctx context.Context, protocol, leaseID string
 	if err != nil {
 		return false, err
 	}
-	total, targets, err := scanTargetsExcluding(job.CIDRs, checked)
+	var dead []string
+	if job.TargetID == "" {
+		dead = a.activeDeadPrefixes(ctx, job.CIDRs)
+	}
+	total, targets, err := scanTargetsExcludingBlocks(job.CIDRs, checked, dead)
 	if err != nil {
 		return false, err
 	}

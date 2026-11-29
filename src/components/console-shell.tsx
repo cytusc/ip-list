@@ -8,7 +8,6 @@ import {
   Server,
   Activity,
   ListChecks,
-  Network,
   LogOut,
   ChevronRight,
   Loader2,
@@ -30,7 +29,6 @@ const navigation = [
   { href: "/dns", label: "域名解析", icon: Globe },
   { href: "/latency-probes", label: "延迟探针", icon: Radio },
   { href: "/nodes", label: "节点管理", icon: Server },
-  { href: "/networks", label: "网段配置", icon: Network },
   { href: "/asns", label: "ASN 管理", icon: Globe2 },
   { href: "/blacklist", label: "IP 黑名单", icon: Ban },
 ];
@@ -96,7 +94,7 @@ export function ConsoleShell({
             访问边界，从配置开始
           </div>
           <p className="text-[11px] leading-5 text-muted-foreground">
-            集中维护节点和网段，
+            集中维护节点、ASN 和检测，
             <br />
             让每一条规则清晰可查。
           </p>

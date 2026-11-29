@@ -75,14 +75,27 @@ ALTER TABLE node_ip_pool SET (
   autovacuum_vacuum_threshold=1000,
   autovacuum_analyze_scale_factor=0.05
 );
+-- A /24 is marked dead only after every address in it was tested in one round
+-- while at least one other address succeeded. Active dead prefixes are skipped
+-- by later scans and become eligible for a retry after seven days.
+CREATE TABLE IF NOT EXISTS dead_prefixes (
+ cidr cidr PRIMARY KEY CHECK (family(cidr::inet)=4 AND masklen(cidr)=24),
+ protocol varchar(32) NOT NULL DEFAULT '',
+ fail_count integer NOT NULL DEFAULT 0,
+ first_failed_at timestamptz NOT NULL DEFAULT now(),
+ last_failed_at timestamptz NOT NULL DEFAULT now(),
+ retry_at timestamptz NOT NULL DEFAULT now() + interval '7 days',
+ enabled boolean NOT NULL DEFAULT true,
+ reason varchar(200) NOT NULL DEFAULT '整段 /24 连通失败'
+);
+CREATE INDEX IF NOT EXISTS dead_prefixes_active_idx ON dead_prefixes(retry_at) WHERE enabled;
 CREATE TABLE IF NOT EXISTS available_ip_speed_tests (
  ip inet PRIMARY KEY,
  duration_ms bigint NOT NULL DEFAULT 0,
  speed_mib_s double precision NOT NULL DEFAULT 0,
  checked_at timestamptz NOT NULL,
  success boolean NOT NULL
-);
-ALTER TABLE available_ip_speed_tests ADD COLUMN IF NOT EXISTS last_success_at timestamptz;
+);ALTER TABLE available_ip_speed_tests ADD COLUMN IF NOT EXISTS last_success_at timestamptz;
 UPDATE available_ip_speed_tests SET last_success_at=checked_at WHERE success AND last_success_at IS NULL;
 CREATE INDEX IF NOT EXISTS nodes_enabled_config_hash_idx ON nodes((md5(share_uri))) WHERE enabled;
 CREATE OR REPLACE VIEW node_grpc_samples AS

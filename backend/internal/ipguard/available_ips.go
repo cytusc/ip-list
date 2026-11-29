@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"log"
 	"net/http"
 	"time"
 )
@@ -86,6 +87,11 @@ func (a *app) saveIPResults(ctx context.Context, job scanJob) error {
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return err
+	}
+	// /24 invalidation is an optimization; if it fails, keep the valid scan
+	// results and let the next round retry the marker.
+	if err = a.markDeadPrefixes(ctx, job); err != nil {
+		log.Printf("标记失效 /24 失败 job=%s: %v", job.ID, err)
 	}
 	// The same round is kept as a record so it can be reopened from the list.
 	return a.saveScanRecord(ctx, &job, data)

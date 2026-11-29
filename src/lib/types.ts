@@ -55,7 +55,12 @@ export type ASNRegion = {
   address_count: number;
   prefixes: ASNPrefix[];
 };
-export type ASNDetail = { asn: ASNRecord; regions: ASNRegion[] };
+export type ASNDetail = {
+  asn: ASNRecord;
+  regions: ASNRegion[];
+  /** 当前被自动跳过、等待复测的 /24 数量。 */
+  dead_prefix_count?: number;
+};
 
 export type ScanResult = {
   certificate?: CertificateCheck;
@@ -69,7 +74,9 @@ export type ScanResult = {
 export type ScanInput = {
   incremental?: boolean;
   node_id: string;
-  network_ids: string[];
+  network_ids?: string[];
+  /** ASN 地区测试直接使用 CIDR 列表，无需先写入网段配置。 */
+  cidrs?: string[];
   url: string;
   timeout_ms: number;
   concurrency: number;

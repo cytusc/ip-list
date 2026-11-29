@@ -56,8 +56,8 @@ func (a *app) RunEngine(ctx context.Context) {
 		 RETURNING job_id,kind`, engineJobRunning, engineJobPending).Scan(&id, &kind)
 		if errors.Is(err, pgx.ErrNoRows) {
 			select {
-		case <-ctx.Done():
-			return
+			case <-ctx.Done():
+				return
 			case <-time.After(time.Second):
 			}
 			continue
@@ -143,7 +143,8 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 		if err == nil {
 			var total int
 			var targets iter.Seq[netip.Addr]
-			total, targets, err = scanTargetsExcluding(job.CIDRs, checked)
+			dead := a.activeDeadPrefixes(ctx, job.CIDRs)
+			total, targets, err = scanTargetsExcludingBlocks(job.CIDRs, checked, dead)
 			if err == nil {
 				ips = slices.Collect(targets)
 				job.Total = total

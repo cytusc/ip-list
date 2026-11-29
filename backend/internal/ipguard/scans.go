@@ -49,7 +49,8 @@ return redis.call('exists',unpack(KEYS,2))`
 type scanInput struct {
 	Incremental     bool     `json:"incremental"`
 	NodeID          string   `json:"node_id"`
-	NetworkIDs      []string `json:"network_ids"`
+	NetworkIDs      []string `json:"network_ids,omitempty"`
+	CIDRs           []string `json:"cidrs,omitempty"`
 	URL             string   `json:"url"`
 	Timeout         int      `json:"timeout_ms"`
 	Concurrency     int      `json:"concurrency"`
@@ -184,7 +185,8 @@ func (a *app) startScan(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			var total int
 			var targets iter.Seq[netip.Addr]
-			total, targets, err = scanTargetsExcluding(cidrs, checked)
+			dead := a.activeDeadPrefixes(r.Context(), cidrs)
+			total, targets, err = scanTargetsExcludingBlocks(cidrs, checked, dead)
 			if err == nil && total > 4096 {
 				err = errors.New("单次最多检测 4096 个新增 IP，请减少所选网段")
 			}
