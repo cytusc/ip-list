@@ -150,10 +150,10 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
               variant="outline"
               className="h-9"
               disabled={!allPrefixes.length}
-              onClick={() => setConfig({ countries: [] })}
+              onClick={() => setConfig({ countries: asn.region_countries ?? [] })}
             >
               <Settings2 className="size-4" />
-              配置测试
+              地区配置
             </Button>
             <Button
               variant="outline"
@@ -320,14 +320,19 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
                     <Button
                       variant="ghost"
                       size="icon-sm"
-                      aria-label={`配置${title}的连通性测试`}
-                      title="配置本地区连通性测试"
+                      aria-label={`配置${title}地区`}
+                      title="把本地区加入 ASN 地区配置"
                       className="shrink-0 text-slate-500"
                       onClick={() =>
                         setConfig({
-                          countries: [
-                            region.country || "__unknown__",
-                          ],
+                          countries: Array.from(
+                            new Set([
+                              ...(asn.region_countries ?? []).map(
+                                (country) => country || "__unknown__",
+                              ),
+                              region.country || "__unknown__",
+                            ]),
+                          ),
                         })
                       }
                     >
@@ -418,6 +423,12 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
           open
           initialDetail={detail}
           initialCountries={config.countries}
+          onSaved={(countries) =>
+            setDetail((current) => ({
+              ...current,
+              asn: { ...current.asn, region_countries: countries },
+            }))
+          }
           onOpenChange={(open) => {
             if (!open) setConfig(null);
           }}

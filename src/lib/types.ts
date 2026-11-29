@@ -42,6 +42,8 @@ export type ASNRecord = {
   prefix_count: number;
   address_count: number;
   region_count: number;
+  /** 已保存的 ASN 地区配置；空字符串代表未知地区。 */
+  region_countries?: string[];
   description: string;
   last_error: string;
   synced_at?: string | null;

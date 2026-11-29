@@ -250,6 +250,25 @@ export async function removeBlacklist(ip: string): Promise<ActionResult> {
     return failure(error);
   }
 }
+export async function saveASNConfig(
+  id: string,
+  countries: string[],
+): Promise<{ ok: true; countries: string[] } | { ok: false; error: string }> {
+  try {
+    const { data } = await api<{ id: string; countries: string[] }>(
+      `/asns/${encodeURIComponent(id)}/config`,
+      { method: "PUT", body: JSON.stringify({ countries }) },
+    );
+    revalidatePath("/asns");
+    return { ok: true, countries: data.countries ?? countries };
+  } catch (error) {
+    return {
+      ok: false,
+      error: error instanceof ApiError ? error.message : "地区配置保存失败，请重试",
+    };
+  }
+}
+
 export async function startScan(
   input: unknown,
 ): Promise<

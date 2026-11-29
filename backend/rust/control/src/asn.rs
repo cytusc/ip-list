@@ -46,6 +46,12 @@ struct AsnEditInput {
     description: String,
 }
 
+#[derive(Deserialize, Default)]
+struct AsnConfigInput {
+    #[serde(default)]
+    countries: Vec<String>,
+}
+
 #[derive(Deserialize)]
 struct RipeEnvelope<T> {
     #[serde(default)]
@@ -761,7 +767,7 @@ async fn load_asn_json(client: &tokio_postgres::Client, id: &str) -> Result<Opti
         .query_opt(
             "SELECT row_to_json(t)::text FROM (\
              SELECT id::text,asn_number,name,holder,registry,registry_country,registered_on,announced,\
-             prefix_count,address_count,region_count,description,last_error,synced_at,\
+             prefix_count,address_count,region_count,region_countries,description,last_error,synced_at,\
              created_at,updated_at FROM asns WHERE id=$1::text::uuid) t",
             &[&id],
         )
@@ -793,7 +799,7 @@ pub(crate) async fn asn_list_payload(client: &tokio_postgres::Client, uri: &str)
     let data_sql = format!(
         "SELECT COALESCE(json_agg(t),'[]'::json)::text FROM (\
          SELECT id::text,asn_number,name,holder,registry,registry_country,registered_on,announced,\
-         prefix_count,address_count,region_count,description,last_error,synced_at,\
+         prefix_count,address_count,region_count,region_countries,description,last_error,synced_at,\
          created_at,updated_at{predicate} ORDER BY created_at DESC,id DESC \
          LIMIT $2 OFFSET $3) t"
     );
@@ -1031,6 +1037,97 @@ async fn create_asn(State(state): State<AppState>, headers: HeaderMap, body: Byt
         .into_response()
 }
 
+async fn update_asn_config(
+    State(state): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = authenticate(&state, &headers).await {
+        return response;
+    }
+    if !valid_uuid(&id) {
+        return error(StatusCode::BAD_REQUEST, "ASN 配置 ID 无效");
+    }
+    let input: AsnConfigInput = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "请求格式错误，请检查字段类型和内容",
+            )
+        }
+    };
+    if input.countries.len() > 512 {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "一次最多保存 512 个地区");
+    }
+    let mut selected = BTreeSet::new();
+    for raw in &input.countries {
+        let value = raw.trim();
+        if value == "__unknown__" {
+            selected.insert(String::new());
+            continue;
+        }
+        let country = country_code(value);
+        if country.is_empty() {
+            return error_fields(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "请检查地区配置",
+                "countries",
+                "地区代码无效",
+            );
+        }
+        selected.insert(country);
+    }
+    let client = match database(&state).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let exists: bool = match client
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM asns WHERE id=$1::text::uuid)",
+            &[&id],
+        )
+        .await
+    {
+        Ok(row) => row.get(0),
+        Err(error) => return db_failure(error),
+    };
+    if !exists {
+        return error(StatusCode::NOT_FOUND, "ASN 配置不存在或已删除");
+    }
+    let rows = match client
+        .query(
+            "SELECT DISTINCT country FROM asn_prefixes WHERE asn_id=$1::text::uuid",
+            &[&id],
+        )
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => return db_failure(error),
+    };
+    let known: BTreeSet<String> = rows.into_iter().map(|row| row.get(0)).collect();
+    if selected.iter().any(|country| !known.contains(country)) {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "所选地区不在该 ASN 的当前地区数据中，请重新选择",
+        );
+    }
+    let countries: Vec<String> = selected.into_iter().collect();
+    match client
+        .execute(
+            "UPDATE asns SET region_countries=$2::text[],updated_at=now() \
+             WHERE id=$1::text::uuid",
+            &[&id, &countries],
+        )
+        .await
+    {
+        Ok(0) => error(StatusCode::NOT_FOUND, "ASN 配置不存在或已删除"),
+        Ok(_) => Json(json!({"id": id, "countries": countries})).into_response(),
+        Err(error) => db_failure(error),
+    }
+}
+
 async fn update_asn(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -1158,6 +1255,7 @@ pub fn router() -> Router<AppState> {
             get(asn_detail).put(update_asn).delete(delete_asn),
         )
         .route("/asns/:id/sync", post(sync_asn))
+        .route("/asns/:id/config", axum::routing::put(update_asn_config))
 }
 
 #[cfg(test)]

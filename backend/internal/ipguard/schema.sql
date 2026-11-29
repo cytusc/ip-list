@@ -319,6 +319,7 @@ CREATE TABLE IF NOT EXISTS asns (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE asns ADD COLUMN IF NOT EXISTS registry_country varchar(2) NOT NULL DEFAULT '';
+ALTER TABLE asns ADD COLUMN IF NOT EXISTS region_countries text[] NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS asns_page_idx ON asns(created_at DESC,id DESC);
 CREATE TABLE IF NOT EXISTS asn_prefixes (
   asn_id uuid NOT NULL REFERENCES asns(id) ON DELETE CASCADE,
