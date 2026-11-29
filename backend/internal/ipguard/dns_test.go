@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -44,6 +45,27 @@ func TestDNSCandidateProvider(t *testing.T) {
 		if provider, ok := want[candidate.IP]; !ok || provider != candidate.Provider {
 			t.Fatalf("unexpected provider: %+v", candidate)
 		}
+	}
+}
+
+func TestDNSInterruption(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		want    bool
+		contain string
+	}{
+		{"service stop", fmt.Errorf("DNS 发布前节点复查失败: %w", context.Canceled), true, "服务重启"},
+		{"run deadline", context.DeadlineExceeded, true, "4 分钟"},
+		{"real failure", errors.New("查询华为云解析失败"), false, ""},
+		{"validation failure", errors.New("请输入有效的托管域名"), false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			message, interrupted := dnsInterruption(tc.err)
+			if interrupted != tc.want || !strings.Contains(message, tc.contain) {
+				t.Fatalf("message=%q interrupted=%v", message, interrupted)
+			}
+		})
 	}
 }
 

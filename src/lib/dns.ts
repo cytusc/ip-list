@@ -18,7 +18,7 @@ export type DNSRecord = {
 export type DNSReport = {
   candidate_count?: number;
   mode?: string; domain?: string; config?: DNSConfig; started_at?: string; finished_at?: string;
-  error?: string; warning?: string; records?: DNSRecord[];
+  error?: string; warning?: string; interrupted?: boolean; records?: DNSRecord[];
   candidates?: { ip: string; pool?: string; country: string; state: string; reason: string; delay_ms: number; https_state?: string; https_url?: string; https_reason?: string }[];
 };
 export type DNSStatus = {

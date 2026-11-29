@@ -19,15 +19,18 @@ const dnsLockID int64 = 74281934
 const dnsMonitorUnavailable = "依据探针离线或缺少新鲜采样，暂停全部 DNS 同步并保留原解析"
 
 type dnsReport struct {
-	Mode       string          `json:"mode"`
-	Domain     string          `json:"domain"`
-	Config     dnsConfig       `json:"config"`
-	StartedAt  time.Time       `json:"started_at"`
-	FinishedAt *time.Time      `json:"finished_at,omitempty"`
-	Error      string          `json:"error,omitempty"`
-	Warning    string          `json:"warning,omitempty"`
-	Records    []dnsPlanRecord `json:"records,omitempty"`
-	Candidates []dnsCandidate  `json:"candidates,omitempty"`
+	Mode       string     `json:"mode"`
+	Domain     string     `json:"domain"`
+	Config     dnsConfig  `json:"config"`
+	StartedAt  time.Time  `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+	Error      string     `json:"error,omitempty"`
+	Warning    string     `json:"warning,omitempty"`
+	// Interrupted marks a run stopped by a service restart or the per-run
+	// deadline. It is not a DNS or node failure and must stay out of Error.
+	Interrupted bool            `json:"interrupted,omitempty"`
+	Records     []dnsPlanRecord `json:"records,omitempty"`
+	Candidates  []dnsCandidate  `json:"candidates,omitempty"`
 }
 
 // compact drops the two potentially large plan lists. Current settings keep
@@ -48,6 +51,20 @@ func dnsHistoryReport(r dnsReport) dnsReport {
 		h.Records = r.Records
 	}
 	return h
+}
+
+// A service restart (context canceled) and the per-run deadline are expected
+// interruptions, not DNS or node failures. Keep them out of report.error so
+// the page does not raise a false failure; the next run re-checks the cloud.
+func dnsInterruption(err error) (string, bool) {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "任务因服务重启或停机而中断，本轮未完成；已完成的云端写入保持不变，重启后立即重新核对", true
+	case errors.Is(err, context.DeadlineExceeded):
+		return "任务超过单轮 4 分钟时限而暂停，本轮未完成；已完成的云端写入保持不变，下轮重新核对", true
+	default:
+		return "", false
+	}
 }
 
 func (a *app) loadDNSConfig(ctx context.Context) (dnsConfig, error) {
@@ -260,8 +277,20 @@ func (a *app) runDNSOnce(ctx context.Context) {
 	if err = c.validate(); err == nil {
 		err = a.executeDNS(runCtx, c, &report, nil)
 	}
+	retry := c.Interval
 	if err != nil {
-		report.Error = err.Error()
+		message, interrupted := dnsInterruption(err)
+		if interrupted {
+			report.Interrupted = true
+			report.Warning = message
+			if errors.Is(err, context.Canceled) {
+				// The worker is stopping: let the restarted process re-check
+				// immediately instead of waiting a full interval.
+				retry = 5
+			}
+		} else {
+			report.Error = err.Error()
+		}
 	}
 	finished := time.Now().UTC()
 	report.FinishedAt = &finished
@@ -275,7 +304,7 @@ func (a *app) runDNSOnce(ctx context.Context) {
 		return
 	}
 	defer tx.Rollback(finishCtx)
-	if _, err = tx.Exec(finishCtx, "UPDATE dns_settings SET running=false,report=$1,next_run_at=now()+make_interval(secs=>$2) WHERE id", string(raw), c.Interval); err != nil {
+	if _, err = tx.Exec(finishCtx, "UPDATE dns_settings SET running=false,report=$1,next_run_at=now()+make_interval(secs=>$2) WHERE id", string(raw), retry); err != nil {
 		return
 	}
 	if _, err = tx.Exec(finishCtx, "INSERT INTO dns_sync_runs(started_at,report) VALUES($1,$2)", report.StartedAt, string(historyRaw)); err != nil {
