@@ -65,3 +65,13 @@ func TestDesiredASNChunksDeduplicates(t *testing.T) {
 		t.Fatalf("unexpected second chunk %s/%s", cidrs[1], countries[1])
 	}
 }
+
+func TestDesiredASNChunksSkipsCoveredChild(t *testing.T) {
+	cidrs, countries := desiredASNChunks([]asnRegionPrefix{
+		{prefix: "203.0.112.0/23", country: "US"},
+		{prefix: "203.0.112.0/22", country: "SG"},
+	})
+	if len(cidrs) != 1 || len(countries) != 1 || cidrs[0] != "203.0.112.0/22" || countries[0] != "SG" {
+		t.Fatalf("got %v/%v, want [203.0.112.0/22]/[SG]", cidrs, countries)
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"go4.org/netipx"
 )
 
 // ASN 地区后台测试的目标批次上限。一个批次最多 4096 个 IPv4 地址，既能
@@ -185,27 +186,58 @@ func (a *app) ensureASNRegionChunks(ctx context.Context) error {
 }
 
 func desiredASNChunks(prefixes []asnRegionPrefix) ([]string, []string) {
-	byCIDR := map[string]string{}
+	type sourcePrefix struct {
+		prefix  netip.Prefix
+		country string
+	}
+	sources := make([]sourcePrefix, 0, len(prefixes))
 	for _, source := range prefixes {
-		chunks, err := splitScanCIDR(source.prefix, asnRegionScanBatch)
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(source.prefix))
+		if err != nil || !prefix.Addr().Is4() {
+			log.Printf("跳过无效的 ASN 地区前缀 %s: %v", source.prefix, err)
+			continue
+		}
+		sources = append(sources, sourcePrefix{prefix: prefix.Masked(), country: source.country})
+	}
+	// RIPE data contains overlapping parent and child prefixes, occasionally
+	// with different country labels. Visit the larger block first and skip any
+	// child fully covered by it, so a duplicate batch cannot overwrite an
+	// earlier success with a failure. Adjacent blocks stay separate because
+	// they may carry different country labels.
+	sort.SliceStable(sources, func(i, j int) bool {
+		if sources[i].prefix.Bits() != sources[j].prefix.Bits() {
+			return sources[i].prefix.Bits() < sources[j].prefix.Bits()
+		}
+		return sources[i].prefix.String() < sources[j].prefix.String()
+	})
+	type chunk struct {
+		cidr    string
+		country string
+	}
+	chunks := make([]chunk, 0)
+	var covered netipx.IPSetBuilder
+	var coveredSet *netipx.IPSet
+	for _, source := range sources {
+		if coveredSet != nil && coveredSet.ContainsPrefix(source.prefix) {
+			continue
+		}
+		parts, err := splitScanCIDR(source.prefix.String(), asnRegionScanBatch)
 		if err != nil {
 			log.Printf("跳过无效的 ASN 地区前缀 %s: %v", source.prefix, err)
 			continue
 		}
-		for _, cidr := range chunks {
-			if _, exists := byCIDR[cidr]; !exists {
-				byCIDR[cidr] = source.country
-			}
+		for _, cidr := range parts {
+			chunks = append(chunks, chunk{cidr: cidr, country: source.country})
 		}
+		covered.AddPrefix(source.prefix)
+		coveredSet, _ = covered.IPSet()
 	}
-	cidrs := make([]string, 0, len(byCIDR))
-	for cidr := range byCIDR {
-		cidrs = append(cidrs, cidr)
-	}
-	sort.Strings(cidrs)
-	countries := make([]string, len(cidrs))
-	for i, cidr := range cidrs {
-		countries[i] = byCIDR[cidr]
+	sort.Slice(chunks, func(i, j int) bool { return chunks[i].cidr < chunks[j].cidr })
+	cidrs := make([]string, len(chunks))
+	countries := make([]string, len(chunks))
+	for i, item := range chunks {
+		cidrs[i] = item.cidr
+		countries[i] = item.country
 	}
 	return cidrs, countries
 }
