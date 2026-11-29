@@ -29,6 +29,34 @@ export type ActionResult =
   | { ok: true; warning?: string }
   | { ok: false; error: string; fields?: Record<string, string> };
 
+/** ASN 管理：RIPEstat 概况 + 仅 IPv4 的宣告前缀，前缀按归属地区拆分。 */
+export type ASNRecord = {
+  id: string;
+  asn_number: number;
+  name: string;
+  holder: string;
+  registry: string;
+  registry_country: string;
+  registered_on: string;
+  announced: boolean;
+  prefix_count: number;
+  address_count: number;
+  region_count: number;
+  description: string;
+  last_error: string;
+  synced_at?: string | null;
+  created_at: string;
+  updated_at: string;
+};
+export type ASNPrefix = { prefix: string; city: string };
+export type ASNRegion = {
+  country: string;
+  prefix_count: number;
+  address_count: number;
+  prefixes: ASNPrefix[];
+};
+export type ASNDetail = { asn: ASNRecord; regions: ASNRegion[] };
+
 export type ScanResult = {
   certificate?: CertificateCheck;
   ip: string;

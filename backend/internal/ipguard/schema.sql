@@ -284,6 +284,43 @@ ALTER TABLE networks ADD COLUMN IF NOT EXISTS provider varchar(100) NOT NULL DEF
 ALTER TABLE networks ADD COLUMN IF NOT EXISTS registry_country varchar(2) NOT NULL DEFAULT '';
 ALTER TABLE networks ADD COLUMN IF NOT EXISTS registry_holder varchar(200) NOT NULL DEFAULT '';
 
+-- ASN 管理：添加 ASN 后从 RIPEstat 获取概况与宣告前缀，仅保留 IPv4，
+-- 并按 MaxMind 归属地区拆分为可浏览的卡片。地区缓存按 /12 块保存，
+-- 重复同步或添加同一地区的其他 ASN 时无需再次请求。
+CREATE TABLE IF NOT EXISTS asns (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  asn_number bigint NOT NULL UNIQUE CHECK (asn_number BETWEEN 1 AND 4294967295),
+  name varchar(80) NOT NULL DEFAULT '',
+  holder varchar(200) NOT NULL DEFAULT '',
+  registry varchar(32) NOT NULL DEFAULT '',
+  registry_country varchar(2) NOT NULL DEFAULT '',
+  registered_on varchar(10) NOT NULL DEFAULT '',
+  announced boolean NOT NULL DEFAULT false,
+  prefix_count integer NOT NULL DEFAULT 0 CHECK (prefix_count >= 0),
+  address_count bigint NOT NULL DEFAULT 0 CHECK (address_count >= 0),
+  region_count integer NOT NULL DEFAULT 0 CHECK (region_count >= 0),
+  description varchar(500) NOT NULL DEFAULT '',
+  last_error varchar(500) NOT NULL DEFAULT '',
+  synced_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE asns ADD COLUMN IF NOT EXISTS registry_country varchar(2) NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS asns_page_idx ON asns(created_at DESC,id DESC);
+CREATE TABLE IF NOT EXISTS asn_prefixes (
+  asn_id uuid NOT NULL REFERENCES asns(id) ON DELETE CASCADE,
+  prefix cidr NOT NULL CHECK (family(prefix::inet)=4),
+  country varchar(2) NOT NULL DEFAULT '',
+  city varchar(100) NOT NULL DEFAULT '',
+  PRIMARY KEY(asn_id,prefix)
+);
+CREATE INDEX IF NOT EXISTS asn_prefixes_country_idx ON asn_prefixes(asn_id,country,prefix);
+CREATE TABLE IF NOT EXISTS ip_block_locations (
+  block cidr PRIMARY KEY CHECK (family(block::inet)=4),
+  locations jsonb NOT NULL DEFAULT '[]'::jsonb,
+  checked_at timestamptz NOT NULL DEFAULT now()
+);
+
 -- Migrate node-bound ranges once. Keep the oldest ID so existing selections
 -- remain valid where possible, merge notes, and retain any enabled copy.
 DO $$

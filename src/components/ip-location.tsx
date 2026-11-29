@@ -14,6 +14,13 @@ export function countryName(code: string) {
   return countryNames.of(code) || code;
 }
 
+export function countryFlag(code: string) {
+  if (!/^[A-Z]{2}$/.test(code)) return "";
+  return String.fromCodePoint(
+    ...[...code].map((letter) => 0x1f1e6 + letter.charCodeAt(0) - 65),
+  );
+}
+
 export function IPLocationCell({ ip, location, onChange }: {
   ip: string;
   location: IPLocation | null | undefined;

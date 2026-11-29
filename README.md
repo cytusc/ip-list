@@ -2,7 +2,7 @@
 
 基于 **Next.js + shadcn/ui、Go、PostgreSQL、Redis** 的 IP 过滤配置管理系统。
 
-目前实现管理员登录/退出、节点增删改查、网段增删改查、搜索和状态筛选。网段支持 IPv4/IPv6 CIDR、启停、ASN 和服务商信息。网段独立维护，节点测试和 CF 检测复用同一网段池，运行任务时选择对应网段。
+目前实现管理员登录/退出、节点增删改查、网段增删改查、ASN 管理与地区拆分、搜索和状态筛选。网段支持 IPv4/IPv6 CIDR、启停、ASN 和服务商信息。网段独立维护，节点测试和 CF 检测复用同一网段池，运行任务时选择对应网段。
 
 已接入 mihomo v1.19.33 内核，用于批量筛选可用于代理节点的 IP。尚未实现规则下发或流量过滤，节点启用状态不表示在线状态。
 
@@ -109,6 +109,14 @@ Mihomo gRPC 探测使用 `ip-list/1.0` User-Agent：2026-11-17 实测内核默�
 
 `POST /scans` 的 `interval_minutes` 为 0 时单次检测，否则范围 1–1440；`full_every` 范围 1–288。`GET /scans/latest?protocol=grpc` 获取对应池的最新任务，`GET /scan-records` 返回按轮次倒序的检测记录与仍在进行（或等待下一轮）的任务，`GET /scan-records/{id}` 返回单轮记录及该轮结果。`DELETE /protocol-networks/{id}?protocol=grpc` 恢复该池中的网段。升级后运行 `npm run db:init` 并重启 API：迁移会将历史 gRPC 结果按 IP 合并为最新状态，将自动队列收敛为一个 gRPC 队列，保留最近的 gRPC 巡检并停用其他协议巡检。历史检测记录保留，旧的非 gRPC 结果不再作为可用性依据。
 
+## ASN 管理
+
+「ASN 管理」添加 ASN 号（例如 `AS906`）后自动调用 RIPEstat：`as-overview` 获取持有者与宣告状态，`whois` 读取登记机构和注册日期，`announced-prefixes` 获取宣告前缀并只保留 IPv4。随后按 MaxMind GeoLite 的网段归属把前缀拆分为地区卡片；同一 `/12` 的归属数据缓存 7 天，重复同步不必重新请求。
+
+详情页显示 ASN 概况、IPv4 前缀数、地址总数和地区数量，并按地区卡片列出对应的 IPv4 网段和城市，可复制单个网段、单个地区或全部网段。添加是同步完成的：首次同步通常需要几秒，前缀较多的 ASN 可能十几秒；失败会保留 ASN 记录并显示原因，可稍后点击同步重试。
+
+地区来自 MaxMind 的网段级归属，仅保留 IPv4；一个网段可能跨多个国家或城市，卡片展示覆盖地址最多的地区，不代表单个 IP 的精确归属。地址总数按去重后的容量统计，父子网段重叠不会重复计数。升级后执行 `npm run db:init` 创建 `asns`、`asn_prefixes` 和 `ip_block_locations` 表，并重新构建 `control` 与前端。
+
 ## 本地启动
 
 需要 Node.js 22+、Go 1.26+、Rust 1.90+（MSVC toolchain）、Docker Compose；也可以直接使用已有 PostgreSQL 17+ 和 Redis 7+。
@@ -164,6 +172,9 @@ Rust 控制面默认 `127.0.0.1:8088`（生产 drop-in 设为 3000），Go worke
 | PUT / DELETE | `/nodes/{id}`    | 编辑 / 删除节点          |
 | GET / POST   | `/networks`      | 网段列表 / 新增          |
 | PUT / DELETE | `/networks/{id}` | 编辑 / 删除网段          |
+| GET / POST   | `/asns`          | ASN 列表 / 新增（新增后自动同步） |
+| GET / PUT / DELETE | `/asns/{id}` | ASN 详情 / 编辑 / 删除   |
+| POST         | `/asns/{id}/sync` | 重新获取 ASN 概况与 IPv4 网段 |
 | POST         | `/nodes/import` | 批量导入 VLESS 链接 |
 | POST         | `/scans` | 开始批量测试 |
 | GET          | `/scans/latest` | 最近一次任务 |

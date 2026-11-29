@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod asn;
 mod rest;
 
 use axum::body::{Body, Bytes};
@@ -143,6 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/lists/:kind", get(lists))
         .route("/probe-config", get(probe_config))
         .merge(rest::router())
+        .merge(asn::router())
         .fallback(any(proxy))
         .with_state(state.clone());
 

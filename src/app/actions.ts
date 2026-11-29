@@ -166,6 +166,50 @@ export async function deleteConfig(
   }
 }
 
+type ASNSaveResult =
+  | { ok: true; id?: string; warning?: string }
+  | { ok: false; error: string; fields?: Record<string, string> };
+
+export async function saveASN(
+  id: string | null,
+  input: { asn?: string; name: string; description: string },
+): Promise<ASNSaveResult> {
+  try {
+    const { data } = await api<{ id?: string; warning?: string }>(
+      `/asns${id ? `/${encodeURIComponent(id)}` : ""}`,
+      {
+        method: id ? "PUT" : "POST",
+        body: JSON.stringify(input),
+        timeoutMs: 90000,
+      },
+    );
+    return { ok: true, id: data.id, warning: data.warning };
+  } catch (error) {
+    return failure(error) as ASNSaveResult;
+  }
+}
+
+export async function syncASN(id: string): Promise<ASNSaveResult> {
+  try {
+    const { data } = await api<{ warning?: string }>(
+      `/asns/${encodeURIComponent(id)}/sync`,
+      { method: "POST", body: "{}", timeoutMs: 90000 },
+    );
+    return { ok: true, warning: data.warning };
+  } catch (error) {
+    return failure(error) as ASNSaveResult;
+  }
+}
+
+export async function deleteASN(id: string): Promise<ActionResult> {
+  try {
+    await api(`/asns/${encodeURIComponent(id)}`, { method: "DELETE" });
+    return { ok: true };
+  } catch (error) {
+    return failure(error);
+  }
+}
+
 export async function importNodes(links: string): Promise<ActionResult> {
   try {
     await api("/nodes/import", {

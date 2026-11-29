@@ -34,6 +34,7 @@ Rust `backend/rust/control/src/rest.rs` 已原生接管：
 - 认证：bcrypt 校验 `users`；Redis 会话 `ipguard:session:<hex>` 24 小时；HttpOnly/SameSite=Lax；登录限流 15 分钟 10 次；`/api/auth/login|logout|me`。
 - 连接池：`deadpool-postgres 0.14` 复用 PostgreSQL 连接，`CONTROL_DB_POOL_SIZE` 默认 8；登录使用 `prepare_cached`，避免每请求握手。
 - 配置 CRUD：节点列表/新增/修改/删除/批量导入，网段列表/新增/修改/删除、协议池恢复，黑名单列表/新增/删除。
+- ASN：CRUD、RIPEstat 概况/WHOIS/宣告前缀获取（仅 IPv4）、MaxMind 地区缓存与按地区拆分聚合。
 - 聚合：证书异常、可用 IP（含 checks/speed/geo 聚合与链接生成）、IP 归属地批量查询。
 - CF：检测目标 CRUD、共用池、扫描进度、启动/取消、按目标启动。
 - 探针：CRUD、密钥轮换、部署配置、历史查询、`/api/probe-agent/targets|results|heartbeat`；AES-256-GCM 保存凭据，Bearer 只比对 SHA-256 哈希。
@@ -90,7 +91,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18088/api/auth/me   # 
 | --- | --- |
 | `npm run typecheck` | 通过 |
 | `npm run lint` | 通过，0 warning |
-| `npm run build` | 通过，17 个静态路由输出到 `out/` |
+| `npm run build` | 通过，19 个静态路由输出到 `out/` |
 | `go -C backend build ./...` | 通过 |
 | `go -C backend vet ./...` | 通过 |
 | `node scripts/rust-build.mjs test -p control --release` | 5 passed |
@@ -101,6 +102,31 @@ curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18088/api/auth/me   # 
 | 旧前端路径 | `/api/cf/scan`、`/api/cf/pool`、`/api/latency-probes/:id/history`、`/api/available-ips/locations` 均命中 Rust 原生处理器 |
 
 Rust SQL 覆盖节点、网段、证书异常、可用 IP、归属地、DNS、探针列表/历史/目标、CF 目标/池、扫描记录/详情、`engine_jobs`。真实数据库端到端仍需在具备 PostgreSQL/Redis 的环境执行。
+
+2026-11-29 新增 ASN 管理后的验证：
+
+| 检查 | 结果 |
+| --- | --- |
+| `npm run typecheck` | 通过 |
+| `npm run lint` | 通过，0 warning |
+| `npm run build` | 通过，19 个静态路由输出到 `out/` |
+| `node scripts/rust-build.mjs test -p control --release` | 11 passed |
+| `node scripts/rust-build.mjs clippy -p control --release -- -D warnings` | 通过，0 warning |
+
+用 AS132203 的 `43.133.0.0/16` 真实宣告段（10 个 IPv4 前缀）验证地区拆分：
+
+| 地区 | 前缀 | 去重地址 |
+| --- | --- | --- |
+| JP | `43.133.0.0/19`、`43.133.160.0/19`、`43.133.192.0/19` | 24,576 |
+| SG | `43.133.32.0/19` | 8,192 |
+| KR | `43.133.64.0/19`、`43.133.224.0/19` | 16,384 |
+| TH | `43.133.96.0/19` | 8,192 |
+| ID | `43.133.128.0/19`、`43.133.128.0/20`、`43.133.144.0/20` | 8,192 |
+| 合计 | 10 个 IPv4 前缀 / 5 个地区 | 65,536 |
+
+归属来自 `/12` 块 `43.128.0.0/12` 的 MaxMind 数据；`43.133.128.0/19` 与其 `/20` 子段重叠，地址总数按并集去重，`unique_address_count` 单测覆盖该组数据。
+
+ASN 数据表 `asns`、`asn_prefixes`、`ip_block_locations` 由 `npm run db:init` 创建；首次添加或同步会访问 RIPEstat，需确保控制面可出网。
 
 ## 部署前必须配置
 

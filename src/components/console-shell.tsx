@@ -15,6 +15,7 @@ import {
   Ban,
   Radio,
   Globe,
+  Globe2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { logout } from "@/app/actions";
@@ -30,6 +31,7 @@ const navigation = [
   { href: "/latency-probes", label: "延迟探针", icon: Radio },
   { href: "/nodes", label: "节点管理", icon: Server },
   { href: "/networks", label: "网段配置", icon: Network },
+  { href: "/asns", label: "ASN 管理", icon: Globe2 },
   { href: "/blacklist", label: "IP 黑名单", icon: Ban },
 ];
 export function ConsoleShell({

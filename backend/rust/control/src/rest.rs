@@ -11,7 +11,7 @@ use tokio_postgres::types::ToSql;
 
 const DEFAULT_PAGE_SIZE: i64 = 50;
 
-fn query_value(uri: &str, name: &str) -> String {
+pub(crate) fn query_value(uri: &str, name: &str) -> String {
     uri.split('&')
         .filter_map(|part| part.split_once('='))
         .find(|(key, _)| *key == name)
@@ -19,7 +19,7 @@ fn query_value(uri: &str, name: &str) -> String {
         .unwrap_or_default()
 }
 
-fn page_number(uri: &str) -> Result<i64, Response> {
+pub(crate) fn page_number(uri: &str) -> Result<i64, Response> {
     let raw = query_value(uri, "page");
     if raw.is_empty() {
         return Ok(1);
@@ -30,15 +30,15 @@ fn page_number(uri: &str) -> Result<i64, Response> {
     }
 }
 
-fn page_offset(page: i64, size: i64) -> i64 {
+pub(crate) fn page_offset(page: i64, size: i64) -> i64 {
     (page - 1) * size
 }
 
-async fn database(state: &AppState) -> Result<deadpool_postgres::Client, Response> {
+pub(crate) async fn database(state: &AppState) -> Result<deadpool_postgres::Client, Response> {
     db_client(state).await
 }
 
-fn db_failure(err: tokio_postgres::Error) -> Response {
+pub(crate) fn db_failure(err: tokio_postgres::Error) -> Response {
     let detail = match err.as_db_error() {
         Some(db) => format!(
             "{}: {}{}",
@@ -69,7 +69,7 @@ async fn count(client: &tokio_postgres::Client, sql: &str, params: &[&(dyn ToSql
         .map_err(db_failure)
 }
 
-async fn json_rows(client: &tokio_postgres::Client, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Value, Response> {
+pub(crate) async fn json_rows(client: &tokio_postgres::Client, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Value, Response> {
     let text: String = client
         .query_one(sql, params)
         .await
@@ -79,7 +79,7 @@ async fn json_rows(client: &tokio_postgres::Client, sql: &str, params: &[&(dyn T
         .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "数据库返回内容无法解析"))
 }
 
-fn page_headers<R: IntoResponse>(response: R, total: i64, page: i64, size: i64) -> Response {
+pub(crate) fn page_headers<R: IntoResponse>(response: R, total: i64, page: i64, size: i64) -> Response {
     let mut response = response.into_response();
     let headers = response.headers_mut();
     headers.insert("x-total-count", HeaderValue::from_str(&total.to_string()).unwrap());
@@ -89,7 +89,7 @@ fn page_headers<R: IntoResponse>(response: R, total: i64, page: i64, size: i64) 
     response
 }
 
-fn page_object(items: Value, total: i64, page: i64, size: i64) -> Value {
+pub(crate) fn page_object(items: Value, total: i64, page: i64, size: i64) -> Value {
     json!({
         "items": items,
         "total": total,
@@ -98,7 +98,7 @@ fn page_object(items: Value, total: i64, page: i64, size: i64) -> Value {
     })
 }
 
-fn normalized_page(page: i64, total: i64, size: i64) -> i64 {
+pub(crate) fn normalized_page(page: i64, total: i64, size: i64) -> i64 {
     page.min(((total + size - 1) / size).max(1))
 }
 
@@ -1065,6 +1065,7 @@ pub async fn list_payload(state: &AppState, kind: &str, uri: &str) -> Option<Res
         }
         "cf-detail" => Some(cf_detail_payload(state, uri).await),
         "scan-detail" => Some(scan_detail_payload(state, uri).await),
+        "asns" => Some(crate::asn::asn_list_payload(&client, uri).await),
         _ => None,
     }
 }
