@@ -38,7 +38,12 @@ func (a *app) waitForScanQueue(ctx context.Context, job *scanJob) bool {
 
 		select {
 		case <-ctx.Done():
-			a.persistQueuedFinal(job, "interrupted", "排队期间服务停止，请重新启动任务")
+			// Leave the snapshot queued so the next worker start can recover it
+			// instead of losing the task during a graceful restart.
+			job.Status, job.Error = "queued", ""
+			persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = a.persistScan(persistCtx, job)
+			persistCancel()
 			return false
 		case <-ticker.C:
 		}

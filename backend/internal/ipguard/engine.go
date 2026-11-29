@@ -40,6 +40,7 @@ func (a *app) enqueueEngineJob(ctx context.Context, jobID, kind string) error {
 // RunEngine consumes durable scan jobs. Jobs are claimed with SKIP LOCKED so a
 // second worker process cannot execute the same scan twice.
 func (a *app) RunEngine(ctx context.Context) {
+	a.recoverQueuedScanJobs(ctx)
 	a.recoverRunningEngineJobs(ctx)
 	sem := make(chan struct{}, 4)
 	for {
@@ -81,6 +82,19 @@ func (a *app) RunEngine(ctx context.Context) {
 				log.Printf("更新引擎任务失败 job=%s error=%q", jobID, updateErr)
 			}
 		}(id, kind)
+	}
+}
+
+// recoverQueuedScanJobs puts scans that were waiting in the queue back into
+// engine_jobs after a graceful worker restart.
+func (a *app) recoverQueuedScanJobs(ctx context.Context) {
+	_, err := a.db.Exec(ctx, `INSERT INTO engine_jobs(job_id,kind)
+		SELECT DISTINCT job_id,'node_scan' FROM node_scan_rounds
+		WHERE status='queued' AND started_at > now()-interval '24 hours'
+		ON CONFLICT(job_id) DO UPDATE SET status='pending',started_at=NULL,finished_at=NULL,error=NULL
+		WHERE engine_jobs.status IN ('done','failed')`)
+	if err != nil {
+		log.Printf("恢复排队扫描失败: %v", err)
 	}
 }
 
