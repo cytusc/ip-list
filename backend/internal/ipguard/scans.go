@@ -72,6 +72,7 @@ type scanJob struct {
 	TargetID   string       `json:"target_id,omitempty"`
 	Protocol   string       `json:"protocol,omitempty"`
 	ConfigHash string       `json:"-"`
+	Queued     bool         `json:"queued,omitempty"`
 	ID         string       `json:"id"`
 	Input      scanInput    `json:"input"`
 	Round      int          `json:"round"`
@@ -308,14 +309,18 @@ func (a *app) persistScanRedis(ctx context.Context, job *scanJob) error {
 	}
 	_, err = a.redis.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
 		pipe.Set(ctx, scanKey(job.ID), data, scanTTL)
-		if job.TargetID != "" {
-			// Long-running CF tasks must remain discoverable beyond the snapshot TTL.
-			pipe.Set(ctx, cfLatestKey, job.ID, scanTTL)
-		} else {
-			pipe.Set(ctx, latestKey(job.UserID), job.ID, scanTTL)
-		}
-		if job.Protocol != "" && job.TargetID == "" {
-			pipe.Set(ctx, latestKey(job.UserID)+":"+job.Protocol, job.ID, scanTTL)
+		// A queued job must not replace the currently running job in the
+		// "latest" slot until it actually owns the protocol lease.
+		if !job.Queued || job.Status == "running" || job.Status == "completed" {
+			if job.TargetID != "" {
+				// Long-running CF tasks must remain discoverable beyond the snapshot TTL.
+				pipe.Set(ctx, cfLatestKey, job.ID, scanTTL)
+			} else {
+				pipe.Set(ctx, latestKey(job.UserID), job.ID, scanTTL)
+			}
+			if job.Protocol != "" && job.TargetID == "" {
+				pipe.Set(ctx, latestKey(job.UserID)+":"+job.Protocol, job.ID, scanTTL)
+			}
 		}
 		return nil
 	})

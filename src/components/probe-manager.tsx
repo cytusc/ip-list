@@ -38,6 +38,7 @@ import type {
 } from "@/lib/types";
 
 const statusText: Record<string, string> = {
+  queued: "排队中",
   running: "检测中",
   waiting: "等待下轮",
   completed: "已完成",
@@ -274,6 +275,23 @@ function RecordTable({
   active: ActiveScan | null;
   onRetried: () => void;
 }) {
+  const [cancellingQueued,setCancellingQueued]=useState("");
+  async function stopQueued(jobID: string) {
+    setCancellingQueued(jobID);
+    try {
+      const result = await cancelScan(jobID);
+      if (!result.ok) {
+        toast.error(result.error);
+        return;
+      }
+      toast.success("已停止排队任务");
+      onRetried();
+    } catch {
+      toast.error("停止失败，请重试");
+    } finally {
+      setCancellingQueued("");
+    }
+  }
   return (
     <>
       <div className="divide-y overflow-hidden rounded-xl border bg-white sm:hidden">
@@ -422,6 +440,17 @@ function RecordTable({
                   </TableCell>
                   <TableCell className="pr-5 text-right">
                     <span className="relative z-10 inline-flex items-center gap-2">
+                      {item.status === "queued" && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={cancellingQueued === item.job_id}
+                          onClick={() => stopQueued(item.job_id)}
+                        >
+                          {cancellingQueued === item.job_id ? "正在停止…" : "停止"}
+                        </Button>
+                      )}
                       {item.status === "interrupted" && (
                         <RetryScanButton
                           item={item}

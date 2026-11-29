@@ -40,9 +40,7 @@ func (a *app) enqueueEngineJob(ctx context.Context, jobID, kind string) error {
 // RunEngine consumes durable scan jobs. Jobs are claimed with SKIP LOCKED so a
 // second worker process cannot execute the same scan twice.
 func (a *app) RunEngine(ctx context.Context) {
-	if _, err := a.db.Exec(ctx, `UPDATE engine_jobs SET status='failed',finished_at=now(),error='worker restarted' WHERE status='running'`); err != nil {
-		log.Printf("重置引擎任务失败: %v", err)
-	}
+	a.recoverRunningEngineJobs(ctx)
 	sem := make(chan struct{}, 4)
 	for {
 		select {
@@ -83,6 +81,44 @@ func (a *app) RunEngine(ctx context.Context) {
 				log.Printf("更新引擎任务失败 job=%s error=%q", jobID, updateErr)
 			}
 		}(id, kind)
+	}
+}
+
+// recoverRunningEngineJobs requeues ASN scans that were still waiting for a
+// protocol lease when the worker stopped. Scans that had actually started
+// remain failed so they are not silently duplicated.
+func (a *app) recoverRunningEngineJobs(ctx context.Context) {
+	rows, err := a.db.Query(ctx, `SELECT job_id FROM engine_jobs WHERE status='running' AND kind='node_scan'`)
+	if err != nil {
+		log.Printf("读取中断引擎任务失败: %v", err)
+		if _, failErr := a.db.Exec(ctx, `UPDATE engine_jobs SET status='failed',finished_at=now(),error='worker restarted' WHERE status='running'`); failErr != nil {
+			log.Printf("重置引擎任务失败: %v", failErr)
+		}
+		return
+	}
+	var resume []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) != nil {
+			continue
+		}
+		raw, getErr := a.redis.Get(ctx, scanKey(id)).Bytes()
+		if getErr != nil {
+			continue
+		}
+		var job scanJob
+		if json.Unmarshal(raw, &job) == nil && job.Queued && job.Status == "queued" {
+			resume = append(resume, id)
+		}
+	}
+	rows.Close()
+	for _, id := range resume {
+		if _, err := a.db.Exec(ctx, `UPDATE engine_jobs SET status='pending',started_at=NULL,finished_at=NULL,error=NULL WHERE job_id=$1`, id); err != nil {
+			log.Printf("恢复排队任务失败 job=%s: %v", id, err)
+		}
+	}
+	if _, err := a.db.Exec(ctx, `UPDATE engine_jobs SET status='failed',finished_at=now(),error='worker restarted' WHERE status='running'`); err != nil {
+		log.Printf("重置引擎任务失败: %v", err)
 	}
 }
 
@@ -136,6 +172,18 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 	}
 	job.Protocol = protocol
 	job.NodeName = name
+	locked := false
+	if job.Queued {
+		if !a.waitForScanQueue(ctx, &job) {
+			return nil
+		}
+		locked = true
+		defer func() {
+			if locked {
+				a.releaseLock(job.lockKey(), job.ID)
+			}
+		}()
+	}
 	var ips []netip.Addr
 	if job.Scope == "incremental" {
 		var checked []string
@@ -164,6 +212,7 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 	job.Results = []scanResult{}
 	job.Status = "running"
 	_ = a.persistScan(ctx, &job)
+	locked = false // runScan releases the lease when the round finishes.
 	a.runScan(job, job.Input, template, ips)
 	return nil
 }

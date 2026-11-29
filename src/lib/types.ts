@@ -95,7 +95,9 @@ export type ScanJob = {
   node_name: string;
   url: string;
   cidrs: string[];
-  status: "running" | "waiting" | "completed" | "cancelled" | "interrupted";
+  /** 任务在持久队列中排队，尚未取得协议执行锁。 */
+  queued?: boolean;
+  status: "queued" | "running" | "waiting" | "completed" | "cancelled" | "interrupted";
   total: number;
   completed: number;
   success: number;

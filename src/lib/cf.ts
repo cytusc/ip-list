@@ -1,6 +1,7 @@
 import type { ScanJob } from "@/lib/types";
 
 export const scanStatusText: Record<ScanJob["status"], string> = {
+  queued: "排队中",
   running: "检测中",
   completed: "检测完成",
   cancelled: "已停止",

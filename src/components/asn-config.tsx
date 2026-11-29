@@ -185,9 +185,13 @@ export function ASNConfigDialog({
           return;
         }
         onOpenChange(false);
-        toast.success(`AS${asn.asn_number} 地区测试已开始`, {
-          action: { label: "查看检测", onClick: () => router.push("/probes") },
-        });
+        const queued = result.job.queued === true || result.job.status === "queued";
+        toast.success(
+          queued
+            ? `AS${asn.asn_number} 地区测试已加入队列，会自动开始`
+            : `AS${asn.asn_number} 地区测试已开始`,
+          { action: { label: "查看检测", onClick: () => router.push("/probes") } },
+        );
       } catch {
         setError("启动请求失败，请稍后重试");
       }
@@ -210,7 +214,8 @@ export function ASNConfigDialog({
           </DialogTitle>
           <DialogDescription>
             选择该 ASN 中要检测的地区，直接使用地区前缀发起连通性检测；不会写入
-            “网段配置”。结果统一出现在连通性测试记录中。
+            “网段配置”。可连续提交多个配置，任务会进入队列依次执行，结果统一出现在
+            连通性测试记录中。
           </DialogDescription>
         </DialogHeader>
 

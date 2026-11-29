@@ -22,6 +22,7 @@ import type { PageResult } from "@/lib/pagination";
 import { formatDuration, formatTime, scanStatusText } from "@/lib/cf";
 
 const statusTone: Record<ScanJob["status"], string> = {
+  queued: "border-slate-200 bg-slate-50 text-slate-600",
   running: "border-blue-200 bg-blue-50 text-blue-700",
   completed: "border-emerald-200 bg-emerald-50 text-emerald-700",
   cancelled: "border-slate-200 bg-slate-50 text-slate-600",

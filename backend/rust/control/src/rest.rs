@@ -2586,20 +2586,24 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
     rand::thread_rng().fill_bytes(&mut id_bytes);
     let id = id_bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
     let lock_key = format!("ipfilter:scan:active:{protocol}");
-    let locked: Option<String> = match redis::cmd("SET")
-        .arg(&lock_key)
-        .arg(&id)
-        .arg("NX")
-        .arg("EX")
-        .arg(45)
-        .query_async(&mut connection)
-        .await
-    {
-        Ok(value) => value,
-        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "任务服务暂时不可用"),
-    };
-    if locked.is_none() {
-        return error(StatusCode::CONFLICT, "已有测试正在运行，请等待完成或停止当前任务");
+    // ASN region scans are queued: the worker takes the protocol lease when
+    // the job reaches the front of the durable queue.
+    if !cidr_mode {
+        let locked: Option<String> = match redis::cmd("SET")
+            .arg(&lock_key)
+            .arg(&id)
+            .arg("NX")
+            .arg("EX")
+            .arg(45)
+            .query_async(&mut connection)
+            .await
+        {
+            Ok(value) => value,
+            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "任务服务暂时不可用"),
+        };
+        if locked.is_none() {
+            return error(StatusCode::CONFLICT, "已有测试正在运行，请等待完成或停止当前任务");
+        }
     }
     let started_at = chrono::Utc::now();
     let mut scan_input = json!({
@@ -2626,7 +2630,8 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
         "node_name": node_name,
         "url": url,
         "cidrs": cidrs,
-        "status": "running",
+        "queued": cidr_mode,
+        "status": if cidr_mode { "queued" } else { "running" },
         "total": 0,
         "completed": 0,
         "success": 0,
@@ -2639,36 +2644,45 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
     let latest_protocol_key = format!("{latest_key}:{protocol}");
     let stored: Result<(), redis::RedisError> = async {
         let _: () = connection.set_ex(&job_key, &data, SCAN_TTL_SECONDS).await?;
-        let _: () = connection.set_ex(&latest_key, &id, SCAN_TTL_SECONDS).await?;
-        let _: () = connection.set_ex(&latest_protocol_key, &id, SCAN_TTL_SECONDS).await?;
+        if !cidr_mode {
+            let _: () = connection.set_ex(&latest_key, &id, SCAN_TTL_SECONDS).await?;
+            let _: () = connection.set_ex(&latest_protocol_key, &id, SCAN_TTL_SECONDS).await?;
+        }
         Ok(())
     }
     .await;
     if stored.is_err() {
-        let _: Result<(), _> = redis::cmd("DEL").arg(&lock_key).query_async(&mut connection).await;
+        if !cidr_mode {
+            let _: Result<(), _> = redis::cmd("DEL").arg(&lock_key).query_async(&mut connection).await;
+        }
         return error(StatusCode::SERVICE_UNAVAILABLE, "任务保存失败，请重试");
     }
     let queued = client
         .execute("INSERT INTO engine_jobs(job_id,kind) VALUES($1,'node_scan')", &[&id])
         .await;
     if let Err(err) = queued {
-        let _: Result<(), _> = redis::cmd("DEL").arg(&job_key).arg(&lock_key).query_async(&mut connection).await;
+        let _: Result<(), _> = redis::cmd("DEL").arg(&job_key).query_async(&mut connection).await;
+        if !cidr_mode {
+            let _: Result<(), _> = redis::cmd("DEL").arg(&lock_key).query_async(&mut connection).await;
+        }
         return db_failure(err);
     }
-    if interval > 0 {
-        let _ = client
-            .execute(
-                "INSERT INTO node_scan_schedules(protocol,job_id,job) VALUES($1,$2,$3::text::jsonb) ON CONFLICT(protocol) DO UPDATE SET job_id=excluded.job_id,job=excluded.job,enabled=true,updated_at=now()",
-                &[&protocol, &id, &data],
-            )
-            .await;
-    } else {
-        let _ = client
-            .execute(
-                "UPDATE node_scan_schedules SET enabled=false,updated_at=now() WHERE protocol=$1",
-                &[&protocol],
-            )
-            .await;
+    if !cidr_mode {
+        if interval > 0 {
+            let _ = client
+                .execute(
+                    "INSERT INTO node_scan_schedules(protocol,job_id,job) VALUES($1,$2,$3::text::jsonb) ON CONFLICT(protocol) DO UPDATE SET job_id=excluded.job_id,job=excluded.job,enabled=true,updated_at=now()",
+                    &[&protocol, &id, &data],
+                )
+                .await;
+        } else {
+            let _ = client
+                .execute(
+                    "UPDATE node_scan_schedules SET enabled=false,updated_at=now() WHERE protocol=$1",
+                    &[&protocol],
+                )
+                .await;
+        }
     }
     (StatusCode::ACCEPTED, Json(job)).into_response()
 }
