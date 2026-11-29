@@ -271,9 +271,9 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 				}
 			}
 			log.Printf("ASN 地区 Ping 预筛 job=%s checked=%d passed=%d skipped=%d dead_blocks=%d", job.ID, checked, len(passed), checked-len(passed), len(deadBlocks))
-			// 整批没有任何 ping 响应时，不再启动昂贵的代理探测；完整 /24
-			// 已写入段级黑名单，后续批次会通过 activeDeadPrefixes 跳过。
-			ips = passed
+			// 只跳过整段 /24 都无响应的地址；部分响应的 /24 仍把未回 ICMP
+			// 的地址交给 gRPC 探测，避免把屏蔽 ICMP 但代理可用的 IP 漏掉。
+			ips = excludePingDeadBlocks(ips, deadBlocks)
 		}
 	}
 	job.Total = len(ips)

@@ -15,9 +15,9 @@ import (
 	"golang.org/x/net/ipv4"
 )
 
-// ASN 地区批次先用一次轻量 ICMP 探测筛掉不响应的地址，再对响应地址做
-// gRPC 代理探测。ICMP 超时远短于代理探测；目标网络整体屏蔽 ICMP 时，
-// 调用方会回退到直接探测，避免漏扫。
+// ASN 地区批次先用一次轻量 ICMP 探测定位整段无响应的 /24。整段无响应的
+// 段进入黑名单并跳过；部分响应的 /24 仍对全部地址做 gRPC 探测，因为主机
+// 屏蔽 ICMP 并不代表代理端口不可用。
 const asnPingTimeout = time.Second
 
 type pingResponder interface {

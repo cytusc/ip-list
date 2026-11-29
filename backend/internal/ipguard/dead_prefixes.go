@@ -140,6 +140,31 @@ func (a *app) markDeadPrefixes(ctx context.Context, job scanJob) error {
 	return tx.Commit(ctx)
 }
 
+// excludePingDeadBlocks removes addresses that belong to /24 blocks with no
+// ICMP response at all. Addresses in partially responsive blocks still go to
+// the gRPC probe even when they did not answer ping: blocking ICMP is common
+// and does not imply that the proxy endpoint is unavailable.
+func excludePingDeadBlocks(ips []netip.Addr, blocks []string) []netip.Addr {
+	if len(blocks) == 0 {
+		return ips
+	}
+	dead := make(map[netip.Prefix]struct{}, len(blocks))
+	for _, raw := range blocks {
+		prefix, err := netip.ParsePrefix(raw)
+		if err == nil {
+			dead[prefix.Masked()] = struct{}{}
+		}
+	}
+	out := make([]netip.Addr, 0, len(ips))
+	for _, ip := range ips {
+		block := netip.PrefixFrom(ip, deadPrefixBits).Masked()
+		if _, skip := dead[block]; !skip {
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
 func (a *app) activeDeadPrefixes(ctx context.Context, cidrs []string) []string {
 	if len(cidrs) == 0 {
 		return nil

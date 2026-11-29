@@ -59,6 +59,21 @@ func TestDeadPrefixStatsSkipsNodeWideFailure(t *testing.T) {
 	}
 }
 
+func TestExcludePingDeadBlocksKeepsPartialBlocks(t *testing.T) {
+	deadBlock := netip.MustParsePrefix("192.0.2.0/24")
+	partial := netip.MustParsePrefix("198.51.100.0/24")
+	ips := []netip.Addr{
+		deadBlock.Addr(),
+		deadBlock.Addr().Next(),
+		partial.Addr(),
+		partial.Addr().Next(),
+	}
+	got := excludePingDeadBlocks(ips, []string{deadBlock.String()})
+	if len(got) != 2 || got[0] != partial.Addr() || got[1] != partial.Addr().Next() {
+		t.Fatalf("got %v, want the two addresses in the responsive block", got)
+	}
+}
+
 func TestScanTargetsExcludingBlocksRemovesDead24(t *testing.T) {
 	total, targets, err := scanTargetsExcludingBlocks(
 		[]string{"192.0.2.0/23"},
