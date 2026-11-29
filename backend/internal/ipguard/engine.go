@@ -2,6 +2,8 @@ package ipguard
 
 import (
 	"context"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -177,6 +179,8 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 		_ = a.persistScan(ctx, &job)
 		return errors.New(job.Error)
 	}
+	fingerprint := md5.Sum([]byte(shareURI))
+	job.ConfigHash = hex.EncodeToString(fingerprint[:])
 	protocol := nodeConnectivityProtocol(shareURI)
 	if protocol == "" {
 		job.Status = "interrupted"
@@ -197,6 +201,17 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 				a.releaseLock(job.lockKey(), job.ID)
 			}
 		}()
+		if job.Input.PingFirst {
+			// Ping a full 4096-address batch can exceed the normal 45-second
+			// lease. Keep the queue lease alive through the prefilter; runScan
+			// resumes its normal heartbeat once probing starts.
+			if !a.extendScanLease(ctx, &job, 3*time.Minute) {
+				job.Status = "interrupted"
+				job.Error = "扫描租约续期失败"
+				_ = a.persistScan(ctx, &job)
+				return errors.New(job.Error)
+			}
+		}
 	}
 	var ips []netip.Addr
 	if job.Scope == "incremental" {

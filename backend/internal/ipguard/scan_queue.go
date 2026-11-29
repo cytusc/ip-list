@@ -58,3 +58,26 @@ func (a *app) persistQueuedFinal(job *scanJob, status, message string) {
 		log.Printf("保存排队任务最终状态失败 job=%s: %v", job.ID, err)
 	}
 }
+
+// extendScanLease keeps the protocol lease alive through a long pre-scan
+// stage (ICMP prefilter). runScan later resumes its normal 45-second heartbeat;
+// without this extension a 4096-address ping pass can outlive the lease and
+// immediately interrupt the subsequent connectivity round.
+func (a *app) extendScanLease(ctx context.Context, job *scanJob, ttl time.Duration) bool {
+	leaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	result, err := a.redis.Eval(leaseCtx, `
+if redis.call('get',KEYS[1])==ARGV[1] then
+  return redis.call('expire',KEYS[1],ARGV[2])
+end
+return 0`, []string{job.lockKey()}, job.leaseID(), int(ttl/time.Second)).Int()
+	if err != nil {
+		log.Printf("延长扫描租约失败 job=%s: %v", job.ID, err)
+		return false
+	}
+	if result == 0 {
+		log.Printf("延长扫描租约失败 job=%s: 租约已不属于当前任务", job.ID)
+		return false
+	}
+	return true
+}
