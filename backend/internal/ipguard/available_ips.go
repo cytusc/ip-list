@@ -88,6 +88,11 @@ func (a *app) saveIPResults(ctx context.Context, job scanJob) error {
 	if err = tx.Commit(ctx); err != nil {
 		return err
 	}
+	if job.Input.Source == "asn_region" {
+		if err = a.updateASNSeedStats(ctx, job); err != nil {
+			log.Printf("更新 ASN 响应前缀统计失败 job=%s: %v", job.ID, err)
+		}
+	}
 	// /24 invalidation is an optimization; if it fails, keep the valid scan
 	// results and let the next round retry the marker. ASN region batches scan
 	// arbitrary provider space, so a /24 without a gRPC success is not evidence

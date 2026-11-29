@@ -349,6 +349,22 @@ CREATE TABLE IF NOT EXISTS asn_region_scan_state (
   source_hash text NOT NULL DEFAULT '',
   updated_at timestamptz NOT NULL DEFAULT now()
 );
+-- 已有可用 IP 的 /24 是历史响应前缀（TASS 里的 responsive prefix）。
+-- 它们比随机 /20 分片更可能继续出现可用 IP；调度优先扫这些 /24，
+-- 再扫包含它们的 /20 分片，最后才回退到全量分片轮转。
+CREATE TABLE IF NOT EXISTS asn_region_scan_seed_targets (
+  config_hash varchar(32) NOT NULL,
+  asn_id uuid NOT NULL REFERENCES asns(id) ON DELETE CASCADE,
+  cidr cidr NOT NULL CHECK (family(cidr::inet)=4),
+  country varchar(2) NOT NULL DEFAULT '',
+  last_scan_at timestamptz,
+  last_job_id text NOT NULL DEFAULT '',
+  attempts integer NOT NULL DEFAULT 0,
+  successes integer NOT NULL DEFAULT 0,
+  PRIMARY KEY(config_hash,asn_id,cidr)
+);
+CREATE INDEX IF NOT EXISTS asn_region_scan_seed_targets_due_idx
+  ON asn_region_scan_seed_targets(config_hash,last_scan_at);
 CREATE TABLE IF NOT EXISTS ip_block_locations (
   block cidr PRIMARY KEY CHECK (family(block::inet)=4),
   locations jsonb NOT NULL DEFAULT '[]'::jsonb,
