@@ -214,7 +214,6 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 		}
 	} else {
 		ips, err = a.scanIPsExcludingBlacklist(ctx, job.CIDRs)
-		job.Total = len(ips)
 	}
 	if err != nil {
 		job.Status = "interrupted"
@@ -222,6 +221,23 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 		_ = a.persistScan(ctx, &job)
 		return err
 	}
+	if job.Input.PingFirst && len(ips) > 0 {
+		checked := len(ips)
+		passed, pingErr := pingFilterIPs(ctx, ips, asnPingTimeout, job.Input.Concurrency)
+		switch {
+		case pingErr != nil:
+			log.Printf("ASN 地区 Ping 预筛不可用，直接测连通性 job=%s error=%q", job.ID, pingErr)
+		case len(passed) == 0:
+			// 目标网络可能整体屏蔽 ICMP，不能让一次全零预筛把所有地址都跳过。
+			log.Printf("ASN 地区 Ping 预筛无响应，回退直接测连通性 job=%s checked=%d", job.ID, checked)
+		default:
+			job.Input.PingChecked = checked
+			job.Input.PingPassed = len(passed)
+			log.Printf("ASN 地区 Ping 预筛 job=%s checked=%d passed=%d skipped=%d", job.ID, checked, len(passed), checked-len(passed))
+			ips = passed
+		}
+	}
+	job.Total = len(ips)
 	job.Completed, job.Success = 0, 0
 	job.Results = []scanResult{}
 	job.Status = "running"

@@ -349,7 +349,7 @@ func (a *app) launchNextASNRegionScan(ctx context.Context) error {
 	now := time.Now().UTC()
 	job := scanJob{
 		ID:        jobID,
-		Input:     scanInput{NodeID: nodeID, CIDRs: []string{cidr}, URL: asnRegionScanURL, Timeout: 5000, Concurrency: defaultNodeScanConcurrency, Source: "asn_region", ASNID: asnID, ASNNumber: asnNumber, Country: country},
+		Input:     scanInput{NodeID: nodeID, CIDRs: []string{cidr}, URL: asnRegionScanURL, Timeout: 5000, Concurrency: defaultNodeScanConcurrency, Source: "asn_region", ASNID: asnID, ASNNumber: asnNumber, Country: country, PingFirst: true},
 		Protocol:  connectivityProtocol,
 		Round:     1,
 		Scope:     "full",

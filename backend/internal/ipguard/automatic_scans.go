@@ -266,6 +266,9 @@ func (a *app) automaticScanSample(ctx context.Context, protocol string) (scanInp
 		input.ASNID = ""
 		input.ASNNumber = 0
 		input.Country = ""
+		input.PingFirst = false
+		input.PingChecked = 0
+		input.PingPassed = 0
 	}
 	// Upgrade the former default without changing deliberate custom settings.
 	if input.Concurrency == 5 {

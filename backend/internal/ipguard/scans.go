@@ -61,6 +61,10 @@ type scanInput struct {
 	ASNID     string `json:"asn_id,omitempty"`
 	ASNNumber int64  `json:"asn_number,omitempty"`
 	Country   string `json:"country,omitempty"`
+	// 后台 ASN 批次先做 ICMP 预筛，减少无效的代理连接尝试。
+	PingFirst   bool `json:"ping_first,omitempty"`
+	PingChecked int  `json:"ping_checked,omitempty"`
+	PingPassed  int  `json:"ping_passed,omitempty"`
 }
 type scanResult struct {
 	Certificate   *certificateCheck `json:"certificate,omitempty"`

@@ -66,6 +66,11 @@ export function ProbeDetail({ initial }: { initial: ScanRecord & PageResult<Scan
                 AS{record.input.asn_number} · {record.input.country || "地区"} 地区后台批次
               </span>
             ) : null}
+            {record.input?.ping_checked ? (
+              <span>
+                Ping 预筛 {record.input.ping_checked} → {record.input.ping_passed ?? 0}
+              </span>
+            ) : null}
             <span>第 {record.round} 轮</span>
             <span>
               {record.scope === "incremental" ? "增量检测" : record.scope === "available" ? "复测可用 IP" : "全量扫描"}
