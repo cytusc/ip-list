@@ -61,6 +61,11 @@ export function ProbeDetail({ initial }: { initial: ScanRecord & PageResult<Scan
           </div>
           <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
             <span>{record.protocol === "grpc" ? connectivityLabel : protocolLabels[record.protocol] || record.protocol}</span>
+            {record.input?.source === "asn_region" && record.input.asn_number ? (
+              <span className="font-medium text-foreground">
+                AS{record.input.asn_number} · {record.input.country || "地区"} 地区后台批次
+              </span>
+            ) : null}
             <span>第 {record.round} 轮</span>
             <span>
               {record.scope === "incremental" ? "增量检测" : record.scope === "available" ? "复测可用 IP" : "全量扫描"}
@@ -83,7 +88,9 @@ export function ProbeDetail({ initial }: { initial: ScanRecord & PageResult<Scan
             {record.input?.concurrency ?? "—"} ·{" "}
             {record.input?.interval_minutes
               ? `自动巡检间隔 ${record.input.interval_minutes} 分钟`
-              : "单次检测"}
+              : record.input?.source === "asn_region"
+                ? "后台按 ASN 地区自动排队"
+                : "单次检测"}
           </p>
         </div>
         {running && (

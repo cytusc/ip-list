@@ -1,0 +1,67 @@
+package ipguard
+
+import (
+	"testing"
+)
+
+func TestSplitScanCIDRBounded(t *testing.T) {
+	tests := []struct {
+		cidr string
+		want []string
+	}{
+		{"198.51.100.0/24", []string{"198.51.100.0/24"}},
+		{"198.51.100.7/32", []string{"198.51.100.7/32"}},
+		{"198.51.0.0/16", []string{
+			"198.51.0.0/20", "198.51.16.0/20", "198.51.32.0/20", "198.51.48.0/20",
+			"198.51.64.0/20", "198.51.80.0/20", "198.51.96.0/20", "198.51.112.0/20",
+			"198.51.128.0/20", "198.51.144.0/20", "198.51.160.0/20", "198.51.176.0/20",
+			"198.51.192.0/20", "198.51.208.0/20", "198.51.224.0/20", "198.51.240.0/20",
+		}},
+	}
+	for _, test := range tests {
+		got, err := splitScanCIDR(test.cidr, asnRegionScanBatch)
+		if err != nil {
+			t.Fatalf("%s: %v", test.cidr, err)
+		}
+		if len(got) != len(test.want) {
+			t.Fatalf("%s: got %d chunks, want %d", test.cidr, len(got), len(test.want))
+		}
+		for i := range got {
+			if got[i] != test.want[i] {
+				t.Fatalf("%s: chunk %d got %s, want %s", test.cidr, i, got[i], test.want[i])
+			}
+		}
+	}
+}
+
+func TestSplitScanCIDRRejectsIPv6(t *testing.T) {
+	if _, err := splitScanCIDR("2001:db8::/32", asnRegionScanBatch); err == nil {
+		t.Fatal("accepted IPv6 prefix")
+	}
+}
+
+func TestCIDRAddressCount(t *testing.T) {
+	if got := cidrAddressCount("198.51.100.0/24"); got != 256 {
+		t.Fatalf("got %d, want 256", got)
+	}
+	if got := cidrAddressCount("198.51.0.0/16"); got != 65536 {
+		t.Fatalf("got %d, want 65536", got)
+	}
+}
+
+func TestDesiredASNChunksDeduplicates(t *testing.T) {
+	cidrs, countries := desiredASNChunks([]asnRegionPrefix{
+		{prefix: "198.51.100.0/24", country: "JP"},
+		{prefix: "198.51.100.0/24", country: "JP"},
+		{prefix: "198.51.101.0/24", country: "HK"},
+	})
+	if len(cidrs) != 2 || len(countries) != 2 {
+		t.Fatalf("got %d cidrs/%d countries, want 2/2", len(cidrs), len(countries))
+	}
+	if cidrs[0] != "198.51.100.0/24" || countries[0] != "JP" {
+		t.Fatalf("unexpected first chunk %s/%s", cidrs[0], countries[0])
+	}
+	if cidrs[1] != "198.51.101.0/24" || countries[1] != "HK" {
+		t.Fatalf("unexpected second chunk %s/%s", cidrs[1], countries[1])
+	}
+}

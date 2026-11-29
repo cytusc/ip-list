@@ -114,6 +114,7 @@ func (a *app) StartBackground(ctx context.Context) error {
 	go a.maintainNodeHealth(ctx)
 	go a.resumeNodeSchedules(ctx)
 	go a.maintainAutomaticScans(ctx)
+	go a.maintainASNRegionScans(ctx)
 	go afterStartup(ctx, 3*time.Minute, maintenance.maintainNetworkMetadata)
 	go a.maintainDNS(ctx)
 	return nil

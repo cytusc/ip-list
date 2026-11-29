@@ -238,6 +238,7 @@ function ActiveBanner({
           </p>
           <div className="mt-3 text-sm">
             <p className="mb-1 text-xs text-muted-foreground">{running ? "当前检测网段" : "本轮网段"}</p>
+            <ASNRegionLabel input={record?.input} />
             <NetworkSummary cidrs={active.cidrs ?? record?.cidrs ?? []} networks={networks} />
           </div>
           {running && (
@@ -306,6 +307,7 @@ function RecordTable({
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
+                    <ASNRegionLabel input={item.input} />
                     <NetworkSummary cidrs={item.cidrs} networks={networks} />
                     <p className="mt-0.5 text-xs text-muted-foreground">
                       {item.scope === "incremental" ? "增量 · 当前批次" : `第 ${item.round} 轮 · ${item.scope === "available" ? "复测" : "全量"}`}
@@ -389,6 +391,7 @@ function RecordTable({
                       href={`/probes/detail?id=${encodeURIComponent(item.id)}`}
                       className="font-medium after:absolute after:inset-0 after:content-[''] group-hover:text-primary"
                     >
+                      <ASNRegionLabel input={item.input} />
                       <NetworkSummary cidrs={item.cidrs} networks={networks} />
                     </Link>
                   </TableCell>
@@ -474,6 +477,15 @@ function RecordTable({
         </Table>
       </div>
     </>
+  );
+}
+
+function ASNRegionLabel({ input }: { input?: ScanRecord["input"] }) {
+  if (!input || input.source !== "asn_region" || !input.asn_number) return null;
+  return (
+    <p className="mb-1 text-[11px] font-medium text-muted-foreground">
+      AS{input.asn_number} · {input.country || "地区"} 地区
+    </p>
   );
 }
 

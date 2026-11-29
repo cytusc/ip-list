@@ -259,6 +259,13 @@ func (a *app) automaticScanSample(ctx context.Context, protocol string) (scanInp
 		if err = json.Unmarshal(saved, &input); err != nil {
 			return input, "", "", "", err
 		}
+		// An ASN-region batch may be the newest round; it must not leak its source
+		// metadata or CIDR list into a normal network auto scan.
+		input.CIDRs = nil
+		input.Source = ""
+		input.ASNID = ""
+		input.ASNNumber = 0
+		input.Country = ""
 	}
 	// Upgrade the former default without changing deliberate custom settings.
 	if input.Concurrency == 5 {

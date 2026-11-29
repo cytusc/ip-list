@@ -84,6 +84,11 @@ export type ScanInput = {
   concurrency: number;
   interval_minutes: number;
   full_every: number;
+  /** asn_region 表示后台按 ASN 已选地区自动排队的一批扫描。 */
+  source?: "asn_region" | string;
+  asn_id?: string;
+  asn_number?: number;
+  country?: string;
 };
 export type ScanJob = {
   protocol?: string;

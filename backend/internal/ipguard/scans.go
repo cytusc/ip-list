@@ -56,6 +56,11 @@ type scanInput struct {
 	Concurrency     int      `json:"concurrency"`
 	IntervalMinutes int      `json:"interval_minutes"`
 	FullEvery       int      `json:"full_every"`
+	// ASN 地区后台任务附带来源信息，供检测记录区分普通网段任务。
+	Source    string `json:"source,omitempty"`
+	ASNID     string `json:"asn_id,omitempty"`
+	ASNNumber int64  `json:"asn_number,omitempty"`
+	Country   string `json:"country,omitempty"`
 }
 type scanResult struct {
 	Certificate   *certificateCheck `json:"certificate,omitempty"`

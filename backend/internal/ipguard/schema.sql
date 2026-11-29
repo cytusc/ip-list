@@ -329,6 +329,24 @@ CREATE TABLE IF NOT EXISTS asn_prefixes (
   PRIMARY KEY(asn_id,prefix)
 );
 CREATE INDEX IF NOT EXISTS asn_prefixes_country_idx ON asn_prefixes(asn_id,country,prefix);
+
+-- ASN 地区后台测试按最多 4096 个地址切成独立批次，避免一次展开整段 ASN
+-- 网段。source_hash 仅在所选地区前缀变化时重建分片，保留已扫描进度。
+CREATE TABLE IF NOT EXISTS asn_region_scan_chunks (
+  asn_id uuid NOT NULL REFERENCES asns(id) ON DELETE CASCADE,
+  cidr cidr NOT NULL CHECK (family(cidr::inet)=4),
+  country varchar(2) NOT NULL DEFAULT '',
+  last_scan_at timestamptz,
+  last_job_id text NOT NULL DEFAULT '',
+  PRIMARY KEY(asn_id,cidr)
+);
+CREATE INDEX IF NOT EXISTS asn_region_scan_chunks_due_idx
+  ON asn_region_scan_chunks(asn_id,last_scan_at);
+CREATE TABLE IF NOT EXISTS asn_region_scan_state (
+  asn_id uuid PRIMARY KEY REFERENCES asns(id) ON DELETE CASCADE,
+  source_hash text NOT NULL DEFAULT '',
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS ip_block_locations (
   block cidr PRIMARY KEY CHECK (family(block::inet)=4),
   locations jsonb NOT NULL DEFAULT '[]'::jsonb,
