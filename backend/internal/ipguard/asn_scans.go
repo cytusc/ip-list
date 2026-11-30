@@ -81,27 +81,30 @@ func (a *app) runASNRegionScanScheduler(ctx context.Context) {
 		log.Printf("刷新 ASN 地区测试分片失败: %v", err)
 		return
 	}
-	active, err := a.hasActiveASNRegionScan(ctx)
+	const maxActive = 2
+	active, err := a.countActiveASNRegionScans(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("检查 ASN 地区测试队列失败: %v", err)
 		}
 		return
 	}
-	if active {
-		return
-	}
-	if err := a.launchNextASNRegionScan(ctx); err != nil && ctx.Err() == nil {
-		log.Printf("创建 ASN 地区测试任务失败: %v", err)
+	for active < maxActive {
+		if err := a.launchNextASNRegionScan(ctx); err != nil {
+			if ctx.Err() == nil {
+				log.Printf("创建 ASN 地区测试任务失败: %v", err)
+			}
+			return
+		}
+		active++
 	}
 }
 
-func (a *app) hasActiveASNRegionScan(ctx context.Context) (bool, error) {
-	var active bool
-	err := a.db.QueryRow(ctx, `SELECT
- EXISTS(SELECT 1 FROM engine_jobs WHERE kind='node_scan' AND status IN ('pending','running'))
- OR EXISTS(SELECT 1 FROM node_scan_rounds WHERE status IN ('queued','running')
-   AND updated_at > now()-interval '3 minutes')`).Scan(&active)
+func (a *app) countActiveASNRegionScans(ctx context.Context) (int, error) {
+	var active int
+	err := a.db.QueryRow(ctx, `SELECT count(*) FROM node_scan_rounds
+ WHERE status IN ('queued','running')
+  AND updated_at > now()-interval '3 minutes'`).Scan(&active)
 	return active, err
 }
 
@@ -391,6 +394,32 @@ func (a *app) syncASNRegionNeighborTargets(ctx context.Context, configHash strin
 	return err
 }
 
+// markDuplicateASNRegionTargets records a completed scan's timestamp on the
+// same /24 in other ASN target rows. A /24 is one physical address range:
+// scanning it once is enough for every ASN that references it.
+func (a *app) markDuplicateASNRegionTargets(ctx context.Context, configHash string) error {
+	if configHash == "" {
+		return nil
+	}
+	if _, err := a.db.Exec(ctx, `UPDATE asn_region_scan_seed_targets s
+ SET last_scan_at=r.finished_at,last_job_id=r.job_id
+ FROM node_scan_rounds r
+ WHERE s.config_hash=$1 AND r.cidrs[1]::cidr=s.cidr
+  AND r.input->>'source'='asn_region'
+  AND r.status='completed' AND r.finished_at > now()-interval '24 hours'
+  AND (s.last_scan_at IS NULL OR s.last_scan_at < r.finished_at)`, configHash); err != nil {
+		return err
+	}
+	_, err := a.db.Exec(ctx, `UPDATE asn_region_scan_neighbor_targets n
+ SET last_scan_at=r.finished_at,last_job_id=r.job_id
+ FROM node_scan_rounds r
+ WHERE n.config_hash=$1 AND r.cidrs[1]::cidr=n.cidr
+  AND r.input->>'source'='asn_region'
+  AND r.status='completed' AND r.finished_at > now()-interval '24 hours'
+  AND (n.last_scan_at IS NULL OR n.last_scan_at < r.finished_at)`, configHash)
+	return err
+}
+
 func (a *app) nextASNNeighborTarget(ctx context.Context, configHash string) (asnSeedTarget, bool, error) {
 	var target asnSeedTarget
 	err := a.db.QueryRow(ctx, `SELECT n.asn_id::text,a.asn_number,n.cidr::text,n.country
@@ -399,6 +428,10 @@ func (a *app) nextASNNeighborTarget(ctx context.Context, configHash string) (asn
  WHERE n.config_hash=$1 AND n.country=ANY(a.region_countries)
   AND NOT EXISTS(SELECT 1 FROM asn_region_scan_seed_targets s
    WHERE s.config_hash=n.config_hash AND s.asn_id=n.asn_id AND s.cidr=n.cidr)
+  AND NOT EXISTS(SELECT 1 FROM node_scan_rounds r
+   WHERE r.cidrs[1]::cidr=n.cidr AND r.status IN ('queued','running','completed')
+    AND r.input->>'source'='asn_region'
+    AND r.updated_at > now()-interval '24 hours')
   AND (n.last_scan_at IS NULL OR n.last_scan_at < now()-make_interval(hours=>$2))
  ORDER BY (SELECT count(*) FROM node_ip_pool p
    WHERE p.protocol='grpc' AND p.config_hash=n.config_hash AND p.available AND p.ip <<= n.source_cidr) DESC,
@@ -419,6 +452,10 @@ func (a *app) nextASNSeedTarget(ctx context.Context, configHash string) (asnSeed
  FROM asn_region_scan_seed_targets s
  JOIN asns a ON a.id=s.asn_id
  WHERE s.config_hash=$1 AND s.country=ANY(a.region_countries)
+  AND NOT EXISTS(SELECT 1 FROM node_scan_rounds r
+   WHERE r.cidrs[1]::cidr=s.cidr AND r.status IN ('queued','running','completed')
+    AND r.input->>'source'='asn_region'
+    AND r.updated_at > now()-interval '24 hours')
   AND (s.last_scan_at IS NULL OR s.last_scan_at < now()-make_interval(hours=>$2))
  ORDER BY (SELECT count(*) FROM node_ip_pool p
    WHERE p.protocol='grpc' AND p.config_hash=s.config_hash AND p.available AND p.ip <<= s.cidr) DESC,
@@ -470,6 +507,9 @@ func (a *app) launchNextASNRegionScan(ctx context.Context) error {
 		log.Printf("刷新 ASN 响应前缀种子失败 config=%s: %v", configHash, err)
 		return nil
 	}
+	if err = a.markDuplicateASNRegionTargets(ctx, configHash); err != nil {
+		log.Printf("同步 ASN 重复前缀进度失败 config=%s: %v", configHash, err)
+	}
 	seed, ok, seedErr := a.nextASNSeedTarget(ctx, configHash)
 	if seedErr != nil {
 		return seedErr
@@ -480,6 +520,9 @@ func (a *app) launchNextASNRegionScan(ctx context.Context) error {
 	if err = a.syncASNRegionNeighborTargets(ctx, configHash); err != nil {
 		log.Printf("刷新 ASN 相邻前缀失败 config=%s: %v", configHash, err)
 		return nil
+	}
+	if err = a.markDuplicateASNRegionTargets(ctx, configHash); err != nil {
+		log.Printf("同步 ASN 重复前缀进度失败 config=%s: %v", configHash, err)
 	}
 	neighbor, ok, neighborErr := a.nextASNNeighborTarget(ctx, configHash)
 	if neighborErr != nil {
