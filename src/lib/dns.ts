@@ -2,6 +2,7 @@ export type DNSConfig = {
   website_enabled: boolean;
   website_url: string;
   domain: string;
+  provider: string;
   enabled: boolean;
   interval_seconds: number;
   ttl: number;

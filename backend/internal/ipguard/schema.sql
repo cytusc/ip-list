@@ -202,14 +202,19 @@ END $$;
 -- One DNS policy; ownership and history survive restarts and domain changes.
 CREATE TABLE IF NOT EXISTS dns_settings (
  id boolean PRIMARY KEY DEFAULT true CHECK(id),
- config jsonb NOT NULL DEFAULT '{"domain":"reiiv.com","enabled":false,"interval_seconds":300,"ttl":300,"max_ips":10,"window_minutes":5,"min_success_percent":90,"probe_id":"","protocol":""}',
+ config jsonb NOT NULL DEFAULT '{"domain":"9929.kdns.fr","provider":"cloudflare","enabled":false,"interval_seconds":300,"ttl":300,"max_ips":10,"window_minutes":5,"min_success_percent":90,"probe_id":"","protocol":""}',
  requested text NOT NULL DEFAULT '',
  running boolean NOT NULL DEFAULT false,
  next_run_at timestamptz NOT NULL DEFAULT now(),
  report jsonb NOT NULL DEFAULT '{}'
 );
 INSERT INTO dns_settings(id) VALUES(true) ON CONFLICT DO NOTHING;
-ALTER TABLE dns_settings ALTER COLUMN config SET DEFAULT '{"domain":"reiiv.com","enabled":false,"interval_seconds":300,"ttl":300,"max_ips":10,"window_minutes":5,"min_success_percent":90,"probe_id":"","protocol":""}';
+ALTER TABLE dns_settings ALTER COLUMN config SET DEFAULT '{"domain":"9929.kdns.fr","provider":"cloudflare","enabled":false,"interval_seconds":300,"ttl":300,"max_ips":10,"window_minutes":5,"min_success_percent":90,"probe_id":"","protocol":""}';
+-- Move existing installs off the expiring reiiv.com default to the
+-- Cloudflare-hosted 9929.kdns.fr zone. This migration changes only the stored
+-- domain/provider; neither old nor new DNS records are touched here.
+UPDATE dns_settings SET config=jsonb_set(jsonb_set(config,'{domain}','"9929.kdns.fr"',true),'{provider}','"cloudflare"',true)
+ WHERE COALESCE(config->>'domain','') IN ('reiiv.com','9929.kdns.fr');
 UPDATE dns_settings SET config=jsonb_set(config,'{min_success_percent}','90')
  WHERE COALESCE((config->>'min_success_percent')::int,0)=0;
 CREATE TABLE IF NOT EXISTS dns_managed_records (

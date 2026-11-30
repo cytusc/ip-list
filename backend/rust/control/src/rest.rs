@@ -2250,9 +2250,25 @@ async fn ip_locations(
 // DNS policy API and plan-queue
 // ---------------------------------------------------------------------------
 
-fn dns_credentials_ready() -> bool {
-    std::env::var("HUAWEICLOUD_SDK_AK").map(|v| !v.is_empty()).unwrap_or(false)
-        && std::env::var("HUAWEICLOUD_SDK_SK").map(|v| !v.is_empty()).unwrap_or(false)
+fn env_nonempty(key: &str) -> bool {
+    std::env::var(key).map(|v| !v.is_empty()).unwrap_or(false)
+}
+
+fn dns_provider_name(config: &Value) -> &str {
+    match config.get("provider").and_then(Value::as_str).unwrap_or("") {
+        "cloudflare" => "cloudflare",
+        _ => "huawei",
+    }
+}
+
+fn dns_credentials_ready(provider: &str) -> bool {
+    match provider {
+        "cloudflare" => {
+            env_nonempty("CLOUDFLARE_API_TOKEN")
+                || (env_nonempty("CLOUDFLARE_EMAIL") && env_nonempty("CLOUDFLARE_API_KEY"))
+        }
+        _ => env_nonempty("HUAWEICLOUD_SDK_AK") && env_nonempty("HUAWEICLOUD_SDK_SK"),
+    }
 }
 
 async fn get_dns(
@@ -2301,9 +2317,10 @@ async fn get_dns(
             Err(response) => return response,
         }
     };
+    let credentials_ready = dns_credentials_ready(dns_provider_name(&config));
     Json(json!({
         "config": config,
-        "credentials_ready": dns_credentials_ready(),
+        "credentials_ready": credentials_ready,
         "running": running,
         "requested": requested,
         "next_run_at": next_run,
@@ -2321,6 +2338,15 @@ async fn save_dns(State(state): State<AppState>, headers: HeaderMap, body: Bytes
         Ok(value) => value,
         Err(_) => return error(StatusCode::BAD_REQUEST, "请求格式错误，请检查字段类型和内容"),
     };
+    if !matches!(
+        config.get("provider").and_then(Value::as_str).unwrap_or("huawei"),
+        "huawei" | "cloudflare"
+    ) {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "DNS 服务商只能是 huawei 或 cloudflare",
+        );
+    }
     let interval = config
         .get("interval_seconds")
         .and_then(Value::as_i64)
@@ -2357,13 +2383,28 @@ async fn request_dns(
     if mode != "preview" && mode != "sync" {
         return error(StatusCode::NOT_FOUND, "未知 DNS 操作");
     }
-    if !dns_credentials_ready() {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, "请先在服务器配置华为云 AK/SK 并重启服务");
-    }
     let client = match database(&state).await {
         Ok(value) => value,
         Err(response) => return response,
     };
+    let provider: String = match client
+        .query_one(
+            "SELECT COALESCE(config->>'provider','huawei') FROM dns_settings WHERE id",
+            &[],
+        )
+        .await
+    {
+        Ok(row) => row.get(0),
+        Err(err) => return db_failure(err),
+    };
+    if !dns_credentials_ready(&provider) {
+        let message = if provider == "cloudflare" {
+            "请先在服务器配置 CLOUDFLARE_API_TOKEN（或 CLOUDFLARE_EMAIL + CLOUDFLARE_API_KEY）并重启服务"
+        } else {
+            "请先在服务器配置华为云 AK/SK 并重启服务"
+        };
+        return error(StatusCode::UNPROCESSABLE_ENTITY, message);
+    }
     match client
         .execute(
             "UPDATE dns_settings SET requested=$1 WHERE id AND requested=''",

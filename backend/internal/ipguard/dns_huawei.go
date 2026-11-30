@@ -30,11 +30,11 @@ type dnsProvider interface {
 
 type huaweiDNS struct{ client *dns.DnsClient }
 
-func dnsCredentialsReady() bool {
+func huaweiCredentialsReady() bool {
 	return os.Getenv("HUAWEICLOUD_SDK_AK") != "" && os.Getenv("HUAWEICLOUD_SDK_SK") != ""
 }
 func newHuaweiDNS() (dnsProvider, error) {
-	if !dnsCredentialsReady() {
+	if !huaweiCredentialsReady() {
 		return nil, fmt.Errorf("请在 Go 服务配置 HUAWEICLOUD_SDK_AK 和 HUAWEICLOUD_SDK_SK 并重启")
 	}
 	r, err := region.SafeValueOf(env("HUAWEICLOUD_DNS_REGION", "cn-north-4"))
@@ -133,8 +133,10 @@ func (h *huaweiDNS) Apply(ctx context.Context, zone string, r dnsPlanRecord, ttl
 const dnsNoReplacement = "本记录暂无健康替代 IP，保留全部原解析，等待恢复或人工核查"
 
 // Manage country names and the optional website name on the default line.
-// Existing records are adopted; weighted duplicates or CNAME conflicts are blocked.
-func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, _ map[string]bool, uncertain bool) []dnsPlanRecord {
+// A nil managed set adopts existing records (Huawei); a non-nil set restricts
+// writes to records this policy already owns (Cloudflare), protecting other
+// existing names in the same zone.
+func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, managed map[string]bool, uncertain bool) []dnsPlanRecord {
 	desired := dnsDesired(c, candidates)
 	byKey := map[string][]dnsRemoteRecord{}
 	cnames := map[string]bool{}
@@ -152,6 +154,12 @@ func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteReco
 		key := dnsRecordKey(r.Name, r.Type)
 		byKey[key] = append(byKey[key], r)
 		if _, ok := desired[key]; !ok {
+			// A Cloudflare zone can already contain unrelated country-looking
+			// records (for example us.9929.kdns.fr). Only take over records
+			// this policy has written before; leave other existing names alone.
+			if managed != nil && !managed[key] {
+				continue
+			}
 			desired[key] = dnsPlanRecord{Name: r.Name, Type: r.Type, Country: strings.ToUpper(prefix), Desired: []string{}, Current: []string{}}
 		}
 	}
@@ -167,6 +175,10 @@ func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteReco
 		}
 		sort.Strings(r.Desired)
 		switch {
+		case managed != nil && len(existing) > 0 && !managed[key]:
+			r.Action = "hold"
+			r.Desired = append([]string{}, r.Current...)
+			r.Reason = "云端已存在未被本策略接管的同名记录，请先手动确认或删除"
 		case uncertain:
 			r.Action = "hold"
 			r.Desired = append([]string{}, r.Current...)

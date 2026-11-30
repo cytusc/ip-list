@@ -17,7 +17,7 @@ import (
 )
 
 func dnsTestConfig() dnsConfig {
-	return dnsConfig{Domain: "reiiv.com", Interval: 300, TTL: 300, MaxIPs: 10, Window: 5, MinSuccess: 80}
+	return dnsConfig{Domain: "reiiv.com", Provider: "huawei", Interval: 300, TTL: 300, MaxIPs: 10, Window: 5, MinSuccess: 80}
 }
 
 func TestDNSCandidateProvider(t *testing.T) {

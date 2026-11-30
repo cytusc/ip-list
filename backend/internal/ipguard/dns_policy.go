@@ -17,6 +17,7 @@ type dnsConfig struct {
 	WebsiteEnabled bool   `json:"website_enabled"`
 	WebsiteURL     string `json:"website_url"`
 	Domain         string `json:"domain"`
+	Provider       string `json:"provider"`
 	Enabled        bool   `json:"enabled"`
 	Interval       int    `json:"interval_seconds"`
 	TTL            int32  `json:"ttl"`
@@ -37,7 +38,11 @@ func (c *dnsConfig) validate() error {
 	}
 	c.Domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.Domain), "."))
 	if len(c.Domain) > 253 || !regexp.MustCompile(`^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`).MatchString(c.Domain) {
-		return fmt.Errorf("请输入有效的托管域名，例如 reiiv.com")
+		return fmt.Errorf("请输入有效的托管域名，例如 9929.kdns.fr")
+	}
+	c.Provider = dnsProviderName(c.Provider)
+	if c.Provider != "huawei" && c.Provider != "cloudflare" {
+		return fmt.Errorf("DNS 服务商只能是 huawei 或 cloudflare")
 	}
 	if c.Interval < 60 || c.Interval > 86400 || c.TTL < 60 || c.TTL > 86400 || c.MaxIPs < 1 || c.MaxIPs > 50 || c.Window < 2 || c.Window > 60 || c.MinSuccess < 1 || c.MinSuccess > 100 {
 		return fmt.Errorf("更新间隔和 TTL 需为 60–86400 秒，每组 1–50 个 IP，观察窗口 2–60 分钟，成功率 1–100%%")

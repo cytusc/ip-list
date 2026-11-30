@@ -31,6 +31,9 @@ function countryName(code: string) {
   try { return new Intl.DisplayNames(["zh-CN"], { type: "region" }).of(code) || code; }
   catch { return code || "未知"; }
 }
+function dnsProviderLabel(provider?: string) {
+  return provider === "cloudflare" ? "Cloudflare DNS" : "华为云 DNS";
+}
 
 function sameDNSConfig(a: DNSConfig, b: DNSConfig) {
   return (Object.keys(a) as (keyof DNSConfig)[]).every(key => a[key] === b[key])
@@ -90,7 +93,7 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
       <div className="flex flex-wrap items-start justify-between gap-5 bg-gradient-to-r from-blue-50/80 via-white to-white px-5 py-6 sm:px-6">
         <div className="flex items-start gap-4">
           <div className="hidden size-12 shrink-0 items-center justify-center rounded-2xl border border-blue-100 bg-white text-blue-600 shadow-sm sm:flex"><Globe className="size-6" /></div>
-          <div><div className="mb-2 flex flex-wrap items-center gap-2"><span className="text-[11px] font-semibold tracking-widest text-blue-700">DNS CONTROL</span><Badge variant="outline" className={cn("gap-1 border-0 text-[11px]", status.credentials_ready ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800")}><ShieldCheck className="size-3" />{status.credentials_ready ? "华为云凭据已配置" : "待配置华为云"}</Badge></div>
+          <div><div className="mb-2 flex flex-wrap items-center gap-2"><span className="text-[11px] font-semibold tracking-widest text-blue-700">DNS CONTROL</span><Badge variant="outline" className={cn("gap-1 border-0 text-[11px]", status.credentials_ready ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800")}><ShieldCheck className="size-3" />{status.credentials_ready ? `${dnsProviderLabel(status.config.provider)} 凭据已配置` : `待配置 ${dnsProviderLabel(status.config.provider)}`}</Badge></div>
             <h1 className="text-2xl font-semibold tracking-tight">域名解析</h1>
             <p className="mt-2 max-w-xl text-sm leading-6 text-muted-foreground">将探针验证可用的 IP 按地区发布，让每一次解析变化都清晰可见。</p>
           </div>
@@ -98,13 +101,13 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
         <div className="flex gap-2 self-center"><Button variant="outline" className="bg-white" disabled={pending || busy || dirty || !status.credentials_ready} onClick={() => run("preview")}><Search />预览变化</Button><Button disabled={pending || busy || dirty || !status.credentials_ready} onClick={() => run("sync")}><RefreshCw className={cn(busy && "animate-spin motion-reduce:animate-none")} />立即同步</Button></div>
       </div>
       <div className="grid grid-cols-2 divide-x divide-slate-100 border-t border-slate-100 bg-slate-50/50 lg:grid-cols-4">
-        <div className="px-5 py-4 sm:px-6"><p className="mb-1.5 text-xs text-slate-500">托管域名</p><p className="truncate font-mono text-sm font-medium" title={status.config.domain}>{status.config.domain || "尚未配置"}</p></div>
+        <div className="px-5 py-4 sm:px-6"><p className="mb-1.5 text-xs text-slate-500">托管域名 · {dnsProviderLabel(status.config.provider)}</p><p className="truncate font-mono text-sm font-medium" title={status.config.domain}>{status.config.domain || "尚未配置"}</p></div>
         <div className="px-5 py-4 sm:px-6"><p className="mb-1.5 text-xs text-slate-500">本轮解析记录</p><p className="text-sm font-medium"><span className="mr-1.5 text-lg tabular-nums">{records.data.total}</span><span className="text-xs font-normal text-slate-500">条记录</span></p></div>
         <div className="border-t border-slate-100 px-5 py-4 sm:px-6 lg:border-t-0"><p className="mb-1.5 text-xs text-slate-500">定时同步</p><p className="flex items-center gap-2 text-sm font-medium"><span className={cn("size-1.5 rounded-full", status.config.enabled ? "bg-emerald-500" : "bg-slate-400")} />{status.config.enabled ? `每 ${status.config.interval_seconds} 秒` : "已关闭"}</p></div>
         <div className="border-t border-slate-100 px-5 py-4 sm:px-6 lg:border-t-0"><p className="mb-1.5 text-xs text-slate-500">最近任务</p><p className="text-sm font-medium">{busy ? "正在处理…" : report.finished_at ? timeText(report.finished_at) : "尚无任务"}</p></div>
       </div>
     </section>
-    {!status.credentials_ready && <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm leading-6 text-amber-900">请先在服务器配置华为云 DNS 凭据，完成连接后即可预览和同步。</div>}
+    {!status.credentials_ready && <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm leading-6 text-amber-900">请先在服务器配置 {dnsProviderLabel(status.config.provider)} 凭据，完成连接后即可预览和同步。</div>}
     <div aria-live="polite" className="space-y-2 text-sm">
       {busy && <p className="flex items-center gap-2 rounded-xl border border-blue-100 bg-blue-50 px-4 py-3 text-blue-800"><Loader2 className="size-4 animate-spin motion-reduce:animate-none" />{status.running ? "正在检查探针与云端解析…" : "任务已排队…"}</p>}
       {dirty && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-amber-900"><span>策略有未保存的修改，保存后可预览或同步。</span><Button variant="ghost" size="sm" onClick={() => setTab("policy")}>查看策略<ArrowRight className="size-3.5" /></Button></div>}
@@ -146,7 +149,14 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
         <div className="flex items-center gap-3"><Label htmlFor="dns-enabled">定时同步</Label><Switch id="dns-enabled" checked={config.enabled} disabled={pending || busy} onCheckedChange={value => update("enabled", value)} /></div>
       </div>
       <fieldset disabled={pending || busy} className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-        <div className="space-y-2"><Label htmlFor="dns-domain">托管域名</Label><Input id="dns-domain" value={config.domain} required placeholder="reiiv.com" onChange={e => update("domain", e.target.value)} /></div>
+        <div className="space-y-2"><Label htmlFor="dns-provider">DNS 服务商</Label>
+          <Select value={config.provider || "huawei"} onValueChange={value => update("provider", value)} disabled={pending || busy}>
+            <SelectTrigger id="dns-provider"><SelectValue /></SelectTrigger>
+            <SelectContent><SelectItem value="cloudflare">Cloudflare DNS</SelectItem><SelectItem value="huawei">华为云 DNS</SelectItem></SelectContent>
+          </Select>
+          <p className="text-xs leading-5 text-muted-foreground">域名必须已在所选服务商托管；Cloudflare 只修改本策略已接管的记录，华为云会接管已有国家/地区记录。</p>
+        </div>
+        <div className="space-y-2"><Label htmlFor="dns-domain">托管域名</Label><Input id="dns-domain" value={config.domain} required placeholder="9929.kdns.fr" onChange={e => update("domain", e.target.value)} /></div>
         {([
           ["interval_seconds", "更新间隔（秒）", 60, 86400], ["ttl", "TTL（秒）", 60, 86400],
           ["max_ips", "每个地区每种记录最多 IP 数", 1, 50], ["min_success_percent", "最低采样成功率（%）", 1, 100], ["window_minutes", "探针观察窗口（分钟）", 2, 60],

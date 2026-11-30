@@ -136,7 +136,7 @@ func (a *app) getDNS(w http.ResponseWriter, r *http.Request) {
 		dbError(w, err)
 		return
 	}
-	respond(w, 200, map[string]any{"config": c, "credentials_ready": dnsCredentialsReady(), "running": running, "requested": requested, "next_run_at": next, "report": json.RawMessage(report), "history": json.RawMessage(history)})
+	respond(w, 200, map[string]any{"config": c, "credentials_ready": dnsCredentialsReady(c.Provider), "running": running, "requested": requested, "next_run_at": next, "report": json.RawMessage(report), "history": json.RawMessage(history)})
 }
 
 // Return only the visible rows of a report, never the full reports of every
@@ -207,8 +207,13 @@ func (a *app) requestDNS(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 404, "未知 DNS 操作", nil)
 		return
 	}
-	if !dnsCredentialsReady() {
-		apiError(w, 422, "请先在服务器配置华为云 AK/SK 并重启 Go worker", nil)
+	c, err := a.loadDNSConfig(r.Context())
+	if err != nil {
+		dbError(w, err)
+		return
+	}
+	if !dnsCredentialsReady(c.Provider) {
+		apiError(w, 422, fmt.Sprintf("请先在服务器配置 %s 凭据并重启 Go worker", dnsProviderLabel(c.Provider)), nil)
 		return
 	}
 	conn, err := a.dnsLock(r.Context())
@@ -481,6 +486,23 @@ func (a *app) dnsLocation(ctx context.Context, ip string) (string, error) {
 	return location.Country, nil
 }
 
+func (a *app) dnsManagedRecordSet(ctx context.Context, domain, zone string) (map[string]bool, error) {
+	rows, err := a.db.Query(ctx, "SELECT name,type FROM dns_managed_records WHERE domain=$1 AND zone_id=$2", domain, zone)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := map[string]bool{}
+	for rows.Next() {
+		var name, kind string
+		if err := rows.Scan(&name, &kind); err != nil {
+			return nil, err
+		}
+		result[dnsRecordKey(name, kind)] = true
+	}
+	return result, rows.Err()
+}
+
 func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, provider dnsProvider) error {
 	return a.executeDNSWithNodeCheck(ctx, c, report, provider, a.dnsCheckNodes)
 }
@@ -489,7 +511,7 @@ func (a *app) executeDNSWithNodeCheck(ctx context.Context, c dnsConfig, report *
 	report.Warning = ""
 	var err error
 	if provider == nil {
-		provider, err = newHuaweiDNS()
+		provider, err = newDNSProvider(c.Provider)
 		if err != nil {
 			return err
 		}
@@ -501,6 +523,13 @@ func (a *app) executeDNSWithNodeCheck(ctx context.Context, c dnsConfig, report *
 	remote, err := provider.Records(ctx, zone)
 	if err != nil {
 		return err
+	}
+	var managed map[string]bool
+	if _, ok := provider.(*cloudflareDNS); ok {
+		managed, err = a.dnsManagedRecordSet(ctx, c.Domain, zone)
+		if err != nil {
+			return fmt.Errorf("读取 Cloudflare 接管记录失败：%w", err)
+		}
 	}
 	candidates, uncertain, err := a.dnsCandidates(ctx, c)
 	if err != nil {
@@ -577,7 +606,7 @@ func (a *app) executeDNSWithNodeCheck(ctx context.Context, c dnsConfig, report *
 	}
 	dnsSelectLatency(candidates)
 	report.Candidates = candidates
-	report.Records = dnsBuildPlan(c, candidates, remote, nil, uncertain)
+	report.Records = dnsBuildPlan(c, candidates, remote, managed, uncertain)
 	for _, r := range report.Records {
 		if r.Action == "hold" && len(r.Current) > 0 && r.Reason == dnsNoReplacement {
 			report.Warning = "部分解析暂无健康替代 IP，已保留原解析，等待恢复或人工核查"
