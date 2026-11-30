@@ -31,7 +31,8 @@
 - `ipguard` 用户和组已存在。
 - `ip-list-worker.service`、`ip-list-web.service` 由发布包安装/启用；worker 单元随包提供，旧的 `ip-list-api.service` 会被停止并禁用。
 - `/etc/ip-list.env` 保存运行配置和密钥，包括 `DATABASE_URL`、`REDIS_URL`、`APP_ORIGIN`、`APP_ENV=production`、固定的 `PROBE_CREDENTIAL_KEY`、`PROBE_TLS_PIN`（自签证书时）、`CONTROL_INTERNAL_TOKEN`（`openssl rand -hex 32`）和可选的 `CONTROL_DB_POOL_SIZE`（默认 8）。
-- 如果旧环境文件仍设置 `API_URL=http://127.0.0.1:8081`，请改为 `http://127.0.0.1:3000/api`，或删除该变量使用默认值；否则夜间扫描会指向已停用的 Go API。
+- 如果旧环境文件仍设置 `API_URL=http://127.0.0.1:8081`，请改为 `http://127.0.0.1:3000/api`，或删除该变量使用默认值。
+- 发布会停用旧 `ip-list-daily-scan.timer` 并停止对应服务；保留每日维护。回滚到旧版本时不会自动清理本次留下的 ASN 进度。
 - `CONTROL_INTERNAL_TOKEN` 必须同时提供给 Rust 控制面和 Go worker；Go 只信任携带该值的内部请求，浏览器 Cookie 不再传给 Go。
 - 数据库升级使用 `ipguard-worker -init`，一次性执行后退出；环境文件仍需提供有效 `ADMIN_USERNAME`、`ADMIN_PASSWORD`，已有管理员密码不会被覆盖。
 - 初始化/迁移默认允许 5 分钟，可在环境文件设置 `DB_INIT_TIMEOUT=10m` 调整；worker 普通启动仍使用 10 秒连接超时。

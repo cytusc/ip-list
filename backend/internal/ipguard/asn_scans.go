@@ -30,9 +30,9 @@ const asnRegionSchedulerTick = 15 * time.Second
 // A known-responsive /24 and its same-/16 neighbors are cheap to recheck.
 // Both are the local TASS "responsive prefix" set, not a permanent blacklist.
 const (
-	asnRegionSeed24Retry    = 24 * time.Hour
-	asnRegionNeighborRetry  = 24 * time.Hour
-	asnRegionSeedChunkRetry = 7 * 24 * time.Hour
+	asnRegionSeed24Retry   = 24 * time.Hour
+	asnRegionNeighborRetry = 24 * time.Hour
+	asnRegionChunkRetry    = 7 * 24 * time.Hour
 )
 
 type asnSeedTarget struct {
@@ -470,17 +470,24 @@ func (a *app) nextASNSeedTarget(ctx context.Context, configHash string) (asnSeed
 	return target, true, nil
 }
 
-func (a *app) nextASNSeedChunk(ctx context.Context, configHash string) (asnSeedTarget, bool, error) {
+func (a *app) nextASNRegionChunk(ctx context.Context) (asnSeedTarget, bool, error) {
 	var target asnSeedTarget
-	err := a.db.QueryRow(ctx, `SELECT a.id::text,a.asn_number,c.cidr::text,c.country
+	err := a.db.QueryRow(ctx, `WITH history AS (
+ SELECT r.cidrs[1] AS cidr,
+  max(r.started_at) FILTER (WHERE r.input->>'source'='asn_region') AS attempted_at,
+  bool_or(r.status IN ('queued','running') AND r.updated_at>now()-interval '24 hours') AS active
+ FROM node_scan_rounds r WHERE cardinality(r.cidrs)=1 GROUP BY r.cidrs[1]
+ ) SELECT a.id::text,a.asn_number,c.cidr::text,c.country
  FROM asn_region_scan_chunks c
  JOIN asns a ON a.id=c.asn_id
+ LEFT JOIN history ON history.cidr=c.cidr::text
  WHERE c.country=ANY(a.region_countries)
-  AND (c.last_scan_at IS NULL OR c.last_scan_at < now()-make_interval(days=>$2))
-  AND EXISTS(SELECT 1 FROM node_ip_pool p
-   WHERE p.protocol='grpc' AND p.config_hash=$1 AND p.available AND p.ip <<= c.cidr)
- ORDER BY c.last_scan_at NULLS FIRST,c.cidr
- LIMIT 1`, configHash, int(asnRegionSeedChunkRetry/(24*time.Hour))).Scan(&target.asnID, &target.asnNumber, &target.cidr, &target.country)
+  AND EXISTS(SELECT 1 FROM asn_prefixes p WHERE p.asn_id=c.asn_id AND p.country=c.country AND p.prefix >>= c.cidr)
+  AND (c.last_scan_at IS NULL OR c.last_scan_at < now()-make_interval(days=>$1))
+  AND (history.attempted_at IS NULL OR history.attempted_at < now()-interval '5 minutes')
+  AND NOT COALESCE(history.active,false)
+ ORDER BY c.last_scan_at NULLS FIRST,history.attempted_at NULLS FIRST,c.cidr,c.asn_id
+ LIMIT 1`, int(asnRegionChunkRetry/(24*time.Hour))).Scan(&target.asnID, &target.asnNumber, &target.cidr, &target.country)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return asnSeedTarget{}, false, nil
 	}
@@ -498,45 +505,14 @@ func (a *app) launchNextASNRegionScan(ctx context.Context) error {
 	if share == "" {
 		return errors.New("没有可用的 gRPC 连通性测试节点")
 	}
-	fingerprint := md5.Sum([]byte(share))
-	configHash := hex.EncodeToString(fingerprint[:])
-
-	// Seed and neighbor sync are optimizations. If they fail, do not fall
-	// back to blind /20 scans; the next tick retries the seed projection.
-	if err = a.syncASNRegionSeedTargets(ctx, configHash); err != nil {
-		log.Printf("刷新 ASN 响应前缀种子失败 config=%s: %v", configHash, err)
-		return nil
+	chunk, ok, err := a.nextASNRegionChunk(ctx)
+	if err != nil || !ok {
+		return err
 	}
-	if err = a.markDuplicateASNRegionTargets(ctx, configHash); err != nil {
-		log.Printf("同步 ASN 重复前缀进度失败 config=%s: %v", configHash, err)
-	}
-	seed, ok, seedErr := a.nextASNSeedTarget(ctx, configHash)
-	if seedErr != nil {
-		return seedErr
-	}
-	if ok {
-		return a.launchASNRegionJob(ctx, nodeID, nodeName, configHash, seed, "seed24")
-	}
-	if err = a.syncASNRegionNeighborTargets(ctx, configHash); err != nil {
-		log.Printf("刷新 ASN 相邻前缀失败 config=%s: %v", configHash, err)
-		return nil
-	}
-	if err = a.markDuplicateASNRegionTargets(ctx, configHash); err != nil {
-		log.Printf("同步 ASN 重复前缀进度失败 config=%s: %v", configHash, err)
-	}
-	neighbor, ok, neighborErr := a.nextASNNeighborTarget(ctx, configHash)
-	if neighborErr != nil {
-		return neighborErr
-	}
-	if ok {
-		return a.launchASNRegionJob(ctx, nodeID, nodeName, configHash, neighbor, "neighbor")
-	}
-	// The responsive set is exhausted for this retry window. Do not spend
-	// the remaining budget on another blind 4096-address /20 batch.
-	return nil
+	return a.launchASNRegionJob(ctx, nodeID, nodeName, chunk)
 }
 
-func (a *app) launchASNRegionJob(ctx context.Context, nodeID, nodeName, configHash string, target asnSeedTarget, kind string) error {
+func (a *app) launchASNRegionJob(ctx context.Context, nodeID, nodeName string, target asnSeedTarget) error {
 	userID := "system"
 	_ = a.db.QueryRow(ctx, `SELECT id::text FROM users ORDER BY created_at,id LIMIT 1`).Scan(&userID)
 
@@ -548,7 +524,7 @@ func (a *app) launchASNRegionJob(ctx context.Context, nodeID, nodeName, configHa
 	now := time.Now().UTC()
 	job := scanJob{
 		ID:        jobID,
-		Input:     scanInput{NodeID: nodeID, CIDRs: []string{target.cidr}, URL: asnRegionScanURL, Timeout: 5000, Concurrency: defaultNodeScanConcurrency, Source: "asn_region", ASNID: target.asnID, ASNNumber: target.asnNumber, Country: target.country, PingFirst: true},
+		Input:     scanInput{NodeID: nodeID, CIDRs: []string{target.cidr}, URL: asnRegionScanURL, Timeout: 5000, Concurrency: defaultNodeScanConcurrency, Source: "asn_region", ASNID: target.asnID, ASNNumber: target.asnNumber, Country: target.country},
 		Protocol:  connectivityProtocol,
 		Round:     1,
 		Scope:     "full",
@@ -571,21 +547,7 @@ func (a *app) launchASNRegionJob(ctx context.Context, nodeID, nodeName, configHa
 		_, _ = a.db.Exec(ctx, "DELETE FROM engine_jobs WHERE job_id=$1", job.ID)
 		return err
 	}
-	switch kind {
-	case "seed24":
-		if _, err := a.db.Exec(ctx, `UPDATE asn_region_scan_seed_targets
- SET last_scan_at=now(),last_job_id=$4
- WHERE config_hash=$1 AND asn_id=$2::uuid AND cidr=$3::cidr`, configHash, target.asnID, target.cidr, job.ID); err != nil {
-			log.Printf("更新 ASN 响应前缀进度失败 asn=%d cidr=%s job=%s: %v", target.asnNumber, target.cidr, job.ID, err)
-		}
-	case "neighbor":
-		if _, err := a.db.Exec(ctx, `UPDATE asn_region_scan_neighbor_targets
- SET last_scan_at=now(),last_job_id=$4
- WHERE config_hash=$1 AND asn_id=$2::uuid AND cidr=$3::cidr`, configHash, target.asnID, target.cidr, job.ID); err != nil {
-			log.Printf("更新 ASN 相邻前缀进度失败 asn=%d cidr=%s job=%s: %v", target.asnNumber, target.cidr, job.ID, err)
-		}
-	}
-	log.Printf("已排队 ASN 地区测试 asn=AS%d country=%s cidr=%s total=%d kind=%s job=%s", target.asnNumber, target.country, target.cidr, job.Total, kind, job.ID)
+	log.Printf("已排队 ASN 地区测试 asn=AS%d country=%s cidr=%s total=%d job=%s", target.asnNumber, target.country, target.cidr, job.Total, job.ID)
 	return nil
 }
 

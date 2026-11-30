@@ -106,11 +106,11 @@ export function ProbeList({
         <div className="rounded-xl border bg-white p-4 sm:px-5" aria-label="网段总体进度">
           <p className="text-sm font-medium">网段检测进度</p>
           <div className="mt-3 grid grid-cols-3 gap-3 text-sm tabular-nums">
-            <div><p className="text-xs text-muted-foreground">启用网段</p><p className="mt-1 text-xl font-semibold">{networkProgress.total}</p></div>
-            <div><p className="text-xs text-muted-foreground">已完成</p><p className="mt-1 text-xl font-semibold text-emerald-700">{networkProgress.completed}</p></div>
+            <div><p className="text-xs text-muted-foreground">ASN 地区分片</p><p className="mt-1 text-xl font-semibold">{networkProgress.total}</p></div>
+            <div><p className="text-xs text-muted-foreground">至少完成一轮</p><p className="mt-1 text-xl font-semibold text-emerald-700">{networkProgress.completed}</p></div>
             <div><p className="text-xs text-muted-foreground">待完成（含检测中）</p><p className="mt-1 text-xl font-semibold text-primary">{networkProgress.pending}</p></div>
           </div>
-          <p className="mt-3 text-xs leading-5 text-muted-foreground">统计全部启用网段；全部 IP 已检测或已屏蔽且无排队复测时计为完成。</p>
+          <p className="mt-3 text-xs leading-5 text-muted-foreground">仅统计 ASN 已勾选地区的分片；后台整批检测完成后计入覆盖，手工黑名单中的 IP 不检测。</p>
         </div>
       )}
 
@@ -350,7 +350,7 @@ function RecordTable({
                   </div>
                 </dl>
               </Link>
-              {item.status === "interrupted" && (
+              {item.status === "interrupted" && !!item.input?.cidrs?.length && (
                 <div className="mt-3 flex justify-end">
                   <RetryScanButton
                     item={item}
@@ -454,7 +454,7 @@ function RecordTable({
                           {cancellingQueued === item.job_id ? "正在停止…" : "停止"}
                         </Button>
                       )}
-                      {item.status === "interrupted" && (
+                      {item.status === "interrupted" && !!item.input?.cidrs?.length && (
                         <RetryScanButton
                           item={item}
                           disabled={active?.protocol === item.protocol}

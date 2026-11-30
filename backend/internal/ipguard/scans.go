@@ -308,7 +308,15 @@ func (a *app) persistScanDatabase(ctx context.Context, job *scanJob) error {
 			return err
 		}
 	}
-	return a.saveScanRecord(ctx, job, nil)
+	if err := a.saveScanRecord(ctx, job, nil); err != nil {
+		return err
+	}
+	if a.db != nil && job.Input.Source == "asn_region" && !job.Input.PingFirst && job.Status == "completed" && job.Completed == job.Total && job.FinishedAt != nil && len(job.CIDRs) == 1 {
+		_, err := a.db.Exec(ctx, `UPDATE asn_region_scan_chunks SET last_scan_at=$2,last_job_id=$3
+ WHERE cidr=$1::text::cidr AND (last_scan_at IS NULL OR last_scan_at<$2)`, job.CIDRs[0], job.FinishedAt, job.ID)
+		return err
+	}
+	return nil
 }
 
 func (a *app) persistScanRedis(ctx context.Context, job *scanJob) error {

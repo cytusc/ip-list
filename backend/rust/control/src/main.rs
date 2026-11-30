@@ -579,6 +579,9 @@ async fn lists(
         return response;
     }
     let query = uri.query().unwrap_or("");
+    if kind == "networks" {
+        return error(StatusCode::GONE, "旧网段管理已下线，请使用 ASN 管理");
+    }
     if kind == "scan-records" {
         return rest::scan_records_list(&state, &headers, query).await;
     }
@@ -587,7 +590,6 @@ async fn lists(
     }
     let path = match kind.as_str() {
         "nodes" => "/nodes".to_string(),
-        "networks" => "/networks".to_string(),
         "blacklist" => "/blacklist".to_string(),
         "available-ips" => "/available-ips".to_string(),
         "latency-probes" => "/latency-probes".to_string(),

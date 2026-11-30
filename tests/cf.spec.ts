@@ -1,37 +1,11 @@
 import { test, expect } from "@playwright/test";
+import { selectedASNFixture } from "./asn-fixture";
 
-test("CF 统一检测、域名详情与移动端", async ({ page, request }) => {
-  const apiURL = process.env.API_URL || "http://127.0.0.1:3000/api";
-  const headers = { Origin: process.env.APP_ORIGIN || "http://localhost:3000" };
+test("CF 统一检测、域名详情与移动端", async ({ page }) => {
+  const cleanupASN = selectedASNFixture("192.0.2.0/26");
   const stamp = Date.now();
   const name = `CF 测试 ${stamp}`;
-  const networkName = `CF 测试网段 ${stamp}`;
-  let networkID = "";
   try {
-    // 统一检测必须跑在测试自己的域名与网段上，否则会写入真实域名的轮次与共用池。
-    expect(
-      (
-        await request.post(`${apiURL}/auth/login`, {
-          headers,
-          data: {
-            username: process.env.ADMIN_USERNAME || "admin",
-            password: process.env.ADMIN_PASSWORD,
-          },
-        })
-      ).ok(),
-    ).toBeTruthy();
-    const network = await request.post(`${apiURL}/networks`, {
-      headers,
-      data: {
-        name: networkName,
-        cidr: "192.0.2.0/26",
-        enabled: true,
-        description: "cf browser test",
-      },
-    });
-    expect(network.ok()).toBeTruthy();
-    networkID = (await network.json()).id;
-
     await page.goto("/login");
     await page.getByLabel("用户名").fill(process.env.ADMIN_USERNAME || "admin");
     await page
@@ -86,8 +60,8 @@ test("CF 统一检测、域名详情与移动端", async ({ page, request }) => 
     await page.getByRole("button", { name: "选择检测网段" }).click();
     const clear = page.getByRole("button", { name: "清空", exact: true });
     if (await clear.isEnabled()) await clear.click();
-    await page.getByRole("combobox", { name: "搜索网段" }).fill(networkName);
-    const option = page.getByRole("option", { name: new RegExp(networkName) });
+    await page.getByRole("combobox", { name: "搜索网段" }).fill("192.0.2.0/26");
+    const option = page.getByRole("option").filter({ hasText: "192.0.2.0/26" });
     await option.click();
     await expect(option).toContainText("已勾选");
     await page.getByRole("button", { name: "完成", exact: true }).click();
@@ -146,7 +120,6 @@ test("CF 统一检测、域名详情与移动端", async ({ page, request }) => 
     await expect(page).toHaveURL(/\/cf$/);
     await expect(page.getByRole("link", { name })).toHaveCount(0);
   } finally {
-    if (networkID)
-      await request.delete(`${apiURL}/networks/${networkID}`, { headers });
+    cleanupASN();
   }
 });

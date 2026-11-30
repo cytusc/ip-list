@@ -408,7 +408,7 @@ export async function deleteCFTarget(id: string): Promise<ActionResult> {
 }
 export async function startCFScan(
   id: string,
-  input: { network_ids: string[]; timeout_ms: number; concurrency: number; incremental?: boolean },
+  input: { cidrs: string[]; timeout_ms: number; concurrency: number; incremental?: boolean },
 ) {
   try {
     const { data } = await api<import("@/lib/types").ScanJob>(

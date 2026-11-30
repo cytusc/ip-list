@@ -1,8 +1,66 @@
 package ipguard
 
 import (
+	"context"
 	"testing"
+	"time"
 )
+
+func TestASNRegionScanCoverage(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	if _, err := a.db.Exec(ctx, `INSERT INTO asns(id,asn_number,region_countries)
+ VALUES('00000000-0000-4000-8000-000000000001',64512,ARRAY['JP']);
+ INSERT INTO asn_prefixes(asn_id,prefix,country)
+ SELECT id,'192.0.2.0/26'::cidr,'JP' FROM asns UNION ALL
+ SELECT id,'192.0.2.64/26'::cidr,'US' FROM asns;
+ INSERT INTO asn_region_scan_chunks(asn_id,cidr,country)
+ SELECT id,'192.0.2.0/27'::cidr,'JP' FROM asns UNION ALL
+ SELECT id,'192.0.2.32/27'::cidr,'JP' FROM asns UNION ALL
+ SELECT id,'192.0.2.64/26'::cidr,'US' FROM asns;`); err != nil {
+		t.Fatal(err)
+	}
+	checkNext := func(want string) asnSeedTarget {
+		t.Helper()
+		chunk, ok, err := a.nextASNRegionChunk(ctx)
+		if err != nil || ok != (want != "") || chunk.cidr != want {
+			t.Fatalf("next chunk=%+v, found=%t, err=%v, want %q", chunk, ok, err, want)
+		}
+		return chunk
+	}
+	first := checkNext("192.0.2.0/27")
+	now := time.Now().UTC()
+	job := scanJob{ID: "first", Input: scanInput{Source: "asn_region", ASNID: first.asnID, Country: first.country},
+		CIDRs: []string{first.cidr}, Protocol: "grpc", Scope: "full", Status: "interrupted",
+		StartedAt: now.Add(-10 * time.Minute), FinishedAt: &now, Total: 32, Completed: 8}
+	if err := a.persistScanDatabase(ctx, &job); err != nil {
+		t.Fatal(err)
+	}
+	second := checkNext("192.0.2.32/27")
+	for _, chunk := range []asnSeedTarget{second, first} {
+		job.ID, job.CIDRs = chunk.cidr, []string{chunk.cidr}
+		if err := a.checkEngineScanScope(ctx, &job); err != nil {
+			t.Fatal(err)
+		}
+		job.Status, job.Completed = "completed", job.Total
+		if err := a.persistScanDatabase(ctx, &job); err != nil {
+			t.Fatal(err)
+		}
+		if chunk == second {
+			checkNext(first.cidr)
+		}
+	}
+	if _, err := a.db.Exec(ctx, `DELETE FROM node_scan_rounds`); err != nil {
+		t.Fatal(err)
+	}
+	checkNext("")
+	for _, cidr := range []string{"192.0.2.64/26", "192.0.2.0/25"} {
+		job.CIDRs = []string{cidr}
+		if allowed, err := a.engineScanScopeAllowed(ctx, &job); err != nil || allowed {
+			t.Fatalf("unsafe scope %s: allowed=%t, err=%v", cidr, allowed, err)
+		}
+	}
+}
 
 func TestSplitScanCIDRBounded(t *testing.T) {
 	tests := []struct {

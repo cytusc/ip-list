@@ -218,9 +218,9 @@ export function NetworkSelector({
       )}
       {!available.length && (
         <p className="text-sm text-muted-foreground">
-          暂无已启用的网段，
-          <Link href="/networks" className="text-primary underline">
-            前往添加网段
+          暂无可选网段，
+          <Link href="/asns" className="text-primary underline">
+            前往 ASN 管理勾选地区
           </Link>
           。
         </p>

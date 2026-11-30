@@ -176,15 +176,11 @@ if python3 "$release_dir/scripts/install-nightly.py" "$release_dir/scripts/db-di
 else
   echo "Database diagnostics installation failed; inspect ip-list-db-diagnostics.service" >&2
 fi
-# A bad script must leave the previous timer executable intact.
-if python3 "$release_dir/scripts/install-nightly.py" "$release_dir/scripts/daily-scan.py" /usr/local/sbin/ip-list-daily-scan; then
-  install -m 644 "$release_dir/scripts/systemd/ip-list-daily-scan.service" /etc/systemd/system/ip-list-daily-scan.service
-  install -m 644 "$release_dir/scripts/systemd/ip-list-daily-scan.timer" /etc/systemd/system/ip-list-daily-scan.timer
-  systemctl daemon-reload
-  systemctl enable --now ip-list-daily-scan.timer
-  echo "Nightly scan script installed"
-else
-  echo "Nightly scan script installation failed; inspect the timer before the next run" >&2
+if systemctl cat ip-list-daily-scan.timer >/dev/null 2>&1; then
+  systemctl disable --now ip-list-daily-scan.timer
+fi
+if systemctl cat ip-list-daily-scan.service >/dev/null 2>&1; then
+  systemctl stop ip-list-daily-scan.service
 fi
 if [[ -n "$previous" && "$previous" != "$release_dir" ]]; then
   ln -s "$previous" "$previous_link.next.$$"

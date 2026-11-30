@@ -200,79 +200,12 @@ async fn node_configs(client: &tokio_postgres::Client, uri: &str) -> Result<Conf
     })
 }
 
-async fn network_configs(client: &tokio_postgres::Client, uri: &str) -> Result<ConfigList, Response> {
-    let search = query_value(uri, "search");
-    let status = query_value(uri, "status");
-    let ids = ids_param(uri);
-    let predicate = "($1='' OR position(lower($1) in lower(n.name||' '||n.cidr::text||' '||n.description||' '||n.asn||' '||n.provider||' '||n.registry_country||' '||n.registry_holder||' '||COALESCE((SELECT string_agg(p.protocol,' ') FROM protocol_networks p WHERE p.network_id=n.id AND p.cidr=n.cidr),'')))>0) \
-         AND ($2='' OR $2='all' OR ($2='enabled' AND n.enabled) OR ($2='disabled' AND NOT n.enabled) OR ($2='pool-disabled' AND EXISTS(SELECT 1 FROM protocol_networks p WHERE p.network_id=n.id AND p.cidr=n.cidr))) \
-         AND ($3='' OR n.id::text=ANY(string_to_array($3,',')))";
-    let count_sql = format!("SELECT count(*) FROM networks n WHERE {predicate}");
-    let p = load_page(
-        client,
-        uri,
-        &count_sql,
-        &[&search, &status, &ids],
-        DEFAULT_PAGE_SIZE,
-    )
-    .await?;
-    // Compute all per-network available counts in one pass. The old correlated
-    // count re-expanded current_node_ip_pool for every network (189 GiST scans
-    // on production); this joins the small available set once and then groups
-    // the already-matched network ids.
-    let data_sql = format!(
-        "WITH pool_counts AS MATERIALIZED (\
-         SELECT n.id, count(*) AS available_count FROM current_node_ip_pool p \
-         JOIN networks n ON p.ip <<= n.cidr \
-         WHERE p.protocol='grpc' AND p.available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip) \
-         GROUP BY n.id\
-         ) SELECT COALESCE(json_agg(t),'[]'::json)::text FROM (SELECT n.*,\
-         COALESCE((SELECT json_agg(p.protocol ORDER BY p.protocol) FROM protocol_networks p WHERE p.network_id=n.id AND p.cidr=n.cidr),'[]'::json) AS disabled_protocols,\
-         COALESCE(pc.available_count,0) AS available_count \
-         FROM networks n LEFT JOIN pool_counts pc ON pc.id=n.id WHERE {predicate} \
-         ORDER BY available_count DESC,n.created_at DESC,n.id DESC LIMIT $4 OFFSET $5) t"
-    );
-    let items = json_rows(
-        client,
-        &data_sql,
-        &[&search, &status, &ids, &p.size, &p.offset],
-    )
-    .await?;
-    let totals: (i64, i64) = client
-        .query_one(
-            "SELECT count(*),count(*) FILTER(WHERE enabled) FROM networks",
-            &[],
-        )
-        .await
-        .map(|row| (row.get(0), row.get(1)))
-        .map_err(db_failure)?;
-    Ok(ConfigList {
-        items,
-        total: p.total,
-        all_total: totals.0,
-        enabled_count: totals.1,
-        page: p.page,
-        size: p.size,
-    })
-}
-
 async fn list_nodes_response(state: &AppState, uri: &str) -> Response {
     let client = match database(state).await {
         Ok(value) => value,
         Err(response) => return response,
     };
     match node_configs(&client, uri).await {
-        Ok(list) => page_headers(Json(list.items), list.total, list.page, list.size),
-        Err(response) => response,
-    }
-}
-
-async fn list_networks_response(state: &AppState, uri: &str) -> Response {
-    let client = match database(state).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    match network_configs(&client, uri).await {
         Ok(list) => page_headers(Json(list.items), list.total, list.page, list.size),
         Err(response) => response,
     }
@@ -287,17 +220,6 @@ async fn node_list(
         return response;
     }
     list_nodes_response(&state, uri.query().unwrap_or("")).await
-}
-
-async fn network_list(
-    State(state): State<AppState>,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = authenticate(&state, &headers).await {
-        return response;
-    }
-    list_networks_response(&state, uri.query().unwrap_or("")).await
 }
 
 #[derive(Deserialize)]
@@ -403,19 +325,6 @@ async fn update_node(
     body: Bytes,
 ) -> Response {
     save_config(state, headers, body, "nodes", Some(id)).await
-}
-
-async fn save_network(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
-    save_config(state, headers, body, "networks", None).await
-}
-
-async fn update_network(
-    State(state): State<AppState>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    save_config(state, headers, body, "networks", Some(id)).await
 }
 
 async fn save_config(
@@ -545,14 +454,6 @@ async fn delete_node(
     headers: HeaderMap,
 ) -> Response {
     delete_config(state, headers, "nodes", id).await
-}
-
-async fn delete_network(
-    State(state): State<AppState>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    delete_config(state, headers, "networks", id).await
 }
 
 async fn delete_config(state: AppState, headers: HeaderMap, kind: &str, id: String) -> Response {
@@ -998,6 +899,24 @@ async fn scan_detail_payload(state: &AppState, uri: &str) -> Response {
     }
 }
 
+async fn asn_scan_ranges(client: &tokio_postgres::Client, uri: &str) -> Result<Response, Response> {
+    let search = query_value(uri, "search");
+    let ids = ids_param(uri);
+    let ranges = "FROM asn_region_scan_chunks c JOIN asns a ON a.id=c.asn_id \
+        WHERE c.country=ANY(a.region_countries) \
+        AND EXISTS(SELECT 1 FROM asn_prefixes p WHERE p.asn_id=c.asn_id AND p.country=c.country AND p.prefix >>= c.cidr) \
+        AND ($1='' OR position(lower($1) in lower(c.cidr::text||' AS'||a.asn_number||' '||c.country||' '||a.name||' '||a.holder))>0) \
+        AND ($2='' OR c.cidr::text=ANY(string_to_array($2,',')))";
+    let count_sql = format!("SELECT count(DISTINCT c.cidr) {ranges}");
+    let page = load_page(client, uri, &count_sql, &[&search, &ids], DEFAULT_PAGE_SIZE).await?;
+    let data_sql = format!("SELECT COALESCE(json_agg(t),'[]'::json)::text FROM (\
+        SELECT DISTINCT ON(c.cidr) c.cidr::text AS id,c.cidr::text AS cidr,\
+        c.country||' · AS'||a.asn_number AS name,'AS'||a.asn_number AS asn,a.holder AS provider,true AS enabled \
+        {ranges} ORDER BY c.cidr,a.asn_number LIMIT $3 OFFSET $4) t");
+    let items = json_rows(client, &data_sql, &[&search, &ids, &page.size, &page.offset]).await?;
+    Ok(Json(page_object(items, page.total, page.page, page.size)).into_response())
+}
+
 pub async fn list_payload(state: &AppState, kind: &str, uri: &str) -> Option<Response> {
     let client = match database(state).await {
         Ok(value) => value,
@@ -1020,22 +939,9 @@ pub async fn list_payload(state: &AppState, kind: &str, uri: &str) -> Option<Res
             )),
             Err(response) => Some(response),
         },
-        "networks" => match network_configs(&client, uri).await {
-            Ok(list) => Some(page_headers(
-                Json({
-                    let mut object = page_object(list.items, list.total, list.page, list.size);
-                    if let Value::Object(map) = &mut object {
-                        map.insert("allTotal".into(), json!(list.all_total));
-                        map.insert("enabledCount".into(), json!(list.enabled_count));
-                    }
-                    object
-                }),
-                list.total,
-                list.page,
-                list.size,
-            )),
-            Err(response) => Some(response),
-        },
+        "asn-scan-ranges" => Some(match asn_scan_ranges(&client, uri).await {
+            Ok(response) | Err(response) => response,
+        }),
         "blacklist" => Some(blacklist_response(&client, uri, true).await),
         "cf-targets" => Some(cf_targets_response(&client, uri, true).await),
         "cf-pool" => Some(cf_pool_response(&client, uri, true).await),
@@ -2495,6 +2401,37 @@ fn share_is_grpc(raw: &str) -> bool {
         .any(|pair| pair == "type=grpc" || pair == "type%3Dgrpc")
 }
 
+fn parse_asn_scan_cidrs(input: &Value, limit: usize) -> Result<Vec<String>, Response> {
+    if input.get("network_ids").is_some() {
+        return Err(error(StatusCode::GONE, "旧网段管理已下线，请从 ASN 已勾选地区选择网段"));
+    }
+    let Some(items) = input.get("cidrs").and_then(Value::as_array).filter(|items| !items.is_empty() && items.len() <= limit) else {
+        return Err(error(StatusCode::UNPROCESSABLE_ENTITY, &format!("请选择 1–{limit} 个 ASN 地区网段")));
+    };
+    let mut cidrs = BTreeSet::new();
+    for item in items {
+        let Some(cidr) = item.as_str().and_then(crate::asn::normalize_v4_prefix) else {
+            return Err(error(StatusCode::UNPROCESSABLE_ENTITY, "地区网段格式无效，仅支持 IPv4 CIDR"));
+        };
+        cidrs.insert(cidr);
+    }
+    Ok(cidrs.into_iter().collect())
+}
+
+async fn selected_asn_scan_cidrs(client: &tokio_postgres::Client, input: &Value, limit: usize) -> Result<Vec<String>, Response> {
+    let cidrs = parse_asn_scan_cidrs(input, limit)?;
+    let valid: bool = client.query_one(
+        "SELECT NOT EXISTS(SELECT 1 FROM unnest($1::text[]) AS r(cidr) WHERE NOT EXISTS(\
+         SELECT 1 FROM asn_prefixes p JOIN asns a ON a.id=p.asn_id \
+         WHERE p.prefix >>= r.cidr::cidr AND p.country=ANY(a.region_countries)))",
+        &[&cidrs],
+    ).await.map_err(db_failure)?.get(0);
+    if !valid {
+        return Err(error(StatusCode::UNPROCESSABLE_ENTITY, "所选网段不完全属于 ASN 当前勾选的地区，请刷新后重选"));
+    }
+    Ok(cidrs)
+}
+
 async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let user = match authenticate(&state, &headers).await {
         Ok(value) => value,
@@ -2505,57 +2442,13 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
         Err(_) => return error(StatusCode::BAD_REQUEST, "请求格式错误，请检查字段类型和内容"),
     };
     let node_id = input.get("node_id").and_then(Value::as_str).unwrap_or("");
-    let networks = input
-        .get("network_ids")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let raw_cidrs = input
-        .get("cidrs")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let cidr_mode = !raw_cidrs.is_empty();
-    if cidr_mode {
-        if !networks.is_empty() {
-            return error(StatusCode::UNPROCESSABLE_ENTITY, "网段与地区 CIDR 只能选择一种检测方式");
-        }
-        if raw_cidrs.len() > 1024 {
-            return error(StatusCode::UNPROCESSABLE_ENTITY, "单次最多选择 1024 个地区网段");
-        }
-    } else if !valid_uuid(node_id) || networks.is_empty() || networks.len() > 64 || networks.iter().any(|id| !valid_uuid(id)) {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, "请选择节点和 1–64 个网段，或 1–1024 个地区网段");
-    }
-    if cidr_mode && !valid_uuid(node_id) {
+    if !valid_uuid(node_id) {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "请选择检测节点");
-    }
-    let mut unique_cidrs = BTreeSet::new();
-    if cidr_mode {
-        for raw in &raw_cidrs {
-            match crate::asn::normalize_v4_prefix(raw) {
-                Some(prefix) => {
-                    unique_cidrs.insert(prefix);
-                }
-                None => {
-                    return error(StatusCode::UNPROCESSABLE_ENTITY, "地区网段格式无效，仅支持 IPv4 CIDR");
-                }
-            }
-        }
-        if unique_cidrs.is_empty() {
-            return error(StatusCode::UNPROCESSABLE_ENTITY, "请选择至少一个地区网段");
-        }
     }
     let incremental = input.get("incremental").and_then(Value::as_bool).unwrap_or(false);
     let interval = input.get("interval_minutes").and_then(Value::as_i64).unwrap_or(0);
-    let full_every = input.get("full_every").and_then(Value::as_i64).unwrap_or(0);
-    if cidr_mode && interval != 0 {
+    if interval != 0 {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "ASN 地区测试仅支持单次检测");
-    }
-    if incremental && interval != 0 {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, "增量检测请使用单次检测；自动巡检请使用全量检测");
-    }
-    if interval != 0 && (!(1..=1440).contains(&interval) || !(1..=288).contains(&full_every)) {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, "巡检间隔为 1–1440 分钟，全量扫描频率为 1–288 轮");
     }
     let timeout = input.get("timeout_ms").and_then(Value::as_i64).unwrap_or(5000);
     let concurrency = input.get("concurrency").and_then(Value::as_i64).unwrap_or(64);
@@ -2576,6 +2469,10 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
         return error(StatusCode::UNPROCESSABLE_ENTITY, "检测网址需为有效的 HTTP/HTTPS 地址，不含账号和片段");
     }
     let client = match database(&state).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let cidrs = match selected_asn_scan_cidrs(&client, &input, 1024).await {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -2601,24 +2498,6 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
     if protocol.is_empty() {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "连通性检测仅使用 gRPC 节点，结果供所有协议共用");
     }
-    let cidrs: Vec<String> = if cidr_mode {
-        unique_cidrs.into_iter().collect()
-    } else {
-        let cidrs = client
-            .query(
-                "SELECT cidr::text FROM networks WHERE id=ANY($1::text[]::uuid[]) AND enabled AND NOT EXISTS(SELECT 1 FROM protocol_networks p WHERE p.network_id=networks.id AND p.cidr=networks.cidr AND p.protocol=$2) ORDER BY cidr",
-                &[&networks, &protocol],
-            )
-            .await;
-        let cidrs: Vec<String> = match cidrs {
-            Ok(rows) => rows.iter().map(|row| row.get(0)).collect(),
-            Err(err) => return db_failure(err),
-        };
-        if cidrs.is_empty() {
-            return error(StatusCode::UNPROCESSABLE_ENTITY, "所选网段在当前协议池中均已禁用或删除，请恢复网段后重试");
-        }
-        cidrs
-    };
     let mut connection = match redis_connection(&state).await {
         Ok(value) => value,
         Err(response) => return response,
@@ -2626,40 +2505,15 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
     let mut id_bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut id_bytes);
     let id = id_bytes.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-    let lock_key = format!("ipfilter:scan:active:{protocol}");
-    // ASN region scans are queued: the worker takes the protocol lease when
-    // the job reaches the front of the durable queue.
-    if !cidr_mode {
-        let locked: Option<String> = match redis::cmd("SET")
-            .arg(&lock_key)
-            .arg(&id)
-            .arg("NX")
-            .arg("EX")
-            .arg(45)
-            .query_async(&mut connection)
-            .await
-        {
-            Ok(value) => value,
-            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "任务服务暂时不可用"),
-        };
-        if locked.is_none() {
-            return error(StatusCode::CONFLICT, "已有测试正在运行，请等待完成或停止当前任务");
-        }
-    }
     let started_at = chrono::Utc::now();
-    let mut scan_input = json!({
+    let scan_input = json!({
         "incremental": incremental,
         "node_id": node_id,
-        "network_ids": networks,
+        "cidrs": &cidrs,
         "url": url,
         "timeout_ms": timeout,
         "concurrency": concurrency,
-        "interval_minutes": interval,
-        "full_every": full_every,
     });
-    if cidr_mode {
-        scan_input["cidrs"] = json!(&cidrs);
-    }
     let job = json!({
         "id": id,
         "input": scan_input,
@@ -2671,8 +2525,8 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
         "node_name": node_name,
         "url": url,
         "cidrs": cidrs,
-        "queued": cidr_mode,
-        "status": if cidr_mode { "queued" } else { "running" },
+        "queued": true,
+        "status": "queued",
         "total": 0,
         "completed": 0,
         "success": 0,
@@ -2681,21 +2535,8 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
     });
     let data = serde_json::to_string(&job).unwrap_or_default();
     let job_key = format!("ipfilter:scan:job:{id}");
-    let latest_key = format!("ipfilter:scan:latest:{}", user.id);
-    let latest_protocol_key = format!("{latest_key}:{protocol}");
-    let stored: Result<(), redis::RedisError> = async {
-        let _: () = connection.set_ex(&job_key, &data, SCAN_TTL_SECONDS).await?;
-        if !cidr_mode {
-            let _: () = connection.set_ex(&latest_key, &id, SCAN_TTL_SECONDS).await?;
-            let _: () = connection.set_ex(&latest_protocol_key, &id, SCAN_TTL_SECONDS).await?;
-        }
-        Ok(())
-    }
-    .await;
+    let stored: Result<(), redis::RedisError> = connection.set_ex(&job_key, &data, SCAN_TTL_SECONDS).await;
     if stored.is_err() {
-        if !cidr_mode {
-            let _: Result<(), _> = redis::cmd("DEL").arg(&lock_key).query_async(&mut connection).await;
-        }
         return error(StatusCode::SERVICE_UNAVAILABLE, "任务保存失败，请重试");
     }
     let queued = client
@@ -2703,27 +2544,7 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
         .await;
     if let Err(err) = queued {
         let _: Result<(), _> = redis::cmd("DEL").arg(&job_key).query_async(&mut connection).await;
-        if !cidr_mode {
-            let _: Result<(), _> = redis::cmd("DEL").arg(&lock_key).query_async(&mut connection).await;
-        }
         return db_failure(err);
-    }
-    if !cidr_mode {
-        if interval > 0 {
-            let _ = client
-                .execute(
-                    "INSERT INTO node_scan_schedules(protocol,job_id,job) VALUES($1,$2,$3::text::jsonb) ON CONFLICT(protocol) DO UPDATE SET job_id=excluded.job_id,job=excluded.job,enabled=true,updated_at=now()",
-                    &[&protocol, &id, &data],
-                )
-                .await;
-        } else {
-            let _ = client
-                .execute(
-                    "UPDATE node_scan_schedules SET enabled=false,updated_at=now() WHERE protocol=$1",
-                    &[&protocol],
-                )
-                .await;
-        }
     }
     (StatusCode::ACCEPTED, Json(job)).into_response()
 }
@@ -2869,7 +2690,12 @@ pub async fn scan_records_list(state: &AppState, headers: &HeaderMap, uri: &str)
             None
         }
     };
-    let networks_sql = "SELECT COALESCE(json_agg(t),'[]'::json)::text FROM (SELECT cidr::text, name, provider, asn FROM networks WHERE enabled ORDER BY cidr) t";
+    let networks_sql = "SELECT COALESCE(json_agg(t),'[]'::json)::text FROM (\
+        SELECT DISTINCT ON(c.cidr) c.cidr::text,c.country AS name,a.holder AS provider,'AS'||a.asn_number AS asn \
+        FROM asn_region_scan_chunks c JOIN asns a ON a.id=c.asn_id \
+        WHERE c.country=ANY(a.region_countries) \
+        AND EXISTS(SELECT 1 FROM asn_prefixes p WHERE p.asn_id=c.asn_id AND p.country=c.country AND p.prefix >>= c.cidr) \
+        ORDER BY c.cidr,a.asn_number) t";
     let networks = match json_rows(&client, networks_sql, &[]).await {
         Ok(value) => value,
         Err(response) => return response,
@@ -2907,14 +2733,11 @@ async fn scan_network_progress(
     }
     let row = client
         .query_one(
-            r#"SELECT count(*),count(*) FILTER (WHERE
-              NOT EXISTS(SELECT 1 FROM network_auto_scans q WHERE q.network_id=n.id AND q.protocol=$1 AND q.cidr=n.cidr)
-              AND ((SELECT count(*) FROM node_ip_pool p WHERE p.protocol=$1 AND p.ip >= network(n.cidr)::inet AND p.ip <= host(broadcast(n.cidr))::inet)
-                + (SELECT count(*) FROM ip_blacklist b WHERE b.ip >= network(n.cidr)::inet AND b.ip <= host(broadcast(n.cidr))::inet
-                  AND NOT EXISTS(SELECT 1 FROM node_ip_pool p WHERE p.protocol=$1 AND p.ip=b.ip)))
-                >= power(2::numeric, (CASE family(n.cidr) WHEN 4 THEN 32 ELSE 128 END)-masklen(n.cidr)))
-             FROM networks n WHERE n.enabled"#,
-            &[&"grpc"],
+            "SELECT count(DISTINCT c.cidr),count(DISTINCT c.cidr) FILTER (WHERE c.last_scan_at IS NOT NULL) \
+             FROM asn_region_scan_chunks c JOIN asns a ON a.id=c.asn_id \
+             WHERE c.country=ANY(a.region_countries) \
+             AND EXISTS(SELECT 1 FROM asn_prefixes p WHERE p.asn_id=c.asn_id AND p.country=c.country AND p.prefix >>= c.cidr)",
+            &[],
         )
         .await
         .map_err(db_failure)?;
@@ -2986,13 +2809,8 @@ async fn start_cf_scan(State(state): State<AppState>, headers: HeaderMap, body: 
         Err(_) => return error(StatusCode::BAD_REQUEST, "请求格式错误，请检查字段类型和内容"),
     };
     let target_id = input.get("target_id").and_then(Value::as_str).unwrap_or("");
-    let networks = input
-        .get("network_ids")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
-        .unwrap_or_default();
-    if !valid_uuid(target_id) || networks.is_empty() || networks.len() > 64 || networks.iter().any(|id| !valid_uuid(id)) {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, "请选择 CF 目标和 1–64 个网段");
+    if !valid_uuid(target_id) {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "请选择 CF 检测目标");
     }
     let incremental = input.get("incremental").and_then(Value::as_bool).unwrap_or(false);
     let timeout = input.get("timeout_ms").and_then(Value::as_i64).unwrap_or(5000);
@@ -3012,19 +2830,10 @@ async fn start_cf_scan(State(state): State<AppState>, headers: HeaderMap, body: 
         Ok(None) => return error(StatusCode::NOT_FOUND, "目标地址不存在"),
         Err(err) => return db_failure(err),
     };
-    let cidrs = client
-        .query(
-            "SELECT cidr::text FROM networks WHERE id=ANY($1::text[]::uuid[]) AND enabled ORDER BY cidr",
-            &[&networks],
-        )
-        .await;
-    let cidrs: Vec<String> = match cidrs {
-        Ok(rows) => rows.iter().map(|row| row.get(0)).collect(),
-        Err(err) => return db_failure(err),
+    let cidrs = match selected_asn_scan_cidrs(&client, &input, 64).await {
+        Ok(value) => value,
+        Err(response) => return response,
     };
-    if cidrs.len() != networks.len() {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, "网段已删除或停用，请刷新");
-    }
     let mut connection = match redis_connection(&state).await {
         Ok(value) => value,
         Err(response) => return response,
@@ -3052,7 +2861,7 @@ async fn start_cf_scan(State(state): State<AppState>, headers: HeaderMap, body: 
         "id": id,
         "target_id": target_id,
         "input": {
-            "network_ids": networks,
+            "cidrs": &cidrs,
             "url": url,
             "timeout_ms": timeout,
             "concurrency": concurrency,
@@ -3122,35 +2931,6 @@ async fn cf_scan_summary(
         }
         Ok(None) => Json(Value::Null).into_response(),
         Err(response) => response,
-    }
-}
-
-async fn restore_protocol_network(
-    State(state): State<AppState>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-    OriginalUri(uri): OriginalUri,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = authenticate(&state, &headers).await {
-        return response;
-    }
-    let protocol = query_value(uri.query().unwrap_or(""), "protocol");
-    if !valid_uuid(&id) || protocol.is_empty() || protocol.len() > 32 {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, "网段或协议无效");
-    }
-    let client = match database(&state).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    match client
-        .execute(
-            "DELETE FROM protocol_networks WHERE network_id=$1::text::uuid AND protocol=$2",
-            &[&id, &protocol],
-        )
-        .await
-    {
-        Ok(_) => Json(json!({"ok": true})).into_response(),
-        Err(err) => db_failure(err),
     }
 }
 
@@ -3236,14 +3016,18 @@ async fn scan_records(
     scan_records_list(&state, &headers, uri.query().unwrap_or("")).await
 }
 
+async fn legacy_networks_gone() -> Response {
+    error(StatusCode::GONE, "旧网段管理已下线，请使用 ASN 管理")
+}
+
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/nodes", get(node_list).post(save_node))
         .route("/nodes/import", post(import_nodes))
         .route("/nodes/:id", axum::routing::put(update_node).delete(delete_node))
-        .route("/networks", get(network_list).post(save_network))
-        .route("/networks/:id", axum::routing::put(update_network).delete(delete_network))
-        .route("/protocol-networks/:id", axum::routing::delete(restore_protocol_network))
+        .route("/networks", axum::routing::any(legacy_networks_gone))
+        .route("/networks/*path", axum::routing::any(legacy_networks_gone))
+        .route("/protocol-networks/:id", axum::routing::any(legacy_networks_gone))
         .route("/blacklist", get(blacklist_list))
         .route("/cf-targets", get(cf_target_list).post(create_cf_target))
         .route("/cf-targets/:id", get(get_cf_target).delete(delete_cf_target))
@@ -3371,4 +3155,24 @@ fn parse_share(raw: &str) -> Result<ParsedShare, String> {
         name
     };
     Ok(ParsedShare { name, host, port })
+}
+
+#[cfg(test)]
+mod scan_scope_tests {
+    use super::*;
+
+    #[test]
+    fn registers_routes_and_rejects_legacy_network_ids() {
+        let _ = router();
+        let response = parse_asn_scan_cidrs(&json!({"network_ids": ["old"]}), 64).unwrap_err();
+        assert_eq!(response.status(), StatusCode::GONE);
+        let response = parse_asn_scan_cidrs(&json!({"cidrs": ["2001:db8::/32"]}), 64).unwrap_err();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let ranges = parse_asn_scan_cidrs(
+            &json!({"cidrs": ["192.0.2.0/24", "192.0.2.0/24"]}),
+            64,
+        )
+        .unwrap();
+        assert_eq!(ranges, ["192.0.2.0/24"]);
+    }
 }

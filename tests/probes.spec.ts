@@ -1,10 +1,12 @@
 import { test, expect } from "@playwright/test";
 import { createServer, type Socket } from "node:net";
+import { selectedASNFixture } from "./asn-fixture";
 
-test("导入节点、单次检测、记录详情与巡检停止", async ({
+test("导入节点、使用已选 ASN 地区网段检测并停止", async ({
   page,
   request,
 }, testInfo) => {
+  const cleanupASN = selectedASNFixture("127.0.0.0/26");
   const sockets = new Set<Socket>();
   const server = createServer((socket) => {
     sockets.add(socket);
@@ -16,8 +18,7 @@ test("导入节点、单次检测、记录详情与巡检停止", async ({
   if (!address || typeof address === "string")
     throw new Error("test listener unavailable");
   const name = `连通性-${Date.now()}`;
-  let nodeID = "",
-    networkID = "";
+  let nodeID = "";
   const apiURL = process.env.API_URL || "http://127.0.0.1:3000/api";
   const headers = { Origin: process.env.APP_ORIGIN || "http://localhost:3000" };
   try {
@@ -54,31 +55,19 @@ test("导入节点、单次检测、记录详情与巡检停止", async ({
     ).toBeTruthy();
     const nodes = await (await request.get(`${apiURL}/nodes`)).json();
     nodeID = nodes.find((node: { name: string }) => node.name === name).id;
-    const netResponse = await request.post(`${apiURL}/networks`, {
-      headers,
-      data: {
-        name,
-        cidr: "127.0.0.0/26",
-        enabled: true,
-        description: "browser test",
-      },
-    });
-    expect(netResponse.ok()).toBeTruthy();
-    networkID = (await netResponse.json()).id;
-
     await page.goto("/probes");
     await page.getByRole("button", { name: "新建检测" }).click();
     const dialog = page.getByRole("dialog");
     await dialog.getByLabel("测试节点", { exact: true }).click();
+    await page.getByLabel("搜索检测节点").fill(name);
     await page.getByRole("option", { name: new RegExp(name) }).click();
     await dialog.getByRole("button", { name: "选择检测网段" }).click();
     const clearNetworks = page.getByRole("button", { name: "清空", exact: true });
     if (await clearNetworks.isEnabled()) await clearNetworks.click();
-    await page.getByRole("combobox", { name: "搜索网段" }).fill(name);
-    await page.getByRole("option", { name: new RegExp(name) }).click();
-    await expect(
-      page.getByRole("option", { name: new RegExp(name) }),
-    ).toContainText("已勾选");
+    await page.getByRole("combobox", { name: "搜索网段" }).fill("127.0.0.0/26");
+    const range = page.getByRole("option").filter({ hasText: "127.0.0.0/26" });
+    await range.click();
+    await expect(range).toContainText("已勾选");
     await page.getByRole("button", { name: "完成", exact: true }).click();
     await dialog.getByLabel("检测方式", { exact: true }).click();
     await page.getByRole("option", { name: "全量检测 · 单次", exact: true }).click();
@@ -126,23 +115,7 @@ test("导入节点、单次检测、记录详情与巡检停止", async ({
       "http://probe.example/generate_204",
     );
     await expect(dialog.getByLabel("并发数", { exact: true })).toHaveValue("1");
-    await dialog.getByLabel("检测方式", { exact: true }).click();
-    await page
-      .getByRole("option", { name: "自动巡检 · 间隔 5 分钟", exact: true })
-      .click();
-    await dialog.getByRole("button", { name: "开始巡检", exact: true }).click();
-    await expect(
-      page.getByRole("button", { name: "停止巡检", exact: true }),
-    ).toBeVisible();
-    await page.reload();
-    await expect(
-      page.getByRole("button", { name: "停止巡检", exact: true }),
-    ).toBeVisible();
-    await expect(page.getByText("自动巡检间隔 5 分钟")).toBeVisible();
-    await page.getByRole("button", { name: "停止巡检", exact: true }).click();
-    await expect(
-      page.getByRole("button", { name: "停止巡检", exact: true }),
-    ).toHaveCount(0, { timeout: 20000 });
+    await dialog.getByRole("button", { name: "取消", exact: true }).click();
     await page.screenshot({
       path: testInfo.outputPath("probes-desktop.png"),
       fullPage: true,
@@ -161,11 +134,10 @@ test("导入节点、单次检测、记录详情与巡检停止", async ({
     const latest = await request.get(`${apiURL}/scans/latest`);
     if (latest.ok()) {
       const job = await latest.json();
-      if (job?.status === "running" || job?.status === "waiting")
+      if (nodeID && job?.input?.node_id === nodeID && ["queued", "running"].includes(job.status))
         await request.post(`${apiURL}/scans/${job.id}/cancel`, { headers });
     }
-    if (networkID)
-      await request.delete(`${apiURL}/networks/${networkID}`, { headers });
+    cleanupASN();
     if (nodeID) await request.delete(`${apiURL}/nodes/${nodeID}`, { headers });
     for (const socket of sockets) socket.destroy();
     await new Promise<void>((resolve) => server.close(() => resolve()));

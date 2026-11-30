@@ -1,10 +1,9 @@
 "use client";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 import { Loader2, Play, Plus } from "lucide-react";
 import { toast } from "sonner";
-import { startScan, restoreProtocolNetwork } from "@/app/actions";
+import { startScan } from "@/app/actions";
 import { nodeProtocol, protocolLabels, connectivityLabel } from "@/lib/protocol";
 import { networkAddressCount as size } from "@/lib/network";
 import { NetworkSelector } from "@/components/network-selector";
@@ -94,9 +93,8 @@ function ProbeForm({
   onStarted?: () => void;
   onDone: () => void;
 }) {
-  const router = useRouter();
   const nodeOptions=useListOptions<Node>("nodes",defaults?.node_id ? [defaults.node_id] : [],{connectivity:"grpc"});
-  const networkOptions=useListOptions<Network>("networks",defaults?.network_ids);
+  const networkOptions=useListOptions<Network>("asn-scan-ranges",defaults?.cidrs);
   const nodes=nodeOptions.items,networks=networkOptions.items;
   const [nodeID, setNodeID] = useState(
     () =>
@@ -104,7 +102,7 @@ function ProbeForm({
       "",
   );
   const [networkIDs, setNetworkIDs] = useState<string[]>(() =>
-    defaults?.network_ids ?? [],
+    defaults?.cidrs ?? [],
   );
   const availableNodes=[...new Map([...nodeOptions.data.items,...nodes.filter(node=>node.id===nodeID)].map(node=>[node.id,node])).values()].filter(node=>node.enabled && ["vless/grpc","trojan/grpc"].includes(nodeProtocol(node.share_uri)));
   const [url, setURL] = useState(
@@ -114,36 +112,20 @@ function ProbeForm({
   const [concurrency, setConcurrency] = useState(
     () => defaults?.concurrency === 5 ? 64 : (defaults?.concurrency ?? 64),
   );
-  const [interval, setIntervalMinutes] = useState(
-    () => defaults?.interval_minutes ?? 0,
-  );
   const [incremental, setIncremental] = useState(
-    () => defaults?.incremental ?? !defaults?.interval_minutes,
+    () => defaults?.incremental ?? true,
   );
-  const [fullEvery, setFullEvery] = useState(() => defaults?.full_every ?? 12);
   const [error, setError] = useState("");
   const [pending, startTransition] = useTransition();
-  const protocol = "grpc";
   const validNode = availableNodes.some((node) => node.id === nodeID);
-  const disabledNetworks = networks.filter(
-    (network) =>
-      network.enabled && network.disabled_protocols?.includes(protocol),
-  );
-  const poolNetworks = networks.map((network) => ({
-    ...network,
-    enabled: network.enabled && !network.disabled_protocols?.includes(protocol),
-  }));
-  const availableNetworks = poolNetworks.filter((network) => network.enabled);
-  const selected = availableNetworks.filter((network) =>
+  const selected = networks.filter((network) =>
     networkIDs.includes(network.id),
   );
   const upperCount = selected.reduce(
     (sum, network) => sum + size(network.cidr),
     BigInt(0),
   );
-  const tooLarge = !incremental && selected.some(
-    (network) => size(network.cidr) > BigInt(4096),
-  );
+  const tooLarge = !incremental && upperCount > BigInt(4096);
   // 所有协议共用 gRPC 检测任务。
   const blocked = !!activeProtocol;
   const busy = pending || blocked;
@@ -157,14 +139,10 @@ function ProbeForm({
           try {
             const result = await startScan({
               node_id: nodeID,
-              network_ids: networkIDs.filter((id) =>
-                !poolNetworks.some((network) => network.id === id && !network.enabled),
-              ),
+              cidrs: selected.map((network) => network.cidr),
               url,
               timeout_ms: timeout,
               concurrency,
-              interval_minutes: interval,
-              full_every: fullEvery,
               incremental,
             });
             if (!result.ok) {
@@ -173,7 +151,7 @@ function ProbeForm({
             }
             onDone();
             onStarted?.();
-            toast.success(interval ? "自动巡检已开始" : "测试已开始");
+            toast.success("检测已加入队列");
           } catch {
             setError("启动请求失败，请稍后重试");
           }
@@ -232,9 +210,9 @@ function ProbeForm({
         </div>
       </div>
       <fieldset disabled={busy} className="space-y-3">
-        <legend className="mb-2 text-sm font-medium">选择已配置网段</legend>
+        <legend className="mb-2 text-sm font-medium">选择 ASN 已勾选地区的网段</legend>
         <NetworkSelector
-          networks={poolNetworks}
+          networks={networks}
           options={networkOptions}
           value={networkIDs}
           onChange={setNetworkIDs}
@@ -246,59 +224,15 @@ function ProbeForm({
         </p>
         {tooLarge && (
           <p role="alert" className="text-sm text-destructive">
-            所选网段过大，请在网段配置中拆分为更小的网段。
+            所选网段超过单批上限，请减少所选网段。
           </p>
         )}
       </fieldset>
-      {!!disabledNetworks.length && (
-        <div className="space-y-2 rounded-lg border bg-muted/30 p-3">
-          <p className="text-sm font-medium">
-            gRPC 检测已禁用 {disabledNetworks.length} 个空网段
-          </p>
-          <p className="text-xs text-muted-foreground">
-            完整扫描后全部失败，所有协议共用此结果。恢复后将再次参与扫描。
-          </p>
-          {disabledNetworks.map((network) => (
-            <div
-              key={network.id}
-              className="flex flex-wrap items-center justify-between gap-2 text-sm"
-            >
-              <span>
-                {network.name} · {network.cidr}
-              </span>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={pending}
-                onClick={() =>
-                  startTransition(async () => {
-                    const result = await restoreProtocolNetwork(
-                      network.id,
-                      protocol,
-                    );
-                    if (!result.ok) setError(result.error);
-                    else {
-                      router.refresh();
-                      toast.success("网段已恢复，后续巡检将重新扫描");
-                    }
-                  })
-                }
-              >
-                恢复扫描
-              </Button>
-            </div>
-          ))}
-        </div>
-      )}
       <div className="space-y-3 rounded-lg bg-slate-50 p-4">
         <Label htmlFor="patrol-interval">检测方式</Label>
         <Select
-          value={incremental ? "incremental" : String(interval)}
-          onValueChange={(value) => {
-            setIncremental(value === "incremental");
-            setIntervalMinutes(value === "incremental" ? 0 : Number(value));
-          }}
+          value={incremental ? "incremental" : "0"}
+          onValueChange={(value) => setIncremental(value === "incremental")}
           disabled={busy}
         >
           <SelectTrigger id="patrol-interval" className="w-full sm:w-64">
@@ -307,38 +241,12 @@ function ProbeForm({
           <SelectContent>
             <SelectItem value="incremental">增量检测 · 仅检测新增 IP</SelectItem>
             <SelectItem value="0">全量检测 · 单次</SelectItem>
-            <SelectItem value="1">自动巡检 · 间隔 1 分钟</SelectItem>
-            <SelectItem value="5">自动巡检 · 间隔 5 分钟</SelectItem>
-            <SelectItem value="15">自动巡检 · 间隔 15 分钟</SelectItem>
-            <SelectItem value="30">自动巡检 · 间隔 30 分钟</SelectItem>
-            <SelectItem value="60">自动巡检 · 间隔 60 分钟</SelectItem>
           </SelectContent>
         </Select>
         {incremental && (
           <p className="text-xs leading-5 text-muted-foreground">
             跳过已检测的 IP（含失败结果），仅检测新增或上次未完成的地址，保留已有结果。需要复测时选择全量检测。
           </p>
-        )}
-        {interval > 0 && (
-          <>
-            <Label htmlFor="patrol-full">每隔多少轮重新扫描全部网段</Label>
-            <Input
-              id="patrol-full"
-              type="number"
-              min={1}
-              max={288}
-              required
-              value={fullEvery}
-              disabled={busy}
-              className="w-32"
-              onChange={(event) => setFullEvery(Number(event.target.value))}
-            />
-            <p className="text-xs leading-5 text-muted-foreground">
-              首轮全量扫描，之后优先复测可用 IP，每隔 {fullEvery}{" "}
-              轮再次全量扫描；没有可用 IP 时自动全量扫描。每轮完成后等待{" "}
-              {interval} 分钟，不会重叠执行。
-            </p>
-          </>
         )}
       </div>
       <div className="flex flex-wrap items-end gap-4">
@@ -383,7 +291,7 @@ function ProbeForm({
           disabled={busy || !validNode || !selected.length || tooLarge}
         >
           {pending ? <Loader2 className="animate-spin" /> : <Play />}
-          {pending ? "正在启动…" : interval ? "开始巡检" : incremental ? "开始增量检测" : "开始测试"}
+          {pending ? "正在启动…" : incremental ? "开始增量检测" : "开始测试"}
         </Button>
       </div>
       {blocked && (

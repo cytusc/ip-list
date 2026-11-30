@@ -33,18 +33,17 @@ Rust `backend/rust/control/src/rest.rs` 已原生接管：
 
 - 认证：bcrypt 校验 `users`；Redis 会话 `ipguard:session:<hex>` 24 小时；HttpOnly/SameSite=Lax；登录限流 15 分钟 10 次；`/api/auth/login|logout|me`。
 - 连接池：`deadpool-postgres 0.14` 复用 PostgreSQL 连接，`CONTROL_DB_POOL_SIZE` 默认 8；登录使用 `prepare_cached`，避免每请求握手。
-- 配置 CRUD：节点列表/新增/修改/删除/批量导入，网段列表/新增/修改/删除、协议池恢复，黑名单列表/新增/删除。
+- 配置 CRUD：节点、ASN 与地区选择、黑名单。旧网段管理和协议池恢复接口返回 `410 Gone`。
 - ASN：CRUD、RIPEstat 概况/WHOIS/宣告前缀获取（仅 IPv4）、MaxMind 地区缓存与按地区拆分聚合。
 - 聚合：证书异常、可用 IP（含 checks/speed/geo 聚合与链接生成）、IP 归属地批量查询。
 - CF：检测目标 CRUD、共用池、扫描进度、启动/取消、按目标启动。
 - 探针：CRUD、密钥轮换、部署配置、历史查询、`/api/probe-agent/targets|results|heartbeat`；AES-256-GCM 保存凭据，Bearer 只比对 SHA-256 哈希。
 - DNS：配置读写、记录/候选/历史读取、计划入队；华为云凭据仅由 Go worker 在同步阶段读取。
-- 扫描：生成 job JSON、Redis 进度/锁、`engine_jobs(kind='node_scan'|'cf_scan')` 入队；扫描记录与详情查询。`POST /scans` 同时支持 `network_ids`（网段 ID）和 `cidrs`（ASN 地区测试的 IPv4 CIDR 列表），后者只允许单次检测。节点扫描会跳过 `dead_prefixes` 中仍处于冷却期的 `/24`；ASN 批次 ping 预筛中完整 `/24` 全部无响应会直接标记，普通连通性扫描则需完整 `/24` 全失败且本轮存在成功地址，均 7 天后复测。
+- 扫描：通过 `engine_jobs(kind='node_scan'|'cf_scan')` 入队。手动检测使用 `cidrs`，控制面入队和 worker 开始执行前均验证当前 ASN 选区。worker 自动轮转 gRPC 的 ASN 分片，完整完成后将覆盖进度写入 `asn_region_scan_chunks`。
 
 Go worker 只保留 mihomo 相关动作：
 
 - `POST /available-ips/speed-test`
-- `POST /networks/{id}/recheck`
 - `GET /health`
 - `engine_jobs` 消费和全部后台维护；DNS 实际同步仍由 worker 执行。
 

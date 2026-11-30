@@ -108,7 +108,7 @@ export function CFTargetList({
         <div className="min-w-0 sm:flex-1">
           <h1 className="text-2xl font-semibold">CF 优选</h1>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-            配置检测域名，从已配置网段中筛选 HTTPS 可用 IP。所有域名共用同一份检测结果，新增域名无需重新检测。
+            配置检测域名，从 ASN 已勾选地区的网段中筛选 HTTPS 可用 IP。所有域名共用同一份检测结果，新增域名无需重新检测。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -455,7 +455,7 @@ function ScanConfigForm({
 }) {
   const router = useRouter();
   const targetOptions=useListOptions<CFTarget>("cf-targets");
-  const networkOptions=useListOptions<Network>("networks",job?.input?.network_ids);
+  const networkOptions=useListOptions<Network>("asn-scan-ranges",job?.input?.cidrs);
   const networks=networkOptions.items;
   const [targetID, setTargetID] = useState(
     () => initialItems.find((item) => item.url === job?.url)?.id ?? initialItems[0]?.id ?? "",
@@ -464,7 +464,7 @@ function ScanConfigForm({
   const selectedTarget=[...targetOptions.items,...initialItems].find(item=>item.id===targetID);
   if(selectedTarget && !items.some(item=>item.id===targetID))items.push(selectedTarget);
   const [selected, setSelected] = useState<string[]>(() =>
-    job?.input?.network_ids ?? [],
+    job?.input?.cidrs ?? [],
   );
   const [incremental, setIncremental] = useState(true);
   const [timeout, setTimeoutValue] = useState(() => job?.input?.timeout_ms ?? 5000);
@@ -490,7 +490,7 @@ function ScanConfigForm({
         start(async () => {
           try {
             const result = await startCFScan(targetID, {
-              network_ids: selected,
+              cidrs: selectedNetworks.map((network) => network.cidr),
               incremental,
               timeout_ms: timeout,
               concurrency,

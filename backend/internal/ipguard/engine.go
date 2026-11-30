@@ -213,6 +213,9 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 			}
 		}
 	}
+	if err := a.checkEngineScanScope(ctx, &job); err != nil {
+		return err
+	}
 	var ips []netip.Addr
 	if job.Scope == "incremental" {
 		var checked []string
@@ -228,12 +231,24 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 			}
 		}
 	} else {
-		ips, err = a.scanIPsExcludingBlacklist(ctx, job.CIDRs)
+		var blocked []string
+		blocked, err = a.blacklistIPs(ctx, job.CIDRs)
+		if err == nil {
+			var total int
+			var targets iter.Seq[netip.Addr]
+			total, targets, err = scanTargetsExcluding(job.CIDRs, blocked)
+			if err == nil && total > 4096 {
+				err = errors.New("所选网段去重后超过 4096 个 IP，请减少选择")
+			}
+			if err == nil {
+				ips = slices.Collect(targets)
+			}
+		}
 	}
 	if err != nil {
 		if job.Input.Source == "asn_region" && err.Error() == "请选择至少一个网段" {
 			// Every address in this ASN chunk is already excluded by the IP
-			// blacklist or a /24 dead-prefix marker. That is a completed sweep,
+			// blacklist. That is a completed sweep,
 			// not an interrupted task.
 			finished := time.Now().UTC()
 			job.Status, job.Error = "completed", ""
@@ -287,6 +302,9 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 }
 
 func (a *app) executeCFScan(ctx context.Context, job scanJob) error {
+	if err := a.checkEngineScanScope(ctx, &job); err != nil {
+		return err
+	}
 	var targetURL, name string
 	err := a.db.QueryRow(ctx, `SELECT url,name FROM cf_targets WHERE id=$1`, job.TargetID).Scan(&targetURL, &name)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -322,4 +340,35 @@ func (a *app) executeCFScan(ctx context.Context, job scanJob) error {
 	defer a.releaseLock(cfLock, job.ID)
 	a.runScanTargets(ctx, job, job.Input, nil, total, targets, nil)
 	return nil
+}
+
+func (a *app) engineScanScopeAllowed(ctx context.Context, job *scanJob) (bool, error) {
+	if len(job.Input.NetworkIDs) != 0 || job.Input.IntervalMinutes != 0 || len(job.CIDRs) == 0 {
+		return false, nil
+	}
+	var valid bool
+	err := a.db.QueryRow(ctx, `SELECT NOT EXISTS (
+ SELECT 1 FROM unnest($1::text[]) AS r(cidr) WHERE NOT EXISTS (
+  SELECT 1 FROM asn_prefixes p JOIN asns a ON a.id=p.asn_id
+  WHERE p.prefix >>= r.cidr::cidr AND p.country=ANY(a.region_countries)
+   AND ($2='' OR a.id::text=$2) AND ($3='' OR p.country=$3)
+ ))`, job.CIDRs, job.Input.ASNID, job.Input.Country).Scan(&valid)
+	return valid, err
+}
+
+func (a *app) checkEngineScanScope(ctx context.Context, job *scanJob) error {
+	valid, err := a.engineScanScopeAllowed(ctx, job)
+	if err != nil {
+		return err
+	}
+	if valid {
+		return nil
+	}
+	finished := time.Now().UTC()
+	job.Status, job.Error, job.FinishedAt = "interrupted", "只允许检测 ASN 管理中当前勾选地区的网段", &finished
+	a.releaseLock(job.lockKey(), job.ID)
+	if err := a.persistScan(ctx, job); err != nil {
+		return err
+	}
+	return errors.New(job.Error)
 }
