@@ -365,6 +365,23 @@ CREATE TABLE IF NOT EXISTS asn_region_scan_seed_targets (
 );
 CREATE INDEX IF NOT EXISTS asn_region_scan_seed_targets_due_idx
   ON asn_region_scan_seed_targets(config_hash,last_scan_at);
+-- Seed /24 neighbors in the same /16. They keep the search at 256-address
+-- batches instead of expanding a whole /20, so a new cluster can be found
+-- without paying the 4096-address blind-scan cost.
+CREATE TABLE IF NOT EXISTS asn_region_scan_neighbor_targets (
+  config_hash varchar(32) NOT NULL,
+  asn_id uuid NOT NULL REFERENCES asns(id) ON DELETE CASCADE,
+  cidr cidr NOT NULL CHECK (family(cidr::inet)=4),
+  country varchar(2) NOT NULL DEFAULT '',
+  source_cidr cidr NOT NULL,
+  last_scan_at timestamptz,
+  last_job_id text NOT NULL DEFAULT '',
+  attempts integer NOT NULL DEFAULT 0,
+  successes integer NOT NULL DEFAULT 0,
+  PRIMARY KEY(config_hash,asn_id,cidr)
+);
+CREATE INDEX IF NOT EXISTS asn_region_scan_neighbor_targets_due_idx
+  ON asn_region_scan_neighbor_targets(config_hash,last_scan_at);
 CREATE TABLE IF NOT EXISTS ip_block_locations (
   block cidr PRIMARY KEY CHECK (family(block::inet)=4),
   locations jsonb NOT NULL DEFAULT '[]'::jsonb,
