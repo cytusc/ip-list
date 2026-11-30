@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -13,16 +14,16 @@ import (
 
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
+	"golang.org/x/sync/errgroup"
 )
 
 // ASN 地区批次先用一次轻量 ICMP 探测定位整段无响应的 /24。整段无响应的
-// 段进入黑名单并跳过；部分响应的 /24 仍对全部地址做 gRPC 探测，因为主机
+// 段仅在本轮预筛时跳过；部分响应的 /24 仍对全部地址做 gRPC 探测，因为主机
 // 屏蔽 ICMP 并不代表代理端口不可用。
 const asnPingTimeout = time.Second
 
 type pingResponder interface {
-	ping(ctx context.Context, ip netip.Addr, timeout time.Duration) bool
-	close() error
+	ping(ctx context.Context, ip netip.Addr, timeout time.Duration) (bool, error)
 }
 
 // icmpPinger 在同一个 ICMP socket 上并发发送 echo，用唯一 payload 匹配
@@ -35,7 +36,7 @@ type icmpPinger struct {
 	seq      atomic.Uint32
 	mu       sync.Mutex
 	waiter   map[string]chan struct{}
-	closed   atomic.Bool
+	readDone chan struct{}
 }
 
 func newICMPPinger() (*icmpPinger, error) {
@@ -47,7 +48,7 @@ func newICMPPinger() (*icmpPinger, error) {
 	if udpErr != nil {
 		return nil, fmt.Errorf("无法创建 ICMP socket: %w", udpErr)
 	}
-	p := &icmpPinger{conn: conn, datagram: datagram, waiter: map[string]chan struct{}{}}
+	p := &icmpPinger{conn: conn, datagram: datagram, waiter: map[string]chan struct{}{}, readDone: make(chan struct{})}
 	if _, err := rand.Read(p.nonce[:]); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("生成 ICMP 标识失败: %w", err)
@@ -57,6 +58,7 @@ func newICMPPinger() (*icmpPinger, error) {
 }
 
 func (p *icmpPinger) readLoop() {
+	defer close(p.readDone)
 	buf := make([]byte, 2048)
 	for {
 		n, _, err := p.conn.ReadFrom(buf)
@@ -88,9 +90,9 @@ func (p *icmpPinger) nextToken() string {
 	return hex.EncodeToString(p.nonce[:]) + fmt.Sprintf("%08x", seq)
 }
 
-func (p *icmpPinger) ping(ctx context.Context, ip netip.Addr, timeout time.Duration) bool {
-	if p.closed.Load() || !ip.Is4() {
-		return false
+func (p *icmpPinger) ping(ctx context.Context, ip netip.Addr, timeout time.Duration) (bool, error) {
+	if !ip.Is4() {
+		return false, nil
 	}
 	token := p.nextToken()
 	ch := make(chan struct{}, 1)
@@ -111,7 +113,7 @@ func (p *icmpPinger) ping(ctx context.Context, ip netip.Addr, timeout time.Durat
 	}
 	payload, err := msg.Marshal(nil)
 	if err != nil {
-		return false
+		return false, err
 	}
 	dst := net.Addr(&net.IPAddr{IP: net.IP(ip.AsSlice())})
 	if p.datagram {
@@ -120,24 +122,21 @@ func (p *icmpPinger) ping(ctx context.Context, ip netip.Addr, timeout time.Durat
 		dst = &net.UDPAddr{IP: net.IP(ip.AsSlice())}
 	}
 	if _, err = p.conn.WriteTo(payload, dst); err != nil {
-		return false
+		return false, err
 	}
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case <-ch:
-		return true
+		return true, nil
 	case <-timer.C:
-		return false
+		return false, nil
+	case <-p.readDone:
+		return false, errors.New("ICMP 接收已中断")
 	case <-ctx.Done():
-		return false
+		return false, ctx.Err()
 	}
-}
-
-func (p *icmpPinger) close() error {
-	p.closed.Store(true)
-	return p.conn.Close()
 }
 
 func pingFilterIPs(ctx context.Context, ips []netip.Addr, timeout time.Duration, concurrency int) ([]netip.Addr, error) {
@@ -148,15 +147,15 @@ func pingFilterIPs(ctx context.Context, ips []netip.Addr, timeout time.Duration,
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = pinger.close() }()
-	return filterPingResponses(ctx, ips, timeout, concurrency, pinger), nil
+	defer pinger.conn.Close()
+	return filterPingResponses(ctx, ips, timeout, concurrency, pinger)
 }
 
 // filterPingResponses 是 ping 预筛的并发部分，单独抽出来便于用假 responder
 // 做确定性测试。
-func filterPingResponses(ctx context.Context, ips []netip.Addr, timeout time.Duration, concurrency int, responder pingResponder) []netip.Addr {
+func filterPingResponses(ctx context.Context, ips []netip.Addr, timeout time.Duration, concurrency int, responder pingResponder) ([]netip.Addr, error) {
 	if len(ips) == 0 {
-		return nil
+		return nil, nil
 	}
 	if concurrency < 1 {
 		concurrency = 1
@@ -169,43 +168,43 @@ func filterPingResponses(ctx context.Context, ips []netip.Addr, timeout time.Dur
 	}
 	jobs := make(chan netip.Addr)
 	passed := make(chan netip.Addr, len(ips))
-	var wg sync.WaitGroup
+	group, ctx := errgroup.WithContext(ctx)
 	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		group.Go(func() error {
 			for ip := range jobs {
 				if ctx.Err() != nil {
-					return
+					return ctx.Err()
 				}
-				if responder.ping(ctx, ip, timeout) {
-					select {
-					case passed <- ip:
-					case <-ctx.Done():
-						return
-					}
+				ok, err := responder.ping(ctx, ip, timeout)
+				if err != nil {
+					return err
+				}
+				if ok {
+					passed <- ip
 				}
 			}
-		}()
+			return nil
+		})
 	}
-	go func() {
+	group.Go(func() error {
 		defer close(jobs)
 		for _, ip := range ips {
 			select {
 			case jobs <- ip:
 			case <-ctx.Done():
-				return
+				return ctx.Err()
 			}
 		}
-	}()
-	go func() {
-		wg.Wait()
-		close(passed)
-	}()
+		return nil
+	})
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	close(passed)
 
 	out := make([]netip.Addr, 0, len(ips))
 	for ip := range passed {
 		out = append(out, ip)
 	}
-	return out
+	return out, nil
 }

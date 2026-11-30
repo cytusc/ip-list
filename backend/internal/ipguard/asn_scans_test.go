@@ -127,6 +127,56 @@ func TestASNRegionScanCoverage(t *testing.T) {
 	}
 }
 
+func TestASNRegionScanCoverageWithPing(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	const silent, responsive = "192.0.2.0/24", "198.51.100.0/24"
+	if _, err := a.db.Exec(ctx, `INSERT INTO asns(id,asn_number,region_countries)
+ VALUES('00000000-0000-4000-8000-000000000001',64512,ARRAY['JP']);
+ INSERT INTO asn_prefixes(asn_id,prefix,country)
+ SELECT id,'192.0.2.0/24'::cidr,'JP' FROM asns UNION ALL
+ SELECT id,'198.51.100.0/24'::cidr,'JP' FROM asns;
+ INSERT INTO asn_region_scan_chunks(asn_id,cidr,country) SELECT asn_id,prefix,country FROM asn_prefixes;`); err != nil {
+		t.Fatal(err)
+	}
+	checkNext := func(want string, pingFirst bool) {
+		t.Helper()
+		chunk, ok, err := a.nextASNRegionChunk(ctx)
+		if err != nil || ok != (want != "") || chunk.cidr != want || chunk.pingFirst != pingFirst {
+			t.Fatalf("next chunk=%+v, found=%t, err=%v, want cidr=%q pingFirst=%t", chunk, ok, err, want, pingFirst)
+		}
+	}
+	save := func(cidr string, input scanInput, finished time.Time, total int) {
+		t.Helper()
+		input.Source = "asn_region"
+		job := scanJob{ID: cidr + finished.Format(time.RFC3339Nano), Input: input,
+			CIDRs: []string{cidr}, Protocol: "grpc", Scope: "full", Status: "completed",
+			StartedAt: finished.Add(-time.Minute), FinishedAt: &finished, Total: total, Completed: total}
+		if err := a.persistScanDatabase(ctx, &job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkNext(silent, true)
+	now := time.Now().UTC()
+	save(silent, scanInput{PingFirst: true, PingChecked: 256, PingSkipped: 256}, now, 0)
+	var covered bool
+	if err := a.db.QueryRow(ctx, `SELECT last_scan_at IS NOT NULL FROM asn_region_scan_chunks WHERE cidr=$1::text::cidr`, silent).Scan(&covered); err != nil || covered {
+		t.Fatalf("ping-only skip advanced coverage: %t, %v", covered, err)
+	}
+	if _, err := a.db.Exec(ctx, `DELETE FROM node_scan_rounds;
+ UPDATE asn_region_scan_chunks SET last_ping_skip_at=now()-interval '10 minutes' WHERE last_ping_skip_at IS NOT NULL`); err != nil {
+		t.Fatal(err)
+	}
+	checkNext(responsive, true)
+	save(responsive, scanInput{PingFirst: true, PingChecked: 256, PingPassed: 1}, now, 256)
+	checkNext(silent, false)
+	save(silent, scanInput{}, now, 256)
+	checkNext("", false)
+	if err := a.db.QueryRow(ctx, `SELECT last_scan_at IS NOT NULL AND last_ping_skip_at IS NULL FROM asn_region_scan_chunks WHERE cidr=$1::text::cidr`, silent).Scan(&covered); err != nil || !covered {
+		t.Fatalf("direct verification did not finish coverage: %t, %v", covered, err)
+	}
+}
+
 func TestSplitScanCIDRBounded(t *testing.T) {
 	tests := []struct {
 		cidr string

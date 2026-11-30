@@ -2,6 +2,7 @@ package ipguard
 
 import (
 	"context"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -9,13 +10,12 @@ import (
 
 type fakePingResponder struct {
 	answers map[string]bool
+	err     error
 }
 
-func (f fakePingResponder) ping(_ context.Context, ip netip.Addr, _ time.Duration) bool {
-	return f.answers[ip.String()]
+func (f fakePingResponder) ping(_ context.Context, ip netip.Addr, _ time.Duration) (bool, error) {
+	return f.answers[ip.String()], f.err
 }
-
-func (fakePingResponder) close() error { return nil }
 
 func TestPingDeadPrefixStats(t *testing.T) {
 	var allA, allB, partial []netip.Addr
@@ -45,11 +45,11 @@ func TestFilterPingResponses(t *testing.T) {
 		netip.MustParseAddr("192.0.2.3"),
 		netip.MustParseAddr("192.0.2.4"),
 	}
-	got := filterPingResponses(context.Background(), ips, time.Millisecond, 2, fakePingResponder{
+	got, err := filterPingResponses(context.Background(), ips, time.Millisecond, 2, fakePingResponder{
 		answers: map[string]bool{"192.0.2.1": true, "192.0.2.3": true},
 	})
-	if len(got) != 2 {
-		t.Fatalf("unexpected ping filter result: %v", got)
+	if err != nil || len(got) != 2 {
+		t.Fatalf("unexpected ping filter result: %v, %v", got, err)
 	}
 	seen := map[netip.Addr]bool{}
 	for _, ip := range got {
@@ -64,7 +64,15 @@ func TestFilterPingResponsesCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	ips := []netip.Addr{netip.MustParseAddr("192.0.2.1")}
-	if got := filterPingResponses(ctx, ips, time.Millisecond, 1, fakePingResponder{}); len(got) != 0 {
-		t.Fatalf("cancelled ping filter returned %v", got)
+	if got, err := filterPingResponses(ctx, ips, time.Millisecond, 1, fakePingResponder{}); len(got) != 0 || err != context.Canceled {
+		t.Fatalf("cancelled ping filter returned %v, %v", got, err)
+	}
+}
+
+func TestFilterPingResponsesSocketError(t *testing.T) {
+	ips := []netip.Addr{netip.MustParseAddr("192.0.2.1")}
+	got, err := filterPingResponses(context.Background(), ips, time.Millisecond, 1, fakePingResponder{err: net.ErrClosed})
+	if len(got) != 0 || err != net.ErrClosed {
+		t.Fatalf("unusable ICMP socket must not look like a silent address: %v, %v", got, err)
 	}
 }

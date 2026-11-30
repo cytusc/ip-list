@@ -96,7 +96,7 @@ func (a *app) saveIPResults(ctx context.Context, job scanJob) error {
 	// /24 invalidation is an optimization; if it fails, keep the valid scan
 	// results and let the next round retry the marker. ASN region batches scan
 	// arbitrary provider space, so a /24 without a gRPC success is not evidence
-	// of a dead block; ping-dead /24s are already marked before probing.
+	// of a dead block.
 	if job.Input.Source != "asn_region" {
 		if err = a.markDeadPrefixes(ctx, job); err != nil {
 			log.Printf("标记失效 /24 失败 job=%s: %v", job.ID, err)

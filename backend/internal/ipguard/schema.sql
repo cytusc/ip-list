@@ -347,6 +347,7 @@ CREATE TABLE IF NOT EXISTS asn_region_scan_chunks (
   last_job_id text NOT NULL DEFAULT '',
   PRIMARY KEY(asn_id,cidr)
 );
+ALTER TABLE asn_region_scan_chunks ADD COLUMN IF NOT EXISTS last_ping_skip_at timestamptz;
 CREATE INDEX IF NOT EXISTS asn_region_scan_chunks_due_idx
   ON asn_region_scan_chunks(asn_id,last_scan_at);
 CREATE TABLE IF NOT EXISTS asn_region_scan_state (

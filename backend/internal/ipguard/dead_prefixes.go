@@ -55,18 +55,6 @@ func pingDeadPrefixStats(ips, passed []netip.Addr) []string {
 	return dead
 }
 
-// markPingDeadPrefixes records /24 blocks that failed the ping prefilter. It is
-// deliberately best-effort: a database problem must not stop the remaining
-// connectivity scan.
-func (a *app) markPingDeadPrefixes(ctx context.Context, protocol string, blocks []string) error {
-	if len(blocks) == 0 {
-		return nil
-	}
-	_, err := a.db.Exec(ctx, deadPrefixUpsertSQL, blocks, protocol, time.Now().UTC(),
-		int(deadPrefixRetry/(24*time.Hour)), "整段 /24 Ping 无响应")
-	return err
-}
-
 // deadPrefixStats returns /24 blocks that failed every tested address and
 // blocks that had at least one success. A block is only considered when all
 // 256 addresses are present in this round, so partial incremental rounds never

@@ -267,28 +267,30 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 	if job.Input.PingFirst && len(ips) > 0 {
 		checked := len(ips)
 		passed, pingErr := pingFilterIPs(ctx, ips, asnPingTimeout, job.Input.Concurrency)
+		controlCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+		control, controlErr := a.redis.Eval(controlCtx, scanControlScript, []string{job.lockKey(), scanKey(job.ID) + ":cancel"}, job.leaseID()).Int()
+		stop()
+		if ctx.Err() != nil {
+			a.persistQueuedFinal(&job, "interrupted", scanRoundInterruptedMessage())
+			return ctx.Err()
+		}
+		if controlErr != nil || control < 0 {
+			a.persistQueuedFinal(&job, "interrupted", "任务租约失效或 Redis 连接中断，请重试")
+			return errors.New(job.Error)
+		}
+		if control > 0 {
+			a.persistQueuedFinal(&job, "cancelled", "任务在 Ping 预筛期间被停止")
+			return nil
+		}
 		if pingErr != nil {
 			log.Printf("ASN 地区 Ping 预筛不可用，直接测连通性 job=%s error=%q", job.ID, pingErr)
-		} else if ctx.Err() != nil {
-			job.Status = "interrupted"
-			job.Error = scanRoundInterruptedMessage()
-			_ = a.persistScan(ctx, &job)
-			return ctx.Err()
 		} else {
 			job.Input.PingChecked = checked
 			job.Input.PingPassed = len(passed)
 			deadBlocks := pingDeadPrefixStats(ips, passed)
-			if len(deadBlocks) > 0 {
-				if err := a.markPingDeadPrefixes(ctx, job.Protocol, deadBlocks); err != nil {
-					log.Printf("标记 Ping 无响应 /24 失败 job=%s blocks=%d error=%q", job.ID, len(deadBlocks), err)
-				} else {
-					log.Printf("Ping 无响应 /24 已加入段级黑名单 job=%s blocks=%d retry_days=%d", job.ID, len(deadBlocks), int(deadPrefixRetry/(24*time.Hour)))
-				}
-			}
-			log.Printf("ASN 地区 Ping 预筛 job=%s checked=%d passed=%d skipped=%d dead_blocks=%d", job.ID, checked, len(passed), checked-len(passed), len(deadBlocks))
-			// 只跳过整段 /24 都无响应的地址；部分响应的 /24 仍把未回 ICMP
-			// 的地址交给 gRPC 探测，避免把屏蔽 ICMP 但代理可用的 IP 漏掉。
 			ips = excludePingDeadBlocks(ips, deadBlocks)
+			job.Input.PingSkipped = checked - len(ips)
+			log.Printf("ASN 地区 Ping 预筛 job=%s checked=%d passed=%d skipped=%d dead_blocks=%d", job.ID, checked, len(passed), job.Input.PingSkipped, len(deadBlocks))
 		}
 	}
 	job.Total = len(ips)

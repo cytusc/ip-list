@@ -66,6 +66,7 @@ type scanInput struct {
 	PingFirst   bool `json:"ping_first,omitempty"`
 	PingChecked int  `json:"ping_checked,omitempty"`
 	PingPassed  int  `json:"ping_passed,omitempty"`
+	PingSkipped int  `json:"ping_skipped,omitempty"`
 }
 type scanResult struct {
 	Certificate   *certificateCheck `json:"certificate,omitempty"`
@@ -312,9 +313,13 @@ func (a *app) persistScanDatabase(ctx context.Context, job *scanJob) error {
 	if err := a.saveScanRecord(ctx, job, nil); err != nil {
 		return err
 	}
-	if a.db != nil && job.Input.Source == "asn_region" && !job.Input.PingFirst && job.Status == "completed" && job.Completed == job.Total && job.FinishedAt != nil && len(job.CIDRs) == 1 {
-		_, err := a.db.Exec(ctx, `UPDATE asn_region_scan_chunks SET last_scan_at=$2,last_job_id=$3
- WHERE cidr=$1::text::cidr AND (last_scan_at IS NULL OR last_scan_at<$2)`, job.CIDRs[0], job.FinishedAt, job.ID)
+	if a.db != nil && job.Input.Source == "asn_region" && job.Scope == "full" && job.Status == "completed" && job.Completed == job.Total && job.FinishedAt != nil && len(job.CIDRs) == 1 {
+		_, err := a.db.Exec(ctx, `UPDATE asn_region_scan_chunks
+ SET last_scan_at=CASE WHEN $4 THEN last_scan_at ELSE $2 END,
+  last_ping_skip_at=CASE WHEN $4 THEN $2 ELSE NULL END,
+  last_job_id=CASE WHEN $4 THEN last_job_id ELSE $3 END
+ WHERE cidr=$1::text::cidr AND COALESCE(GREATEST(last_scan_at,last_ping_skip_at),'-infinity')<$2`,
+			job.CIDRs[0], job.FinishedAt, job.ID, job.Input.PingSkipped > 0)
 		return err
 	}
 	return nil

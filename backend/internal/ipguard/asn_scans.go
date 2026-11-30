@@ -40,6 +40,7 @@ type asnSeedTarget struct {
 	asnNumber int64
 	cidr      string
 	country   string
+	pingFirst bool
 }
 
 // asnRegionSource 是某个 ASN 当前选中地区对应的全部原始前缀。
@@ -477,17 +478,19 @@ func (a *app) nextASNRegionChunk(ctx context.Context) (asnSeedTarget, bool, erro
   max(r.started_at) FILTER (WHERE r.input->>'source'='asn_region') AS attempted_at,
   bool_or(r.status IN ('queued','running') AND r.updated_at>now()-interval '24 hours') AS active
  FROM node_scan_rounds r WHERE cardinality(r.cidrs)=1 GROUP BY r.cidrs[1]
- ) SELECT a.id::text,a.asn_number,c.cidr::text,c.country
+ ) SELECT a.id::text,a.asn_number,c.cidr::text,c.country,
+  masklen(c.cidr)<=24 AND c.last_ping_skip_at IS NULL
  FROM asn_region_scan_chunks c
  JOIN asns a ON a.id=c.asn_id
  LEFT JOIN history ON history.cidr=c.cidr::text
  WHERE c.country=ANY(a.region_countries)
   AND EXISTS(SELECT 1 FROM asn_prefixes p WHERE p.asn_id=c.asn_id AND p.country=c.country AND p.prefix >>= c.cidr)
   AND (c.last_scan_at IS NULL OR c.last_scan_at < now()-make_interval(days=>$1))
+  AND (c.last_ping_skip_at IS NULL OR c.last_ping_skip_at < now()-interval '5 minutes')
   AND (history.attempted_at IS NULL OR history.attempted_at < now()-interval '5 minutes')
   AND NOT COALESCE(history.active,false)
- ORDER BY c.last_scan_at NULLS FIRST,history.attempted_at NULLS FIRST,c.cidr,c.asn_id
- LIMIT 1`, int(asnRegionChunkRetry/(24*time.Hour))).Scan(&target.asnID, &target.asnNumber, &target.cidr, &target.country)
+ ORDER BY c.last_scan_at NULLS FIRST,GREATEST(c.last_ping_skip_at,history.attempted_at) NULLS FIRST,c.cidr,c.asn_id
+ LIMIT 1`, int(asnRegionChunkRetry/(24*time.Hour))).Scan(&target.asnID, &target.asnNumber, &target.cidr, &target.country, &target.pingFirst)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return asnSeedTarget{}, false, nil
 	}
@@ -524,7 +527,7 @@ func (a *app) launchASNRegionJob(ctx context.Context, nodeID, nodeName string, t
 	now := time.Now().UTC()
 	job := scanJob{
 		ID:        jobID,
-		Input:     scanInput{NodeID: nodeID, CIDRs: []string{target.cidr}, URL: asnRegionScanURL, Timeout: 5000, Concurrency: defaultNodeScanConcurrency, Source: "asn_region", ASNID: target.asnID, ASNNumber: target.asnNumber, Country: target.country},
+		Input:     scanInput{NodeID: nodeID, CIDRs: []string{target.cidr}, URL: asnRegionScanURL, Timeout: 5000, Concurrency: defaultNodeScanConcurrency, Source: "asn_region", ASNID: target.asnID, ASNNumber: target.asnNumber, Country: target.country, PingFirst: target.pingFirst},
 		Protocol:  connectivityProtocol,
 		Round:     1,
 		Scope:     "full",

@@ -89,10 +89,11 @@ export type ScanInput = {
   asn_id?: string;
   asn_number?: number;
   country?: string;
-  /** 后台 ASN 批次会先做 ICMP ping 预筛，再测代理连通性。 */
+  /** 后台 ASN 批次是否启用 ICMP 预筛。 */
   ping_first?: boolean;
   ping_checked?: number;
   ping_passed?: number;
+  ping_skipped?: number;
 };
 export type ScanJob = {
   protocol?: string;
