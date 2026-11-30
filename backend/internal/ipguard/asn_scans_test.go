@@ -2,9 +2,74 @@ package ipguard
 
 import (
 	"context"
+	"net/netip"
 	"testing"
 	"time"
+
+	"github.com/redis/go-redis/v9"
 )
+
+type asnScanSnapshotTimeout struct {
+	control int64
+	failed  chan struct{}
+}
+
+func (hook asnScanSnapshotTimeout) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (hook asnScanSnapshotTimeout) ProcessHook(redis.ProcessHook) redis.ProcessHook {
+	return func(_ context.Context, cmd redis.Cmder) error {
+		cmd.(*redis.Cmd).SetVal(hook.control)
+		return nil
+	}
+}
+
+func (hook asnScanSnapshotTimeout) ProcessPipelineHook(redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(context.Context, []redis.Cmder) error {
+		select {
+		case <-hook.failed:
+			return nil
+		default:
+			close(hook.failed)
+			return context.DeadlineExceeded
+		}
+	}
+}
+
+func TestASNScanSnapshotTimeoutRespectsLease(t *testing.T) {
+	for _, test := range []struct {
+		status  string
+		control int64
+	}{
+		{"completed", 0},
+		{"cancelled", 1},
+		{"interrupted", -1},
+	} {
+		t.Run(test.status, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			client := redis.NewClient(&redis.Options{})
+			defer client.Close()
+			failed := make(chan struct{})
+			client.AddHook(asnScanSnapshotTimeout{control: test.control, failed: failed})
+			a := &app{redis: client}
+			input := scanInput{Source: "asn_region", Concurrency: 1, Timeout: 1000}
+			job := scanJob{ID: "snapshot-timeout", Input: input, Protocol: connectivityProtocol, StartedAt: time.Now(), Status: "running", Total: 1}
+			result := a.runScanTargets(ctx, job, input, map[string]any{"tls": true}, 1, func(yield func(netip.Addr) bool) {
+				select {
+				case <-failed:
+					yield(netip.MustParseAddr("127.0.0.1"))
+				case <-ctx.Done():
+				}
+			}, nil)
+			if ctx.Err() != nil || result.Status != test.status {
+				t.Fatalf("got %q (%s), want %q", result.Status, result.Error, test.status)
+			}
+			if test.status == "completed" && result.Completed != 1 {
+				t.Fatalf("completed %d addresses, want 1", result.Completed)
+			}
+		})
+	}
+}
 
 func TestASNRegionScanCoverage(t *testing.T) {
 	a := paginationApp(t)

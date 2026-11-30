@@ -39,6 +39,7 @@ func acquireXrayScanSlot(ctx context.Context) bool {
 const scanLock = "ipfilter:scan:active"
 const scanTTL = 24 * time.Hour
 const scanHeartbeat = 10 * time.Second
+const asnScanProgressInterval = 5 * time.Second
 
 // Renew the lease and check cancellation in one Redis round trip.
 const scanControlScript = `
@@ -447,6 +448,8 @@ func (a *app) runScanTargets(parent context.Context, job scanJob, input scanInpu
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	publishedCompleted := job.Completed
+	asnRound := job.Input.Source == "asn_region"
+	var lastRedisAttempt time.Time
 	lastDatabaseAttempt := job.UpdatedAt
 	done := ctx.Done()
 	for {
@@ -491,9 +494,13 @@ func (a *app) runScanTargets(parent context.Context, job scanJob, input scanInpu
 			}
 			done = nil // Drain workers before releasing the lease.
 		case <-ticker.C:
-			redisCtx, stopRedis := context.WithTimeout(context.Background(), 3*time.Second)
-			control, err := a.redis.Eval(redisCtx, scanControlScript, []string{job.lockKey(), scanKey(job.ID) + ":cancel", scanKey(job.leaseID()) + ":cancel"}, job.leaseID()).Int()
+			controlCtx, stopControl := context.WithTimeout(context.Background(), 3*time.Second)
+			control, err := a.redis.Eval(controlCtx, scanControlScript, []string{job.lockKey(), scanKey(job.ID) + ":cancel", scanKey(job.leaseID()) + ":cancel"}, job.leaseID()).Int()
+			stopControl()
 			if err != nil || control < 0 {
+				if err != nil {
+					log.Printf("扫描租约校验失败 job=%s error=%q", job.ID, err)
+				}
 				job.Status = "interrupted"
 				job.Error = "任务租约失效或 Redis 连接中断，请重试"
 				cancel()
@@ -503,17 +510,27 @@ func (a *app) runScanTargets(parent context.Context, job scanJob, input scanInpu
 			}
 			// Keep Redis progress responsive, but write durable database heartbeats
 			// at a fixed interval instead of once for every completed address.
-			if job.Completed != publishedCompleted || job.Status != "running" || time.Since(job.UpdatedAt) >= time.Second {
-				job.UpdatedAt = time.Now().UTC()
-				if err = a.persistScanRedis(redisCtx, &job); err != nil {
-					job.Status = "interrupted"
-					job.Error = "Redis 连接中断，请重试"
-					cancel()
+			publishProgress := job.Completed != publishedCompleted || time.Since(job.UpdatedAt) >= time.Second
+			if asnRound {
+				publishProgress = time.Since(lastRedisAttempt) >= asnScanProgressInterval
+			}
+			if publishProgress || job.Status != "running" {
+				lastRedisAttempt = time.Now().UTC()
+				job.UpdatedAt = lastRedisAttempt
+				snapshotCtx, stopSnapshot := context.WithTimeout(context.Background(), 3*time.Second)
+				err = a.persistScanRedis(snapshotCtx, &job)
+				stopSnapshot()
+				if err != nil {
+					log.Printf("保存扫描 Redis 进度失败 job=%s error=%q", job.ID, err)
+					if !asnRound && job.Status == "running" {
+						job.Status = "interrupted"
+						job.Error = "Redis 连接中断，请重试"
+						cancel()
+					}
 				} else {
 					publishedCompleted = job.Completed
 				}
 			}
-			stopRedis()
 			if job.Status != "running" || time.Since(lastDatabaseAttempt) >= scanHeartbeat {
 				lastDatabaseAttempt = time.Now()
 				databaseCtx, stopDatabase := context.WithTimeout(context.Background(), 5*time.Second)
