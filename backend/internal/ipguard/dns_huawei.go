@@ -133,10 +133,8 @@ func (h *huaweiDNS) Apply(ctx context.Context, zone string, r dnsPlanRecord, ttl
 const dnsNoReplacement = "本记录暂无健康替代 IP，保留全部原解析，等待恢复或人工核查"
 
 // Manage country names and the optional website name on the default line.
-// A nil managed set adopts existing records (Huawei); a non-nil set restricts
-// writes to records this policy already owns (Cloudflare), protecting other
-// existing names in the same zone.
-func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, managed map[string]bool, uncertain bool) []dnsPlanRecord {
+// Existing country records are adopted; weighted duplicates or CNAME conflicts are blocked.
+func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, _ map[string]bool, uncertain bool) []dnsPlanRecord {
 	desired := dnsDesired(c, candidates)
 	byKey := map[string][]dnsRemoteRecord{}
 	cnames := map[string]bool{}
@@ -154,12 +152,6 @@ func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteReco
 		key := dnsRecordKey(r.Name, r.Type)
 		byKey[key] = append(byKey[key], r)
 		if _, ok := desired[key]; !ok {
-			// A Cloudflare zone can already contain unrelated country-looking
-			// records (for example us.9929.kdns.fr). Only take over records
-			// this policy has written before; leave other existing names alone.
-			if managed != nil && !managed[key] {
-				continue
-			}
 			desired[key] = dnsPlanRecord{Name: r.Name, Type: r.Type, Country: strings.ToUpper(prefix), Desired: []string{}, Current: []string{}}
 		}
 	}
@@ -175,10 +167,6 @@ func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteReco
 		}
 		sort.Strings(r.Desired)
 		switch {
-		case managed != nil && len(existing) > 0 && !managed[key]:
-			r.Action = "hold"
-			r.Desired = append([]string{}, r.Current...)
-			r.Reason = "云端已存在未被本策略接管的同名记录，请先手动确认或删除"
 		case uncertain:
 			r.Action = "hold"
 			r.Desired = append([]string{}, r.Current...)

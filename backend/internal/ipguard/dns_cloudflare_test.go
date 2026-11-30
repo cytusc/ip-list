@@ -23,7 +23,7 @@ func TestCloudflareRemoteRecordsCollapse(t *testing.T) {
 	}
 }
 
-func TestCloudflareProtectsExistingUnownedNames(t *testing.T) {
+func TestCloudflareAdoptsCountryAndProtectsNonCountryNames(t *testing.T) {
 	c := dnsTestConfig()
 	c.Domain = "9929.kdns.fr"
 	c.Provider = "cloudflare"
@@ -34,18 +34,18 @@ func TestCloudflareProtectsExistingUnownedNames(t *testing.T) {
 	plan := dnsBuildPlan(c, []dnsCandidate{
 		{IP: "1.1.1.1", Country: "US", State: "healthy"},
 		{IP: "2.2.2.2", Country: "HK", State: "healthy"},
-	}, remote, map[string]bool{}, false)
+	}, remote, nil, false)
 	sawUS := false
 	sawHK := false
 	for _, record := range plan {
 		switch record.Name {
 		case "us.9929.kdns.fr":
 			sawUS = true
-			if record.Action != "hold" || len(record.Desired) != 1 || record.Desired[0] != "66.92.214.71" {
-				t.Fatalf("existing us record was not protected: %#v", record)
+			if record.Action != "update" || len(record.Desired) != 1 || record.Desired[0] != "1.1.1.1" {
+				t.Fatalf("existing country record was not adopted: %#v", record)
 			}
 		case "cdn.9929.kdns.fr":
-			t.Fatalf("cdn record must not enter the plan: %#v", record)
+			t.Fatalf("non-country cdn record must not enter the plan: %#v", record)
 		case "hk.9929.kdns.fr":
 			sawHK = true
 			if record.Action != "create" {

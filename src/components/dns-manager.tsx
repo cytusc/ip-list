@@ -154,7 +154,7 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
             <SelectTrigger id="dns-provider"><SelectValue /></SelectTrigger>
             <SelectContent><SelectItem value="cloudflare">Cloudflare DNS</SelectItem><SelectItem value="huawei">华为云 DNS</SelectItem></SelectContent>
           </Select>
-          <p className="text-xs leading-5 text-muted-foreground">域名必须已在所选服务商托管；Cloudflare 只修改本策略已接管的记录，华为云会接管已有国家/地区记录。</p>
+          <p className="text-xs leading-5 text-muted-foreground">域名必须已在所选服务商托管；两种模式都会接管合法国家/地区子域，Cloudflare 不会改动 apex 或 cdn 等非国家子域。</p>
         </div>
         <div className="space-y-2"><Label htmlFor="dns-domain">托管域名</Label><Input id="dns-domain" value={config.domain} required placeholder="9929.kdns.fr" onChange={e => update("domain", e.target.value)} /></div>
         {([
