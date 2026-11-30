@@ -1,19 +1,11 @@
 package ipguard
 
-import (
-	"context"
-	"strings"
-)
+import "context"
 
-func dnsSpeedPassed(country string, speed float64) bool {
-	switch strings.ToUpper(country) {
-	case "HK":
-		return speed > 10
-	case "SG":
-		return speed >= 7
-	default:
-		return speed >= 9
-	}
+const dnsMinSpeedMiBs = 5
+
+func dnsSpeedPassed(speed float64) bool {
+	return speed >= dnsMinSpeedMiBs
 }
 
 func (a *app) filterDNSSlowIPs(ctx context.Context, items []dnsCandidate) error {
@@ -61,43 +53,18 @@ func (a *app) filterDNSSlowIPs(ctx context.Context, items []dnsCandidate) error 
 			item.State, item.Reason = "pending", "没有成功的下载测速结果，暂不进入节点 DNS"
 			continue
 		}
-		if !dnsSpeedPassed(item.Country, result.value) {
+		if !dnsSpeedPassed(result.value) {
 			item.State = "pending"
-			item.Reason = "下载速度未达到节点 DNS 门槛：香港需 >10 MiB/s，新加坡需 ≥7 MiB/s，其他地区需 ≥9 MiB/s"
+			item.Reason = "下载速度未达到节点 DNS 门槛：需 ≥5 MiB/s"
 		}
 	}
 	return nil
 }
 
-func (a *app) availableIPSpeedStatus(ctx context.Context, items []availableIP) error {
-	ips := make([]string, len(items))
-	for i := range items {
-		ips[i] = items[i].IP
-	}
-	if len(ips) == 0 {
-		return nil
-	}
-	rows, err := a.db.Query(ctx, availableIPCandidatesSQL+` SELECT host(ip),country FROM candidates WHERE ip=ANY($5::inet[])`, "", "", "", "", ips)
-	if err != nil {
-		return err
-	}
-	countries := map[string]string{}
-	for rows.Next() {
-		var ip, country string
-		if err = rows.Scan(&ip, &country); err != nil {
-			rows.Close()
-			return err
-		}
-		countries[ip] = country
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
+func (a *app) availableIPSpeedStatus(items []availableIP) error {
 	for i := range items {
 		result := items[i].SpeedTest
-		items[i].SpeedPassed = result != nil && result.Success && dnsSpeedPassed(countries[items[i].IP], result.SpeedMiBs)
+		items[i].SpeedPassed = result != nil && result.Success && dnsSpeedPassed(result.SpeedMiBs)
 	}
 	return nil
 }

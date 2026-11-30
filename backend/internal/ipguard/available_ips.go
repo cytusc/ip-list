@@ -283,7 +283,7 @@ func (a *app) availableIPs(w http.ResponseWriter, r *http.Request) {
 		dbError(w, err)
 		return
 	}
-	if err = a.availableIPSpeedStatus(r.Context(), items); err != nil {
+	if err = a.availableIPSpeedStatus(items); err != nil {
 		dbError(w, err)
 		return
 	}
