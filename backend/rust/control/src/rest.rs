@@ -1501,6 +1501,7 @@ struct AgentResultRow<'a> {
 }
 
 async fn agent_results(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    let received_at = Instant::now();
     let (client, id) = match authorize_probe(&state, &headers).await {
         Ok(value) => value,
         Err(response) => return response,
@@ -1567,11 +1568,17 @@ async fn agent_results(State(state): State<AppState>, headers: HeaderMap, body: 
     let sql = format!(
         "WITH target_ips AS MATERIALIZED (SELECT ip FROM ({PROBE_TARGET_POOL}) pool), received AS (SELECT r.ip::inet AS ip,CASE WHEN r.success AND r.delay_ms=0 THEN 0.01 ELSE r.delay_ms END AS delay_ms,r.success AS success,CASE WHEN r.checked_at IS NULL OR r.checked_at='' THEN now() ELSE r.checked_at::timestamptz END AS checked_at FROM jsonb_to_recordset($2::text::jsonb) AS r(ip text,delay_ms double precision,success boolean,checked_at text)), inserted AS (INSERT INTO latency_probe_results(probe_id,ip,delay_ms,success,checked_at,mode,tcp_port) SELECT $1::text::uuid,received.ip,received.delay_ms,received.success,received.checked_at,$3,$4 FROM received JOIN target_ips pool ON pool.ip=received.ip AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=received.ip) RETURNING 1), seen AS (UPDATE latency_probes SET last_seen=now() WHERE id=$1::text::uuid RETURNING id) SELECT count(*) FROM inserted"
     );
-    match client
+    let write_started = Instant::now();
+    let result = client
         .query_one(&sql, &[&id, &body_text, &mode, &(port as i32)])
-        .await
-    {
-        Ok(row) => Json(json!({"saved": row.get::<_, i64>(0)})).into_response(),
+        .await;
+    let saved = result.as_ref().map_or(0, |row| row.get::<_, i64>(0));
+    eprintln!(
+        "probe_ingest received={} saved={} write_ok={} write_us={} total_us={}",
+        clean.len(), saved, result.is_ok(), write_started.elapsed().as_micros(), received_at.elapsed().as_micros()
+    );
+    match result {
+        Ok(_) => Json(json!({"saved": saved})).into_response(),
         Err(err) => db_failure(err),
     }
 }
