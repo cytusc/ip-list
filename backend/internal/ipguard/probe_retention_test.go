@@ -115,6 +115,26 @@ func TestProbeCompactionPreservesHistory(t *testing.T) {
 	}
 }
 
+func TestProbeCompactionLimitsEqualTimestamps(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	_, err := a.db.Exec(ctx, `WITH probe AS (INSERT INTO latency_probes(name,token_hash) VALUES('ties','ties') RETURNING id)
+ INSERT INTO latency_probe_results(probe_id,ip,delay_ms,success,checked_at)
+ SELECT id,'192.0.2.1',seq,true,now()-interval '3 hours' FROM probe,generate_series(1,5) seq`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, batch := range []struct{ limit, moved int }{{0, 0}, {2, 2}, {2, 2}, {2, 1}, {2, 0}} {
+		if moved, err := a.compactProbeSamples(ctx, batch.limit); err != nil || moved != int64(batch.moved) {
+			t.Fatalf("limit=%d moved=%d want=%d err=%v", batch.limit, moved, batch.moved, err)
+		}
+	}
+	var count, sum int
+	if err := a.db.QueryRow(ctx, `SELECT sample_count,delay_sum::int FROM latency_probe_rollups`).Scan(&count, &sum); err != nil || count != 5 || sum != 15 {
+		t.Fatalf("count=%d sum=%d err=%v", count, sum, err)
+	}
+}
+
 func TestProbeCompactionRollbackAndBoundary(t *testing.T) {
 	a := paginationApp(t)
 	ctx := context.Background()

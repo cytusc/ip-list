@@ -9,6 +9,9 @@ import (
 // A batch moves samples and updates summaries in one transaction. Additive
 // upserts also handle late reports and buckets split across batches safely.
 func (a *app) compactProbeSamples(ctx context.Context, limit int) (int64, error) {
+	if limit == 0 {
+		return 0, nil
+	}
 	tx, err := a.db.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -19,13 +22,15 @@ func (a *app) compactProbeSamples(ctx context.Context, limit int) (int64, error)
 		return 0, err
 	}
 	var moved int64
-	err = tx.QueryRow(ctx, `WITH expired AS (
- SELECT id FROM latency_probe_results
+	err = tx.QueryRow(ctx, `WITH boundary AS MATERIALIZED (
+ SELECT checked_at,id FROM latency_probe_results
  WHERE checked_at<date_bin('15 minutes',now()-interval '2 hours','2000-01-01'::timestamptz)
- ORDER BY checked_at,id LIMIT $1
+ ORDER BY checked_at,id OFFSET ($1::bigint-1) LIMIT 1
  ), removed AS (
- DELETE FROM latency_probe_results r USING expired e WHERE r.id=e.id
- RETURNING r.*
+ DELETE FROM latency_probe_results
+ WHERE checked_at<date_bin('15 minutes',now()-interval '2 hours','2000-01-01'::timestamptz)
+ AND (checked_at,id)<=(COALESCE((SELECT checked_at FROM boundary),'infinity'::timestamptz),COALESCE((SELECT id FROM boundary),0))
+ RETURNING *
  ), summarized AS (
  INSERT INTO latency_probe_rollups(probe_id,ip,mode,tcp_port,bucket_start,sample_count,success_count,delay_sum,min_delay_ms,max_delay_ms)
  SELECT probe_id,ip,mode,tcp_port,date_bin('15 minutes',checked_at,'2000-01-01'::timestamptz),
@@ -79,12 +84,11 @@ func (a *app) compactProbeSamples(ctx context.Context, limit int) (int64, error)
 }
 
 func (a *app) maintainProbeSamples(ctx context.Context) {
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
 	lastVacuum := time.Time{}
 	lastLog := time.Time{}
 	var pendingLog int64
 	for {
+		nextPass := time.NewTimer(time.Until(time.Now().Truncate(time.Minute).Add(time.Minute)))
 		work, cancel := context.WithTimeout(ctx, 45*time.Second)
 		var total int64
 		drained := false
@@ -131,8 +135,9 @@ func (a *app) maintainProbeSamples(ctx context.Context) {
 		}
 		select {
 		case <-ctx.Done():
+			nextPass.Stop()
 			return
-		case <-ticker.C:
+		case <-nextPass.C:
 		}
 	}
 }
