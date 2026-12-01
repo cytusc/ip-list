@@ -1754,12 +1754,18 @@ async fn available_ip_data(
          WHERE ($5='' OR position(','||host(c.ip)||',' in ','||$5||',')>0)
        )"#
     );
-    let total = count(
-        client,
-        &format!("{filtered_sql} SELECT count(*) FROM dns_filtered"),
-        &[&search, &protocol, &region, &provider, &dns_csv],
-    )
-    .await?;
+    let summary_sql = format!(
+        "{filtered_sql} SELECT (SELECT count(*) FROM dns_filtered), json_build_object(\
+         'allTotal',count(*),\
+         'countries',COALESCE(json_agg(DISTINCT country ORDER BY country) FILTER (WHERE country<>''),'[]'),\
+         'providers',COALESCE(json_agg(DISTINCT provider ORDER BY provider) FILTER (WHERE provider<>''),'[]'))::text FROM candidates"
+    );
+    let summary = client
+        .query_one(&summary_sql, &[&search, &protocol, &region, &provider, &dns_csv])
+        .await
+        .map_err(db_failure)?;
+    let total: i64 = summary.get(0);
+    let meta_text: String = summary.get(1);
     let page = normalized_page(requested, total, size);
     let data_sql = format!(
         r#"{filtered_sql}, selected AS MATERIALIZED (
@@ -1878,16 +1884,6 @@ async fn available_ip_data(
             }
         }
     }
-    let meta_sql = format!(
-        "{base} SELECT json_build_object('allTotal',(SELECT count(*) FROM candidates),\
-         'countries',(SELECT COALESCE(json_agg(country ORDER BY country),'[]') FROM (SELECT DISTINCT country FROM candidates WHERE country<>'') c),\
-         'providers',(SELECT COALESCE(json_agg(provider ORDER BY provider),'[]') FROM (SELECT DISTINCT provider FROM candidates WHERE provider<>'') c))::text"
-    );
-    let meta_text: String = client
-        .query_one(&meta_sql, &[&search, &protocol, &region, &provider])
-        .await
-        .map(|row| row.get(0))
-        .map_err(db_failure)?;
     let meta = serde_json::from_str(&meta_text)
         .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "数据库暂时不可用，请稍后重试"))?;
     Ok((items, total, page, size, meta))

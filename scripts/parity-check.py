@@ -99,6 +99,12 @@ def check_available_filters() -> None:
     total = default.get("total")
     if not isinstance(total, int):
         fail("total is not an integer")
+    if default.get("allTotal") != total:
+        fail("unfiltered total differs from allTotal")
+    for field in ("countries", "providers"):
+        options = default.get(field)
+        if not isinstance(options, list) or not all(isinstance(option, str) and option for option in options) or len(options) != len(set(options)):
+            fail(f"{field} must contain unique nonempty options")
 
     status, body = request("/api/lists/available-ips?node_dns_status=synced&page=1")
     if status != 200 or not isinstance(body, dict):
