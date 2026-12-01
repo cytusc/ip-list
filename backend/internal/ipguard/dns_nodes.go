@@ -3,6 +3,7 @@ package ipguard
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/netip"
 	"sort"
 	"strings"
@@ -18,25 +19,35 @@ const (
 var nodeCheckMu sync.Mutex
 
 func (a *app) dnsCheckNodes(ctx context.Context, candidates []dnsCandidate) error {
-	nodeCheckMu.Lock()
-	defer nodeCheckMu.Unlock()
-	return a.dnsCheckNodesWithin(ctx, candidates, nodePublishBudget)
+	return a.dnsCheckNodesWithin(ctx, candidates, nodePublishBudget, "publish")
 }
 
 func (a *app) dnsCheckNodesBackground(ctx context.Context, candidates []dnsCandidate) error {
-	if !nodeCheckMu.TryLock() {
-		return nil
-	}
-	defer nodeCheckMu.Unlock()
-	return a.dnsCheckNodesWithin(ctx, candidates, nodeRecoveryBudget)
+	return a.dnsCheckNodesWithin(ctx, candidates, nodeRecoveryBudget, "background")
 }
 
-func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate, budget time.Duration) error {
-	needed := false
+func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate, budget time.Duration, source string) (roundErr error) {
+	roundStart := time.Now()
+	needed, completed, unfinished := 0, 0, 0
+	skipped := false
 	for _, item := range candidates {
-		needed = needed || (item.Pool != "cf" && item.State != "failed")
+		if item.Pool != "cf" && item.State != "failed" {
+			needed++
+		}
 	}
-	if !needed {
+	defer func() {
+		log.Printf("node_recheck source=%s lock_skipped=%t candidates=%d completed=%d budget_unfinished=%d elapsed_ms=%d error=%t", source, skipped, needed, completed, unfinished, time.Since(roundStart).Milliseconds(), roundErr != nil)
+	}()
+	if source == "background" {
+		if !nodeCheckMu.TryLock() {
+			skipped = true
+			return nil
+		}
+	} else {
+		nodeCheckMu.Lock()
+	}
+	defer nodeCheckMu.Unlock()
+	if needed == 0 {
 		return nil
 	}
 	started := time.Now().UTC()
@@ -102,7 +113,7 @@ func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate
 			eligible[item.IP] = true
 		}
 	}
-	states := dnsCheckNodesBudget(ctx, templates, candidates, check, budget)
+	states, completed, unfinished := dnsCheckNodesBudget(ctx, templates, candidates, check, budget)
 	if err := a.saveNodeHealth(ctx, samplesHash, started, candidates, states); err != nil {
 		return err
 	}
@@ -145,10 +156,11 @@ func (a *app) reuseUnfinishedNodeHealth(ctx context.Context, hash string, items 
 // Shared DNS entrances must work for every enabled accelerated TLS sample, with its own SNI.
 // Old scan evidence and ICMP success cannot establish current TLS/proxy health.
 func dnsCheckNodesWith(ctx context.Context, templates []map[string]any, candidates []dnsCandidate, check func(context.Context, map[string]any, netip.Addr) (*certificateCheck, error)) []string {
-	return dnsCheckNodesBudget(ctx, templates, candidates, check, nodePublishBudget)
+	states, _, _ := dnsCheckNodesBudget(ctx, templates, candidates, check, nodePublishBudget)
+	return states
 }
 
-func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candidates []dnsCandidate, check func(context.Context, map[string]any, netip.Addr) (*certificateCheck, error), budget time.Duration) []string {
+func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candidates []dnsCandidate, check func(context.Context, map[string]any, netip.Addr) (*certificateCheck, error), budget time.Duration) ([]string, int, int) {
 	phase, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	deadline, _ := phase.Deadline()
@@ -223,6 +235,11 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 	}
 	close(jobs)
 	workers.Wait()
+	completed, unfinished := 0, 0
+	exhausted := ctx.Err() == nil && !time.Now().Before(deadline)
+	if parentDeadline, ok := ctx.Deadline(); ok && !deadline.Before(parentDeadline) {
+		exhausted = false
+	}
 	controls := make([]bool, len(templates))
 	for _, row := range results {
 		for node, r := range row {
@@ -270,6 +287,13 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 		default:
 			states[i] = "passed"
 		}
+		if invalid || failed || complete {
+			completed++
+		} else if exhausted && len(templates) > 0 {
+			if ip, err := netip.ParseAddr(item.IP); err == nil && publicMetadataPrefix(netip.PrefixFrom(ip, ip.BitLen())) {
+				unfinished++
+			}
+		}
 	}
-	return states
+	return states, completed, unfinished
 }

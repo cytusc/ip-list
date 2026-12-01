@@ -11,6 +11,28 @@ import (
 	"time"
 )
 
+func TestNodeRoundCounters(t *testing.T) {
+	check := func(context.Context, map[string]any, netip.Addr) (*certificateCheck, error) {
+		return &certificateCheck{Status: "passed"}, nil
+	}
+	for _, tc := range []struct {
+		budget                time.Duration
+		cancel                bool
+		completed, unfinished int
+	}{{time.Minute, false, 1, 0}, {0, false, 0, 1}, {0, true, 0, 0}} {
+		ctx, cancel := context.WithCancel(context.Background())
+		if tc.cancel {
+			cancel()
+		}
+		items := []dnsCandidate{{IP: "8.8.8.8"}, {IP: "bad"}, {Pool: "cf"}, {State: "failed"}}
+		_, completed, unfinished := dnsCheckNodesBudget(ctx, []map[string]any{{}}, items, check, tc.budget)
+		cancel()
+		if completed != tc.completed || unfinished != tc.unfinished {
+			t.Fatalf("budget=%v canceled=%t: completed=%d unfinished=%d", tc.budget, tc.cancel, completed, unfinished)
+		}
+	}
+}
+
 // A deadline can pass before the cancellation timer gets CPU time.
 type delayedDeadlineContext struct {
 	context.Context
