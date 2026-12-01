@@ -1660,9 +1660,11 @@ async fn available_ip_data(
     }
     let size = 20i64;
     let requested = page_number(uri)?;
-    let base = r#"WITH candidates AS MATERIALIZED (
+    let base = r#"WITH available_checks AS MATERIALIZED (
+         SELECT ip,protocol,delay_ms,checked_at FROM shared_node_ip_pool WHERE available
+       ), candidates AS MATERIALIZED (
          SELECT s.ip,COALESCE(info.asn,'') AS asn,COALESCE(info.provider,'') AS provider,COALESCE(o.country,l.country,'') AS country
-         FROM (SELECT DISTINCT ip FROM shared_node_ip_pool WHERE available) s
+         FROM (SELECT DISTINCT ip FROM available_checks) s
          LEFT JOIN LATERAL (
            SELECT w.asn,w.provider FROM networks w
            WHERE w.enabled AND s.ip <<= w.cidr AND (w.asn<>'' OR w.provider<>'')
@@ -1674,7 +1676,7 @@ async fn available_ip_data(
        ), filtered AS (
          SELECT c.* FROM candidates c WHERE
          ($1='' OR position(lower($1) in lower(host(c.ip)||' '||c.asn||' '||c.provider||' 协议共用 IP 池'))>0)
-         AND ($2='' OR $2='all' OR EXISTS(SELECT 1 FROM shared_node_ip_pool p WHERE p.ip=c.ip AND p.available AND p.protocol=$2))
+         AND ($2='' OR $2='all' OR EXISTS(SELECT 1 FROM available_checks p WHERE p.ip=c.ip AND p.protocol=$2))
          AND ($3='' OR $3='all' OR ($3='unknown' AND c.country='') OR c.country=$3)
          AND ($4='' OR $4='all' OR ($4='missing' AND c.provider='') OR c.provider=substring($4 from 10))
        )"#;
@@ -1690,7 +1692,7 @@ async fn available_ip_data(
             format!("rank.speed_mib_s {direction} NULLS LAST, info.ip"),
         ),
         "checked_at" => (
-            " LEFT JOIN LATERAL (SELECT max(checked_at) AS value FROM shared_node_ip_pool WHERE ip=info.ip AND available) rank ON true".to_string(),
+            " LEFT JOIN LATERAL (SELECT max(checked_at) AS value FROM available_checks WHERE ip=info.ip) rank ON true".to_string(),
             format!("rank.value {direction} NULLS LAST, info.ip"),
         ),
         "probe_delay" => (
@@ -1706,7 +1708,7 @@ async fn available_ip_data(
                  WHERE "#.to_string()
                 + PROBE_ONLINE
                 + r#" AND latest.success
-                   AND latest.checked_at>now()-make_interval(secs=>(p.interval_seconds + CEIL((SELECT count(DISTINCT ip) FROM shared_node_ip_pool WHERE available)::numeric / p.concurrency)::integer * (CEIL(p.timeout_ms::numeric/1000)::integer+2) + 30)*2)
+                   AND latest.checked_at>now()-make_interval(secs=>(p.interval_seconds + CEIL((SELECT count(DISTINCT ip) FROM available_checks)::numeric / p.concurrency)::integer * (CEIL(p.timeout_ms::numeric/1000)::integer+2) + 30)*2)
                ) rank ON true"#,
             format!("rank.value {direction} NULLS LAST, info.ip"),
         ),
@@ -1773,7 +1775,7 @@ async fn available_ip_data(
          FROM dns_filtered info {ranking} ORDER BY {order} LIMIT $6 OFFSET $7)
        SELECT COALESCE(json_agg(t),'[]'::json)::text FROM (
          SELECT host(c.ip) AS ip,c.asn,c.provider,
-           (SELECT COALESCE(json_agg(json_build_object('protocol',p.protocol,'delay_ms',p.delay_ms,'node_id','','node_name','协议共用 IP 池','checked_at',p.checked_at) ORDER BY p.protocol),'[]'::json) FROM shared_node_ip_pool p WHERE p.ip=c.ip AND p.available) AS checks,
+           (SELECT COALESCE(json_agg(json_build_object('protocol',p.protocol,'delay_ms',p.delay_ms,'node_id','','node_name','协议共用 IP 池','checked_at',p.checked_at) ORDER BY p.protocol),'[]'::json) FROM available_checks p WHERE p.ip=c.ip) AS checks,
            '[]'::json AS probe_delays,
            (SELECT json_build_object('duration_ms',st.duration_ms,'speed_mib_s',st.speed_mib_s,'checked_at',st.checked_at,'success',st.success,'last_success_at',st.last_success_at) FROM available_ip_speed_tests st WHERE st.ip=c.ip) AS speed_test,
            CASE upper(c.country)

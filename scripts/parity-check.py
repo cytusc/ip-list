@@ -101,6 +101,10 @@ def check_available_filters() -> None:
         fail("total is not an integer")
     if default.get("allTotal") != total:
         fail("unfiltered total differs from allTotal")
+    for item in default["items"]:
+        checks = item.get("checks")
+        if not checks or not all(check.get("protocol") and check.get("checked_at") for check in checks):
+            fail("available IP is missing its protocol checks")
     for field in ("countries", "providers"):
         options = default.get(field)
         if not isinstance(options, list) or not all(isinstance(option, str) and option for option in options) or len(options) != len(set(options)):
