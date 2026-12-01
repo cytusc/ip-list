@@ -86,6 +86,8 @@ test -x "$staging/bin/ipguard-worker"
 test -x "$staging/bin/control"
 test -f "$staging/index.html"
 test -f "$staging/bin/latency-probe/latency-probe-linux-amd64"
+bash -n "$staging/scripts/daily-maintenance.sh"
+install -m 755 "$staging/scripts/daily-maintenance.sh" "$snapshot/daily-maintenance.sh"
 fingerprint=$(cat "$staging/DATABASE_FINGERPRINT")
 [[ "$fingerprint" =~ ^[a-f0-9]{64}$ ]] || { echo "Invalid database fingerprint" >&2; exit 1; }
 needs_migration=1
@@ -186,6 +188,8 @@ if [[ -n "$previous" && "$previous" != "$release_dir" ]]; then
   ln -s "$previous" "$previous_link.next.$$"
   mv -Tf "$previous_link.next.$$" "$previous_link"
 fi
+install -m 755 "$snapshot/daily-maintenance.sh" /usr/local/sbin/ip-list-daily-maintenance.next
+mv -fT /usr/local/sbin/ip-list-daily-maintenance.next /usr/local/sbin/ip-list-daily-maintenance
 completed=1
 echo "Successfully deployed $revision"
 if [[ -f "$snapshot/database.dump" ]]; then echo "Database backup: $snapshot/database.dump"; fi
