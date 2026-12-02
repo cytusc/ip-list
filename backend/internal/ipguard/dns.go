@@ -341,12 +341,10 @@ func (a *app) dnsMonitorReady(ctx context.Context, c dnsConfig) (bool, error) {
 
 func (a *app) dnsPoolCandidates(ctx context.Context, c dnsConfig, website bool) ([]dnsCandidate, bool, error) {
 	// Expired proofs must be rechecked, not silently treated as absent/failed.
-	poolSQL := `SELECT p.ip,n.protocol,p.available FROM node_ip_evidence p CROSS JOIN (
- SELECT DISTINCT split_part(share_uri,'://',1)||'/'||COALESCE(substring(share_uri FROM '[?&]type=([^&#]+)'),'tcp') AS protocol
- FROM nodes WHERE enabled AND share_uri ~ '^(vless|trojan)://'
- ) n WHERE p.protocol='grpc'`
+	poolSQL := `SELECT ip,protocol FROM available_node_ip_pool`
 	if website {
-		poolSQL = "SELECT ip,''::text AS protocol,available FROM cf_ip_pool WHERE family(ip)=4"
+		poolSQL = `SELECT p.ip,''::text AS protocol FROM cf_ip_pool p WHERE p.available AND family(p.ip)=4
+ AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)`
 		c.Protocol = ""
 	}
 
@@ -355,8 +353,8 @@ func (a *app) dnsPoolCandidates(ctx context.Context, c dnsConfig, website bool) 
 	if err != nil {
 		return nil, false, err
 	}
-	rows, err := a.db.Query(ctx, `SELECT DISTINCT host(s.ip),COALESCE(info.provider,'') FROM (`+poolSQL+`) s `+networkInfoJoin+` WHERE s.available
- AND ($1='' OR s.protocol=$1) AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip) ORDER BY host(s.ip)`, c.Protocol)
+	rows, err := a.db.Query(ctx, `SELECT DISTINCT host(s.ip),COALESCE(info.provider,'') FROM (`+poolSQL+`) s `+networkInfoJoin+`
+ WHERE ($1='' OR s.protocol=$1) ORDER BY host(s.ip)`, c.Protocol)
 	if err != nil {
 		return nil, false, err
 	}

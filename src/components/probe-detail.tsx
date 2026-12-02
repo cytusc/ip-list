@@ -34,10 +34,12 @@ import { usePagedList } from "@/components/use-paged-list";
 import type { PageResult } from "@/lib/pagination";
 import type { ScanRecord, ScanResult } from "@/lib/types";
 
-export function ProbeDetail({ initial }: { initial: ScanRecord & PageResult<ScanResult> }) {
+export type ScanDetail = PageResult<ScanResult> & { record: Omit<ScanRecord, "results"> };
+
+export function ProbeDetail({ initial }: { initial: ScanDetail }) {
   const [filter, setFilter] = useState("all");
-  const {data,setPage,error,loading}=usePagedList("scan-detail",initial,{id:String(initial.id),filter},data=>(data as typeof initial).status==="running" ? 2000 : 10000);
-  const record=data as typeof initial;
+  const {data,setPage,error,loading}=usePagedList("scan-detail",initial,{id:String(initial.record.id),filter},data=>(data as ScanDetail).record.status==="running" ? 2000 : 10000);
+  const record=(data as ScanDetail).record;
   const [stopping,setStopping]=useState(false);
   const running=record.status==="running";
   const rate=percent(record.success,record.completed);

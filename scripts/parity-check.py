@@ -88,6 +88,8 @@ def check_paged(kind: str) -> Callable[[], None]:
                 fail(f"missing {key}")
         if not isinstance(body["items"], list):
             fail("items is not an array")
+        if len(body["items"]) > body["pageSize"]:
+            fail("response contains more than one page")
 
     return run
 
@@ -152,6 +154,57 @@ def check_scan_progress() -> None:
             fail(f"network_progress.{key} is not an integer")
     if progress["pending"] != progress["total"] - progress["completed"]:
         fail("network_progress.pending does not equal total - completed")
+    records = body["items"] + ([body["active"]] if body.get("active") else [])
+    visible_cidrs = {cidr for record in records for cidr in (record.get("cidrs") or [])}
+    if any(network["cidr"] not in visible_cidrs for network in body["networks"]):
+        fail("scan-records returned metadata for a network outside the page and active scan")
+
+
+def check_detail_pages(path: str, key: str) -> dict[str, Any]:
+    status, first = request(f"{path}&page=1")
+    if status != 200 or first["page"] != 1 or len(first["items"]) != min(first["total"], first["pageSize"]):
+        fail(f"invalid first detail page: HTTP {status}")
+    if first["total"] > first["pageSize"]:
+        status, second = request(f"{path}&page=2")
+        if status != 200 or second["page"] != 2 or second["total"] != first["total"]:
+            fail(f"invalid second detail page: HTTP {status}")
+        if len(second["items"]) != min(first["total"] - first["pageSize"], first["pageSize"]):
+            fail("invalid second detail page length")
+        if {row[key] for row in first["items"]} & {row[key] for row in second["items"]}:
+            fail("detail pages overlap")
+    return first
+
+
+def check_scan_detail() -> None:
+    status, scans = request("/api/lists/scan-records?page=1")
+    if status != 200:
+        fail(f"scan-records returned HTTP {status}")
+    completed = [row for row in scans["items"] if row["status"] == "completed"]
+    if not completed:
+        return
+    scan = max(completed, key=lambda row: row["completed"])
+    path = f"/api/lists/scan-detail?id={scan['id']}"
+    first = check_detail_pages(path, "ip")
+    if first["record"]["total"] != scan["total"] or "results" in first["record"]:
+        fail("invalid scan metadata or unpaginated results")
+    status, failed = request(f"{path}&filter=failed")
+    if status != 200 or any(row["status"] != "failed" for row in failed["items"]):
+        fail("scan detail ignored the result filter")
+
+
+def check_asn_prefixes() -> None:
+    status, asns = request("/api/lists/asns?page=1")
+    if status != 200:
+        fail(f"ASN list returned HTTP {status}")
+    if not asns["items"]:
+        return
+    asn = max(asns["items"], key=lambda row: row["prefix_count"])
+    first = check_detail_pages(f"/api/lists/asn-prefixes?id={asn['id']}", "prefix")
+    status, summary = request(f"/api/asns/{asn['id']}")
+    if status != 200 or any("prefixes" in region for region in summary["regions"]):
+        fail("ASN summary contains unpaginated prefixes")
+    if sum(region["prefix_count"] for region in summary["regions"]) != first["total"]:
+        fail("ASN summary count differs from the prefix list")
 
 
 def check_speed_test_route() -> None:
@@ -189,6 +242,8 @@ def main() -> int:
         ("health", lambda: None),
         ("available-ips filters/sort", check_available_filters),
         ("scan-records network progress", check_scan_progress),
+        ("scan-detail pagination and filters", check_scan_detail),
+        ("ASN prefix pagination", check_asn_prefixes),
         ("speed-test route", check_speed_test_route),
         ("legacy direct routes", check_direct_routes),
     ]
@@ -196,7 +251,7 @@ def main() -> int:
         (f"paged {kind}", check_paged(kind))
         for kind in (
             "nodes",
-            "networks",
+            "asns",
             "blacklist",
             "cf-targets",
             "cf-pool",

@@ -2,16 +2,12 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { ApiError } from "@/lib/api";
-import { pagedQuery } from "@/lib/paged-query";
-import { ProbeDetail } from "@/components/probe-detail";
+import { api, ApiError } from "@/lib/api";
+import { ProbeDetail, type ScanDetail } from "@/components/probe-detail";
 import { Button } from "@/components/ui/button";
-import type { ScanRecord, ScanResult } from "@/lib/types";
-
-type Detail = ScanRecord & { items: ScanResult[]; total: number; page: number; pageSize: number };
 
 export default function Page() {
-  const [detail, setDetail] = useState<Detail | null>(null);
+  const [detail, setDetail] = useState<ScanDetail | null>(null);
   const [missing, setMissing] = useState(false);
   const [error, setError] = useState("");
 
@@ -22,8 +18,8 @@ export default function Page() {
       setMissing(true);
       return;
     }
-    pagedQuery<ScanResult, ScanRecord>(`/scan-records/${id}?paged=1`)
-      .then((value) => setDetail(value as Detail))
+    api<ScanDetail>(`/lists/scan-detail?id=${id}`)
+      .then(({ data }) => setDetail(data))
       .catch((caught) => {
         if (caught instanceof ApiError && caught.status === 404) setMissing(true);
         else setError(caught instanceof Error ? caught.message : "加载失败");

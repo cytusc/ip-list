@@ -102,14 +102,14 @@ pub(crate) fn normalized_page(page: i64, total: i64, size: i64) -> i64 {
     page.min(((total + size - 1) / size).max(1))
 }
 
-struct Page {
-    page: i64,
-    size: i64,
-    offset: i64,
-    total: i64,
+pub(crate) struct Page {
+    pub(crate) page: i64,
+    pub(crate) size: i64,
+    pub(crate) offset: i64,
+    pub(crate) total: i64,
 }
 
-async fn load_page(
+pub(crate) async fn load_page(
     client: &tokio_postgres::Client,
     uri: &str,
     count_sql: &str,
@@ -879,25 +879,29 @@ async fn cf_detail_payload(state: &AppState, uri: &str) -> Response {
     )
 }
 
-async fn scan_detail_payload(state: &AppState, uri: &str) -> Response {
-    let raw = query_value(uri, "id");
-    let Ok(id) = raw.parse::<i64>() else {
-        return error(StatusCode::NOT_FOUND, "检测记录不存在或已被清理");
-    };
-    let client = match database(state).await {
-        Ok(value) => value,
-        Err(response) => return response,
-    };
-    let sql = "SELECT row_to_json(t)::text FROM (SELECT id::text,job_id,round,protocol,node_name,scope,url,cidrs,input,started_at,finished_at,total,completed,success,status,error,results,updated_at,false AS live FROM node_scan_rounds WHERE id=$1) t";
-    let text: String = match client.query_one(sql, &[&id]).await {
-        Ok(row) => row.get(0),
-        Err(err) => return db_failure(err),
-    };
-    match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Null) => error(StatusCode::NOT_FOUND, "检测记录不存在或已被清理"),
-        Ok(value) => Json(value).into_response(),
-        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "数据库暂时不可用，请稍后重试"),
+async fn scan_detail_payload(
+    client: &tokio_postgres::Client,
+    id: i64,
+    uri: &str,
+) -> Result<Response, Response> {
+    let filter = query_value(uri, "filter");
+    if !matches!(filter.as_str(), "" | "all" | "success" | "failed") {
+        return Err(error(StatusCode::UNPROCESSABLE_ENTITY, "结果筛选无效"));
     }
+    let sql = "SELECT COALESCE(row_to_json(t)::text,'null') FROM (SELECT id::text,job_id,round,protocol,node_name,scope,url,cidrs,input,started_at,finished_at,total,completed,success,status,error,updated_at,false AS live FROM node_scan_rounds WHERE id=$1) t";
+    let record = json_rows(client, sql, &[&id]).await?;
+    if record.is_null() {
+        return Err(error(StatusCode::NOT_FOUND, "检测记录不存在或已被清理"));
+    }
+    let source = "FROM node_scan_rounds r CROSS JOIN LATERAL jsonb_array_elements(r.results) WITH ORDINALITY e(value,ord) WHERE r.id=$1 AND ($2='' OR $2='all' OR e.value->>'status'=$2)";
+    let page = load_page(
+        client, uri, &format!("SELECT count(*) {source}"), &[&id, &filter], DEFAULT_PAGE_SIZE,
+    ).await?;
+    let sql = format!("SELECT COALESCE(jsonb_agg(value),'[]'::jsonb)::text FROM (SELECT e.value {source} ORDER BY (value->>'status'='success') DESC,(value->>'delay_ms')::integer,value->>'ip',ord LIMIT $3 OFFSET $4) selected");
+    let items = json_rows(client, &sql, &[&id, &filter, &page.size, &page.offset]).await?;
+    let mut body = page_object(items, page.total, page.page, page.size);
+    body["record"] = record;
+    Ok(Json(body).into_response())
 }
 
 async fn asn_scan_ranges(client: &tokio_postgres::Client, uri: &str) -> Result<Response, Response> {
@@ -971,8 +975,16 @@ pub async fn list_payload(state: &AppState, kind: &str, uri: &str) -> Option<Res
             })
         }
         "cf-detail" => Some(cf_detail_payload(state, uri).await),
-        "scan-detail" => Some(scan_detail_payload(state, uri).await),
+        "scan-detail" => Some(match query_value(uri, "id").parse::<i64>() {
+            Ok(id) => match scan_detail_payload(&client, id, uri).await {
+                Ok(response) | Err(response) => response,
+            },
+            Err(_) => error(StatusCode::NOT_FOUND, "检测记录不存在或已被清理"),
+        }),
         "asns" => Some(crate::asn::asn_list_payload(&client, uri).await),
+        "asn-prefixes" => Some(match crate::asn::asn_prefix_page(&client, uri).await {
+            Ok(response) | Err(response) => response,
+        }),
         _ => None,
     }
 }
@@ -2694,13 +2706,19 @@ pub async fn scan_records_list(state: &AppState, headers: &HeaderMap, uri: &str)
             None
         }
     };
+    let cidrs: Vec<&str> = items.as_array().into_iter().flatten()
+        .chain(active.iter())
+        .filter_map(|record| record.get("cidrs").and_then(Value::as_array))
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     let networks_sql = "SELECT COALESCE(json_agg(t),'[]'::json)::text FROM (\
         SELECT DISTINCT ON(c.cidr) c.cidr::text,c.country AS name,a.holder AS provider,'AS'||a.asn_number AS asn \
         FROM asn_region_scan_chunks c JOIN asns a ON a.id=c.asn_id \
-        WHERE c.country=ANY(a.region_countries) \
+        WHERE c.cidr::text=ANY($1) AND c.country=ANY(a.region_countries) \
         AND EXISTS(SELECT 1 FROM asn_prefixes p WHERE p.asn_id=c.asn_id AND p.country=c.country AND p.prefix >>= c.cidr) \
         ORDER BY c.cidr,a.asn_number) t";
-    let networks = match json_rows(&client, networks_sql, &[]).await {
+    let networks = match json_rows(&client, networks_sql, &[&cidrs]).await {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -2759,6 +2777,7 @@ async fn scan_network_progress(
 async fn scan_record_detail(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<i64>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
 ) -> Response {
     if let Err(response) = authenticate(&state, &headers).await {
@@ -2768,15 +2787,8 @@ async fn scan_record_detail(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let sql = "SELECT row_to_json(t)::text FROM (SELECT id::text,job_id,round,protocol,node_name,scope,url,cidrs,input,started_at,finished_at,total,completed,success,status,error,results,updated_at,false AS live FROM node_scan_rounds WHERE id=$1) t";
-    let text: String = match client.query_one(sql, &[&id]).await {
-        Ok(row) => row.get(0),
-        Err(err) => return db_failure(err),
-    };
-    match serde_json::from_str::<Value>(&text) {
-        Ok(Value::Null) => error(StatusCode::NOT_FOUND, "检测记录不存在或已被清理"),
-        Ok(value) => Json(value).into_response(),
-        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "数据库暂时不可用，请稍后重试"),
+    match scan_detail_payload(&client, id, uri.query().unwrap_or("")).await {
+        Ok(response) | Err(response) => response,
     }
 }
 

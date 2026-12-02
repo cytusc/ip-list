@@ -153,7 +153,8 @@ Rust 控制面默认 `127.0.0.1:8088`（生产 drop-in 设为 3000），Go worke
 | PUT / DELETE | `/nodes/{id}`    | 编辑 / 删除节点          |
 | GET          | `/lists/asn-scan-ranges` | 已勾选地区的扫描网段 |
 | GET / POST   | `/asns`          | ASN 列表 / 新增（新增后自动同步） |
-| GET / PUT / DELETE | `/asns/{id}` | ASN 详情 / 编辑 / 删除   |
+| GET / PUT / DELETE | `/asns/{id}` | ASN 概况与地区统计 / 编辑 / 删除 |
+| GET          | `/lists/asn-prefixes?id=...&page=1` | ASN 的 IPv4 网段，每页最多 50 条 |
 | POST         | `/asns/{id}/sync` | 重新获取 ASN 概况与 IPv4 网段 |
 | PUT          | `/asns/{id}/config` | 保存该 ASN 参与自动化测试的地区 |
 | POST         | `/nodes/import` | 批量导入 VLESS 链接 |
@@ -162,7 +163,7 @@ Rust 控制面默认 `127.0.0.1:8088`（生产 drop-in 设为 3000），Go worke
 | GET          | `/scans/{id}` | 进度与结果 |
 | POST         | `/scans/{id}/cancel` | 停止测试 |
 | GET          | `/scan-records` | 按轮次的检测记录列表与进行中的任务 |
-| GET          | `/scan-records/{id}` | 单轮检测记录及该轮结果 |
+| GET          | `/scan-records/{id}?page=1&filter=all` | 单轮检测信息 `record` 与分页结果 `items`，可按 `success`、`failed` 筛选 |
 | GET          | `/available-ips` | 按 IP 汇总已测通协议、延迟及对应节点 |
 | GET / POST   | `/latency-probes` | 查看 / 创建本机延迟探针 |
 | PUT / DELETE | `/latency-probes/{id}` | 修改 / 删除探针 |

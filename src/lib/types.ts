@@ -50,12 +50,11 @@ export type ASNRecord = {
   created_at: string;
   updated_at: string;
 };
-export type ASNPrefix = { prefix: string; city: string };
+export type ASNPrefix = { prefix: string; country: string; city: string };
 export type ASNRegion = {
   country: string;
   prefix_count: number;
   address_count: number;
-  prefixes: ASNPrefix[];
 };
 export type ASNDetail = {
   asn: ASNRecord;

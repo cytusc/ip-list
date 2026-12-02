@@ -90,12 +90,9 @@ export function ASNConfigDialog({
   const selectedRegions = regions.filter((region) =>
     selected.has(regionKey(region.country)),
   );
-  const selectedPrefixes = Array.from(
-    new Set(
-      selectedRegions.flatMap((region) =>
-        region.prefixes.map((item) => item.prefix),
-      ),
-    ),
+  const selectedPrefixCount = selectedRegions.reduce(
+    (sum, region) => sum + region.prefix_count,
+    0,
   );
   const selectedAddresses = selectedRegions.reduce(
     (sum, region) => sum + region.address_count,
@@ -281,7 +278,7 @@ export function ASNConfigDialog({
               <p className="flex items-center gap-1.5">
                 <MapPin className="size-3.5" />
                 已选 {selectedRegions.length} 个地区 ·{" "}
-                {formatNumber(selectedPrefixes.length)} 个网段 ·{" "}
+                {formatNumber(selectedPrefixCount)} 个网段 ·{" "}
                 {formatNumber(selectedAddresses)} 个地址
               </p>
               <p className="mt-1 flex items-start gap-1.5 leading-5">

@@ -20,7 +20,8 @@ import {
 import { toast } from "sonner";
 import { api } from "@/lib/api";
 import { syncASN } from "@/app/actions";
-import type { ASNDetail } from "@/lib/types";
+import type { ASNDetail, ASNPrefix } from "@/lib/types";
+import { emptyPage } from "@/lib/paged-query";
 import {
   formatCompactNumber,
   formatDateTime,
@@ -28,8 +29,12 @@ import {
 } from "@/lib/format";
 import { countryFlag, countryName } from "@/components/ip-location";
 import { ASNConfigDialog } from "@/components/asn-config";
+import { ListPagination } from "@/components/list-pagination";
+import { usePagedList } from "@/components/use-paged-list";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+
+const emptyPrefixes = emptyPage<ASNPrefix>();
 
 async function copyText(text: string, message: string) {
   if (!text) return;
@@ -46,6 +51,7 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
   const [syncing, setSyncing] = useState(false);
   const [config, setConfig] = useState<{ countries: string[] } | null>(null);
   const asn = detail.asn;
+  const prefixes = usePagedList("asn-prefixes", emptyPrefixes, { id: asn.id });
 
   async function handleSync() {
     setSyncing(true);
@@ -62,6 +68,7 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
         { timeoutMs: 30000 },
       );
       setDetail(data);
+      prefixes.refresh();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "详情刷新失败");
     } finally {
@@ -69,9 +76,11 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
     }
   }
 
-  const allPrefixes = detail.regions.flatMap((region) =>
-    region.prefixes.map((item) => item.prefix),
-  );
+  const pagePrefixes = prefixes.data.items.map((item) => item.prefix);
+  const visibleRegions = detail.regions.map((region) => ({
+    ...region,
+    prefixes: prefixes.data.items.filter((item) => item.country === region.country),
+  })).filter((region) => region.prefixes.length > 0);
   const mainCountry = detail.regions.find((region) => region.country)?.country;
 
   return (
@@ -149,7 +158,7 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
             <Button
               variant="outline"
               className="h-9"
-              disabled={!allPrefixes.length}
+              disabled={!detail.regions.length}
               onClick={() => setConfig({ countries: asn.region_countries ?? [] })}
             >
               <Settings2 className="size-4" />
@@ -158,16 +167,16 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
             <Button
               variant="outline"
               className="h-9"
-              disabled={!allPrefixes.length}
+              disabled={!pagePrefixes.length || prefixes.loading}
               onClick={() =>
                 void copyText(
-                  allPrefixes.join("\n"),
-                  `已复制 ${allPrefixes.length} 个 IPv4 网段`,
+                  pagePrefixes.join("\n"),
+                  `已复制本页 ${pagePrefixes.length} 个 IPv4 网段`,
                 )
               }
             >
               <Copy className="size-4" />
-              复制全部网段
+              复制本页网段
             </Button>
             <Button className="h-9" disabled={syncing} onClick={() => void handleSync()}>
               {syncing ? (
@@ -283,9 +292,9 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
           </p>
         </div>
 
-        {detail.regions.length ? (
+        {visibleRegions.length ? (
           <div className="grid items-start gap-4 lg:grid-cols-2 2xl:grid-cols-3">
-            {detail.regions.map((region) => {
+            {visibleRegions.map((region) => {
               const flag = countryFlag(region.country);
               const title = region.country
                 ? `${countryName(region.country)} · ${region.country}`
@@ -341,8 +350,8 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
                     <Button
                       variant="ghost"
                       size="icon-sm"
-                      aria-label={`复制${title}的网段`}
-                      title="复制本地区全部网段"
+                      aria-label={`复制本页${title}的网段`}
+                      title="复制本页该地区网段"
                       className="shrink-0 text-slate-500"
                       onClick={() =>
                         void copyText(
@@ -393,6 +402,8 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
               );
             })}
           </div>
+        ) : detail.regions.length ? (
+          !prefixes.error && <p className="py-8 text-center text-sm text-muted-foreground">正在加载网段…</p>
         ) : (
           <div className="flex min-h-56 flex-col items-center justify-center gap-3 rounded-xl border border-dashed bg-white p-8 text-center">
             <span className="rounded-2xl border bg-slate-50 p-4">
@@ -408,6 +419,8 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
             </Button>
           </div>
         )}
+        {prefixes.error && <p role="alert" className="py-4 text-sm text-destructive">{prefixes.error}</p>}
+        {!!detail.regions.length && <ListPagination data={prefixes.data} onPage={prefixes.setPage} loading={prefixes.loading} />}
       </section>
 
       <p className="mt-6 flex items-start gap-2 text-xs leading-5 text-muted-foreground">

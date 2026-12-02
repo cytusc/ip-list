@@ -7,8 +7,8 @@
 
 use super::*;
 use crate::rest::{
-    database, db_failure, json_rows, normalized_page, page_headers, page_number, page_object,
-    page_offset, query_value,
+    database, db_failure, json_rows, load_page, normalized_page, page_headers, page_number,
+    page_object, page_offset, query_value,
 };
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -878,66 +878,17 @@ async fn asn_detail(
         }
     };
 
-    let rows = match client
-        .query(
-            "SELECT prefix::text,country,city FROM asn_prefixes \
-             WHERE asn_id=$1::text::uuid ORDER BY prefix",
-            &[&id],
-        )
-        .await
-    {
+    let sql = "WITH region_ranges AS (SELECT country,count(*) AS prefix_count,\
+        range_agg(int8range(network(prefix)::inet - inet '0.0.0.0',\
+        broadcast(prefix) - inet '0.0.0.0' + 1)) AS ranges \
+        FROM asn_prefixes WHERE asn_id=$1::text::uuid GROUP BY country), \
+        regions AS (SELECT country,prefix_count,\
+        (SELECT sum(upper(r)-lower(r))::bigint FROM unnest(ranges) AS u(r)) AS address_count FROM region_ranges) \
+        SELECT COALESCE(json_agg(regions ORDER BY country='',address_count DESC,prefix_count DESC,country),'[]'::json)::text FROM regions";
+    let regions = match json_rows(&client, sql, &[&id]).await {
         Ok(value) => value,
-        Err(error) => return db_failure(error),
+        Err(response) => return response,
     };
-    struct Region {
-        country: String,
-        prefix_count: i64,
-        address_count: i64,
-        prefixes: Vec<Value>,
-        ranges: Vec<(u32, u32)>,
-    }
-    let mut groups = BTreeMap::<String, Region>::new();
-    for row in rows {
-        let prefix: String = row.get(0);
-        let country: String = row.get(1);
-        let city: String = row.get(2);
-        let Some(parsed) = parse_v4_prefix(&prefix) else {
-            continue;
-        };
-        let entry = groups.entry(country.clone()).or_insert_with(|| Region {
-            country: country.clone(),
-            prefix_count: 0,
-            address_count: 0,
-            prefixes: Vec::new(),
-            ranges: Vec::new(),
-        });
-        entry.prefix_count += 1;
-        entry.ranges.push((parsed.addr, parsed.last));
-        entry.prefixes.push(json!({"prefix": prefix, "city": city}));
-    }
-    let mut regions: Vec<Region> = groups.into_values().collect();
-    for region in &mut regions {
-        region.address_count = union_address_count(std::mem::take(&mut region.ranges)) as i64;
-    }
-    regions.sort_by(|left, right| {
-        left.country
-            .is_empty()
-            .cmp(&right.country.is_empty())
-            .then_with(|| right.address_count.cmp(&left.address_count))
-            .then_with(|| right.prefix_count.cmp(&left.prefix_count))
-            .then_with(|| left.country.cmp(&right.country))
-    });
-    let regions: Vec<Value> = regions
-        .into_iter()
-        .map(|region| {
-            json!({
-                "country": region.country,
-                "prefix_count": region.prefix_count,
-                "address_count": region.address_count,
-                "prefixes": region.prefixes,
-            })
-        })
-        .collect();
     let dead_prefix_count: i64 = client
         .query_one(
             "SELECT count(*) FROM dead_prefixes d \
@@ -955,6 +906,24 @@ async fn asn_detail(
         "dead_prefix_count": dead_prefix_count
     }))
     .into_response()
+}
+
+pub(crate) async fn asn_prefix_page(
+    client: &tokio_postgres::Client,
+    uri: &str,
+) -> Result<Response, Response> {
+    let id = query_value(uri, "id");
+    if !valid_uuid(&id) {
+        return Err(error(StatusCode::BAD_REQUEST, "ASN 配置 ID 无效"));
+    }
+    let page = load_page(
+        client, uri, "SELECT count(*) FROM asn_prefixes WHERE asn_id=$1::text::uuid",
+        &[&id], PAGE_SIZE,
+    ).await?;
+    let sql = "SELECT COALESCE(json_agg(t),'[]'::json)::text FROM (SELECT prefix::text,country,city \
+        FROM asn_prefixes WHERE asn_id=$1::text::uuid ORDER BY country,prefix LIMIT $2 OFFSET $3) t";
+    let items = json_rows(client, sql, &[&id, &page.size, &page.offset]).await?;
+    Ok(Json(page_object(items, page.total, page.page, page.size)).into_response())
 }
 
 async fn create_asn(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
