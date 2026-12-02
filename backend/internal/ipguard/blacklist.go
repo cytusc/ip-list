@@ -16,10 +16,10 @@ type blacklistedIP struct {
 
 func canonicalIP(value string) (string, bool) {
 	ip, err := netip.ParseAddr(strings.TrimSpace(value))
-	if err != nil || ip.Zone() != "" {
+	if err != nil || !ip.Is4() {
 		return "", false
 	}
-	return ip.Unmap().String(), true
+	return ip.String(), true
 }
 
 func (a *app) listBlacklist(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +68,7 @@ func (a *app) addBlacklist(w http.ResponseWriter, r *http.Request) {
 	for _, value := range input.IPs {
 		ip, ok := canonicalIP(value)
 		if !ok {
-			apiError(w, http.StatusUnprocessableEntity, "黑名单只接受单个 IPv4 或 IPv6 地址", map[string]string{"ip": value})
+			apiError(w, http.StatusUnprocessableEntity, "黑名单只接受单个 IPv4 地址", map[string]string{"ip": value})
 			return
 		}
 		if !unique[ip] {
@@ -109,7 +109,7 @@ func (a *app) deleteBlacklist(w http.ResponseWriter, r *http.Request) {
 	}
 	ip, ok := canonicalIP(input.IP)
 	if !ok {
-		apiError(w, http.StatusUnprocessableEntity, "黑名单只接受单个 IPv4 或 IPv6 地址", map[string]string{"ip": input.IP})
+		apiError(w, http.StatusUnprocessableEntity, "黑名单只接受单个 IPv4 地址", map[string]string{"ip": input.IP})
 		return
 	}
 	_, err := a.db.Exec(r.Context(), "DELETE FROM ip_blacklist WHERE ip=$1::inet", ip)

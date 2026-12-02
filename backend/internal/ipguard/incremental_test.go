@@ -20,7 +20,6 @@ func TestIncrementalTargets(t *testing.T) {
 	}{
 		{"new network", []string{"192.0.2.0/31", "192.0.2.2/31"}, []string{"192.0.2.0", "192.0.2.1"}, []string{"192.0.2.2", "192.0.2.3"}},
 		{"overlap and unfinished addresses", []string{"192.0.2.0/30", "192.0.2.0/31"}, []string{"192.0.2.0", "192.0.2.2"}, []string{"192.0.2.1", "192.0.2.3"}},
-		{"IPv6", []string{"2001:db8::/126"}, []string{"2001:db8::", "2001:db8::1"}, []string{"2001:db8::2", "2001:db8::3"}},
 		{"all checked", []string{"192.0.2.0/31"}, []string{"192.0.2.0", "192.0.2.1"}, nil},
 		{"first scan", []string{"192.0.2.0/31"}, nil, []string{"192.0.2.0", "192.0.2.1"}},
 	} {

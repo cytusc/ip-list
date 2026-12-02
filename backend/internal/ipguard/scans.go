@@ -22,10 +22,10 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const defaultNodeScanConcurrency = 64
+const defaultNodeScanConcurrency = 10
 
 // Shared across protocol jobs so concurrent scans cannot double Xray memory use.
-var xrayScanSlots = make(chan struct{}, defaultNodeScanConcurrency)
+var xrayScanSlots = make(chan struct{}, 64)
 
 func acquireXrayScanSlot(ctx context.Context) bool {
 	select {

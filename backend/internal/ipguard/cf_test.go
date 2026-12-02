@@ -25,7 +25,6 @@ func TestCFScanTargetsBeyondNodeLimit(t *testing.T) {
 	for _, cidrs := range [][]string{
 		{"192.0.0.0/19"},
 		{"192.0.0.0/20", "192.0.16.0/20", "192.0.0.0/24"},
-		{"2001:db8::/115", "2001:db8::/128"},
 	} {
 		total, targets, err := cfScanTargets(cidrs)
 		if err != nil || total != 8192 {
@@ -78,11 +77,11 @@ func TestCFScanTargetsLazyAndBoundaries(t *testing.T) {
 			break // Must stop without expanding or allocating the entire /0.
 		}
 	}
-	total, targets, err = cfScanTargets([]string{"255.255.255.255/32", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"})
-	if err != nil || total != 2 || len(slices.Collect(targets)) != 2 {
+	total, targets, err = cfScanTargets([]string{"255.255.255.255/32"})
+	if err != nil || total != 1 || len(slices.Collect(targets)) != 1 {
 		t.Fatalf("address boundary: total=%d err=%v", total, err)
 	}
-	for _, cidrs := range [][]string{nil, {"invalid"}, {"192.0.2.1/24"}, {"::ffff:192.0.2.0/120"}, {"::/0"}} {
+	for _, cidrs := range [][]string{nil, {"invalid"}, {"192.0.2.1/24"}, {"::ffff:192.0.2.0/120"}, {"::/0"}, {"2001:db8::/126"}, {"::1/128"}, {"192.0.2.0/24", "::1/128"}} {
 		if _, _, err := cfScanTargets(cidrs); err == nil {
 			t.Fatalf("accepted invalid or unrepresentable range %v", cidrs)
 		}

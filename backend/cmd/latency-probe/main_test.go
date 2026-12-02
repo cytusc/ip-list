@@ -132,3 +132,18 @@ func TestPingBindsSelectedInterface(t *testing.T) {
 		}
 	}
 }
+
+func TestMeasurementsOnlyIPv4(t *testing.T) {
+	for _, mode := range []string{"icmp", "tcp"} {
+		cfg := settings{Mode: mode, IPs: []string{"::1", "2001:db8::1", "::ffff:192.0.2.1", "192.0.2.1"}}
+		items := runMeasurements(cfg, func(ip netip.Addr, _ settings, _ time.Duration) (float64, bool, error) {
+			if !ip.Is4() {
+				t.Errorf("measured IPv6: %s", ip)
+			}
+			return 1, true, nil
+		})
+		if len(items) != 1 || items[0].IP != "192.0.2.1" {
+			t.Fatalf("%s results: %+v", mode, items)
+		}
+	}
+}

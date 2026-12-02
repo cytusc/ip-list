@@ -509,7 +509,7 @@ fn physical_interfaces() -> Vec<Interface> {
                 _ => {}
             }
         }
-        if v4.is_empty() && v6.is_empty() {
+        if v4.is_empty() {
             continue;
         }
         result.push(Interface {
@@ -581,9 +581,9 @@ fn run_measurements(settings: &Settings, iface: &Interface) -> Vec<ResultItem> {
                     return;
                 }
                 let raw = &ips[index];
-                let ip: IpAddr = match raw.parse() {
-                    Ok(value) => value,
-                    Err(_) => continue,
+                let ip = match raw.parse::<IpAddr>() {
+                    Ok(value) if value.is_ipv4() => value,
+                    _ => continue,
                 };
                 let started = SystemTime::now();
                 let checked_at: DateTime<Utc> = started.into();
@@ -623,6 +623,22 @@ fn run_measurements(settings: &Settings, iface: &Interface) -> Vec<ResultItem> {
         let _ = handle.join();
     }
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_ipv6_measurements() {
+        let settings = Settings {
+            mode: "icmp".into(), tcp_port: 0,
+            ips: vec!["::1".into(), "2001:db8::1".into(), "::ffff:192.0.2.1".into()],
+            interval_seconds: 20, timeout_ms: 1000, concurrency: 10, interface_name: "unused".into(),
+        };
+        let iface = Interface { name: "unused".into(), v4: vec![], v6: vec![] };
+        assert!(run_measurements(&settings, &iface).is_empty());
+    }
 }
 
 fn tcp_ping(ip: IpAddr, port: i32, timeout_ms: u64, source4: Option<IpAddr>, source6: Option<IpAddr>) -> Option<f64> {

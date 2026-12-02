@@ -373,7 +373,7 @@ export function ConfigManager({
                 ? "尝试更换关键词，或清除筛选条件。"
                 : isNode
                   ? "添加第一个节点，用于测试网段内 IP 的代理可用性。"
-                  : "添加 IPv4 或 IPv6 网段，供代理节点和 CF 检测复用。"}
+                  : "添加 IPv4 网段，供代理节点和 CF 检测复用。"}
             </p>
             {data.allTotal ? (
               <Button

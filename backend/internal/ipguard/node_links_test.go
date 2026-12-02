@@ -10,7 +10,7 @@ import (
 
 func TestNodeLinkPreservesConfiguration(t *testing.T) {
 	for _, transport := range []string{"httpupgrade", "xhttp", "grpc", "ws", "tcp"} {
-		for _, ip := range []string{"192.0.2.7", "2001:db8::7"} {
+		for _, ip := range []string{"192.0.2.7"} {
 			for _, explicit := range []bool{false, true} {
 				raw := "vless://" + testUUID + "@original.example:443?encryption=none&security=tls&type=" + transport + "&path=%2Ffoo%3Fbar%3D1&serviceName=service&alpn=h2&fp=chrome"
 				if explicit {
@@ -52,7 +52,7 @@ func TestNodeLinkPreservesConfiguration(t *testing.T) {
 	}
 }
 func TestGenerateLinksRejectsInvalidIP(t *testing.T) {
-	for _, ip := range []string{"invalid", "fe80::1%en0", "192.0.2.1/24"} {
+	for _, ip := range []string{"invalid", "fe80::1%en0", "192.0.2.1/24", "2001:db8::7", "::ffff:192.0.2.7"} {
 		w := httptest.NewRecorder()
 		(&app{}).generateIPLinks(w, httptest.NewRequest("GET", "/available-ips/links?ip="+url.QueryEscape(ip), nil))
 		if w.Code != 422 {

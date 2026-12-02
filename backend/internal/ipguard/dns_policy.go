@@ -182,9 +182,6 @@ func dnsDesired(c dnsConfig, candidates []dnsCandidate) map[string]dnsPlanRecord
 			continue
 		}
 		kind := "A"
-		if ip.Is6() {
-			kind = "AAAA"
-		}
 		name := country + "." + c.Domain
 		if item.Pool == "cf" {
 			if c.WebsiteURL != "" && (item.HTTPSState != "healthy" || item.HTTPSURL != c.WebsiteURL) {

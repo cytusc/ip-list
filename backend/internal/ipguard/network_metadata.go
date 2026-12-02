@@ -150,7 +150,7 @@ func prefixLastAddress(prefix netip.Prefix) netip.Addr {
 
 func publicMetadataPrefix(p netip.Prefix) bool {
 	ip := p.Addr()
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Is4In6() {
+	if !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
 		return false
 	}
 	for _, reserved := range []string{"100.64.0.0/10", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "198.18.0.0/15", "2001:db8::/32"} {

@@ -42,7 +42,7 @@ func TestDNSSingaporeFallback(t *testing.T) {
 	}
 	ipv6 := append(slices.Clone(recovered), dnsCandidate{IP: "2606:4700:4700::1111", Country: "HK", State: "healthy", Delay: 20})
 	v6 := dnsDesired(c, ipv6)
-	if !slices.Equal(v6["sg.reiiv.com/AAAA"].Desired, []string{"2606:4700:4700::1111"}) || !slices.Equal(v6[key].Desired, []string{"103.26.8.38"}) {
+	if _, exists := v6["sg.reiiv.com/AAAA"]; exists || !slices.Equal(v6[key].Desired, []string{"103.26.8.38"}) {
 		t.Fatalf("address families: %+v", v6)
 	}
 	remote := []dnsRemoteRecord{{ID: "sg", Name: "sg.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", TTL: 300, Values: []string{"103.26.8.38"}}}

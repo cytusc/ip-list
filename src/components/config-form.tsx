@@ -260,7 +260,7 @@ export function ConfigForm({
                 "address",
                 "节点地址",
                 "192.168.1.10",
-                "支持 IPv4、IPv6 或域名",
+                "支持 IPv4 或域名",
               )}
               {field("port", "端口", "8080")}
             </div>
@@ -287,7 +287,7 @@ export function ConfigForm({
                     className="font-mono text-xs"
                   />
                   <p id="cidr-help" className="text-xs text-muted-foreground">
-                    每行一个 IPv4 或 IPv6 网段；名称自动使用 CIDR，已存在或重复的网段会跳过。每批最多 256 条。
+                    每行一个 IPv4 网段；名称自动使用 CIDR，已存在或重复的网段会跳过。每批最多 256 条。
                   </p>
                   {fields.cidr && (
                     <p id="cidr-error" className="text-xs text-destructive">
@@ -300,7 +300,7 @@ export function ConfigForm({
                   "cidr",
                   "CIDR 网段",
                   "192.168.1.0/24",
-                  "支持 IPv4 / IPv6，请填写网络地址，主机位需为 0。",
+                  "仅支持 IPv4，请填写网络地址，主机位需为 0。",
                 )
               )}
               <p className="text-xs text-muted-foreground">

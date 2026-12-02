@@ -119,7 +119,7 @@ func TestDNSCountryAndDesired(t *testing.T) {
 		{IP: "127.0.0.1", Country: "HK", State: "healthy"},
 	}
 	desired := dnsDesired(c, candidates)
-	if len(desired) != 3 || !slices.Equal(desired["hk.reiiv.com/A"].Desired, []string{"191.222.220.126"}) || desired["jp.reiiv.com/AAAA"].Type != "AAAA" {
+	if len(desired) != 2 || !slices.Equal(desired["hk.reiiv.com/A"].Desired, []string{"191.222.220.126"}) {
 		t.Fatal(desired)
 	}
 	c.Domain = "REIIV.COM."

@@ -46,8 +46,8 @@ func (in *ConfigInput) validate(kind string) map[string]string {
 		}
 		in.Address = strings.ToLower(strings.TrimSpace(in.Address))
 		_, ipErr := netip.ParseAddr(in.Address)
-		if validate.Var(in.Address, "required,max=253,ip|hostname_rfc1123") != nil || (ipErr != nil && strings.Trim(in.Address, "0123456789.") == "") {
-			fields["address"] = "请输入有效的 IP 地址或域名，不含协议和端口"
+		if validate.Var(in.Address, "required,max=253,ipv4|hostname_rfc1123") != nil || strings.Contains(in.Address, ":") || (ipErr != nil && strings.Trim(in.Address, "0123456789.") == "") {
+			fields["address"] = "请输入有效的 IPv4 地址或域名，不含协议和端口"
 		}
 		if in.Port < 1 || in.Port > 65535 {
 			fields["port"] = "端口范围为 1–65535"
@@ -68,8 +68,8 @@ func (in *ConfigInput) validate(kind string) map[string]string {
 		}
 		in.CIDR = strings.TrimSpace(in.CIDR)
 		prefix, err := netip.ParsePrefix(in.CIDR)
-		if err != nil || prefix != prefix.Masked() || strings.Contains(in.CIDR, "%") {
-			fields["cidr"] = "请输入网络地址，如 192.168.1.0/24 或 2001:db8::/32，主机位需为 0"
+		if err != nil || !prefix.Addr().Is4() || prefix != prefix.Masked() || strings.Contains(in.CIDR, "%") {
+			fields["cidr"] = "请输入 IPv4 网络地址，如 192.168.1.0/24，主机位需为 0"
 		} else {
 			in.CIDR = prefix.String()
 		}

@@ -479,10 +479,10 @@ async fn add_blacklist(State(state): State<AppState>, headers: HeaderMap, body: 
     let mut unique: Vec<String> = Vec::new();
     for item in items {
         let raw = item.as_str().unwrap_or("");
-        let Ok(ip) = raw.parse::<std::net::IpAddr>() else {
+        let Ok(ip) = raw.parse::<std::net::Ipv4Addr>() else {
             return error_fields(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "黑名单只接受单个 IPv4 或 IPv6 地址",
+                "黑名单只接受单个 IPv4 地址",
                 "ip",
                 raw,
             );
@@ -527,10 +527,10 @@ async fn delete_blacklist(State(state): State<AppState>, headers: HeaderMap, bod
         Err(_) => return error(StatusCode::BAD_REQUEST, "请求格式错误，请检查字段类型和内容"),
     };
     let raw = input.get("ip").and_then(Value::as_str).unwrap_or("");
-    let Ok(ip) = raw.parse::<std::net::IpAddr>() else {
+    let Ok(ip) = raw.parse::<std::net::Ipv4Addr>() else {
         return error_fields(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "黑名单只接受单个 IPv4 或 IPv6 地址",
+            "黑名单只接受单个 IPv4 地址",
             "ip",
             raw,
         );

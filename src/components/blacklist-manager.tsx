@@ -76,7 +76,7 @@ export function BlacklistManager({ initialItems }: { initialItems: PageResult<Bl
           id="blacklist-ips"
           value={value}
           onChange={(event) => setValue(event.target.value)}
-          placeholder={"每行一个 IPv4 或 IPv6 地址\n45.153.245.221"}
+          placeholder={"每行一个 IPv4 地址\n45.153.245.221"}
           className="min-h-28 font-mono"
           disabled={pending}
         />

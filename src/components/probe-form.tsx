@@ -110,7 +110,7 @@ function ProbeForm({
   );
   const [timeout, setTimeoutMs] = useState(() => defaults?.timeout_ms ?? 5000);
   const [concurrency, setConcurrency] = useState(
-    () => defaults?.concurrency === 5 ? 64 : (defaults?.concurrency ?? 64),
+    () => defaults?.concurrency ?? 10,
   );
   const [incremental, setIncremental] = useState(
     () => defaults?.incremental ?? true,

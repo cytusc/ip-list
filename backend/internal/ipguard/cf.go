@@ -39,7 +39,7 @@ func scanTargetsExcludingBlocks(cidrs, checked, dead []string) (int, iter.Seq[ne
 	var builder netipx.IPSetBuilder
 	for _, cidr := range cidrs {
 		prefix, err := netip.ParsePrefix(cidr)
-		if err != nil || prefix != prefix.Masked() || prefix.Addr().Is4In6() {
+		if err != nil || prefix != prefix.Masked() || !prefix.Addr().Is4() {
 			return 0, nil, errors.New("网段无效")
 		}
 		builder.AddPrefix(prefix)
@@ -353,7 +353,7 @@ func (a *app) latestCFScan(w http.ResponseWriter, r *http.Request) {
 // The shared pool outlives a single job, so it keeps its own listing.
 func (a *app) cfIPPool(w http.ResponseWriter, r *http.Request) {
 	search := r.URL.Query().Get("search")
-	where := ` FROM cf_ip_pool s WHERE s.available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip) AND ($1='' OR position($1 in host(s.ip))>0)`
+	where := ` FROM cf_ip_pool s WHERE family(s.ip)=4 AND s.available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip) AND ($1='' OR position($1 in host(s.ip))>0)`
 	p, ok := a.listPage(w, r, 20, "SELECT count(*)"+where, search)
 	if !ok {
 		return

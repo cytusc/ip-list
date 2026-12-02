@@ -29,6 +29,9 @@ func parseShare(raw string) (map[string]any, *url.URL, error) {
 	if _, set := u.User.Password(); set || u.Path != "" {
 		return nil, nil, errors.New("节点链接格式无效")
 	}
+	if strings.Contains(u.Hostname(), ":") {
+		return nil, nil, errors.New("节点地址仅支持 IPv4 或域名")
+	}
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
 		return nil, nil, errors.New("链接参数编码无效")
@@ -136,7 +139,7 @@ func expandPrefixes(cidrs []string) ([]netip.Addr, error) {
 	ips := []netip.Addr{}
 	for _, cidr := range cidrs {
 		p, err := netip.ParsePrefix(cidr)
-		if err != nil || p != p.Masked() || p.Addr().Is4In6() {
+		if err != nil || p != p.Masked() || !p.Addr().Is4() {
 			return nil, errors.New("网段无效")
 		}
 		if p.Addr().BitLen()-p.Bits() > 12 {

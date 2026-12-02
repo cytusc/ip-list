@@ -298,7 +298,7 @@ func runMeasurements(settings settings, measure func(netip.Addr, settings, time.
 			defer group.Done()
 			for rawIP := range jobs {
 				ip, err := netip.ParseAddr(rawIP)
-				if err != nil || ip.Zone() != "" {
+				if err != nil || !ip.Is4() {
 					continue
 				}
 				started := time.Now().UTC()
@@ -413,7 +413,7 @@ func selectMeasurementInterface(interfaces []net.Interface, configured string, a
 		if configured != "" && iface.Name != configured {
 			continue
 		}
-		if !physicalInterface(iface) || (address(iface, false) == "" && address(iface, true) == "") {
+		if !physicalInterface(iface) || address(iface, false) == "" {
 			continue
 		}
 		candidates = append(candidates, iface)

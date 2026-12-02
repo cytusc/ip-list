@@ -17,10 +17,8 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-// ASN 地区批次先用一次轻量 ICMP 探测定位整段无响应的 /24。整段无响应的
-// 段仅在本轮预筛时跳过；部分响应的 /24 仍对全部地址做 gRPC 探测，因为主机
-// 屏蔽 ICMP 并不代表代理端口不可用。
 const asnPingTimeout = time.Second
+const asnPingConcurrency = 64
 
 type pingResponder interface {
 	ping(ctx context.Context, ip netip.Addr, timeout time.Duration) (bool, error)
@@ -163,8 +161,8 @@ func filterPingResponses(ctx context.Context, ips []netip.Addr, timeout time.Dur
 	if concurrency > len(ips) {
 		concurrency = len(ips)
 	}
-	if concurrency > defaultNodeScanConcurrency {
-		concurrency = defaultNodeScanConcurrency
+	if concurrency > asnPingConcurrency {
+		concurrency = asnPingConcurrency
 	}
 	jobs := make(chan netip.Addr)
 	passed := make(chan netip.Addr, len(ips))
@@ -189,6 +187,9 @@ func filterPingResponses(ctx context.Context, ips []netip.Addr, timeout time.Dur
 	group.Go(func() error {
 		defer close(jobs)
 		for _, ip := range ips {
+			if !ip.Is4() {
+				continue
+			}
 			select {
 			case jobs <- ip:
 			case <-ctx.Done():

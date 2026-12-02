@@ -346,7 +346,7 @@ func (a *app) dnsPoolCandidates(ctx context.Context, c dnsConfig, website bool) 
  FROM nodes WHERE enabled AND share_uri ~ '^(vless|trojan)://'
  ) n WHERE p.protocol='grpc'`
 	if website {
-		poolSQL = "SELECT ip,''::text AS protocol,available FROM cf_ip_pool"
+		poolSQL = "SELECT ip,''::text AS protocol,available FROM cf_ip_pool WHERE family(ip)=4"
 		c.Protocol = ""
 	}
 

@@ -48,8 +48,8 @@ func (a *app) speedTestAvailableIP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip, err := netip.ParseAddr(input.IP)
-	if err != nil || ip.Zone() != "" {
-		apiError(w, 422, "请输入有效的 IP 地址", nil)
+	if err != nil || !ip.Is4() {
+		apiError(w, 422, "请输入有效的 IPv4 地址", nil)
 		return
 	}
 	var available bool

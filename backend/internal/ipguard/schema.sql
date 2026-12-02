@@ -135,7 +135,7 @@ CREATE TABLE IF NOT EXISTS node_ip_health (
 );
 
 CREATE OR REPLACE VIEW node_ip_evidence AS
- SELECT p.* FROM node_ip_pool p WHERE (NOT p.available OR p.certificate->>'status' IN ('passed','not_required')) AND NOT EXISTS (
+ SELECT p.* FROM node_ip_pool p WHERE family(p.ip)=4 AND (NOT p.available OR p.certificate->>'status' IN ('passed','not_required')) AND NOT EXISTS (
   SELECT 1 FROM node_ip_pool bad WHERE bad.ip=p.ip AND bad.certificate->>'status'='invalid'
   AND (p.protocol<>'grpc' OR bad.protocol='grpc')
   AND bad.certificate->>'server_name'=p.certificate->>'server_name'
@@ -348,6 +348,16 @@ CREATE TABLE IF NOT EXISTS asn_region_scan_chunks (
   PRIMARY KEY(asn_id,cidr)
 );
 ALTER TABLE asn_region_scan_chunks ADD COLUMN IF NOT EXISTS last_ping_skip_at timestamptz;
+ALTER TABLE asn_region_scan_chunks ADD COLUMN IF NOT EXISTS ping_started_at timestamptz;
+ALTER TABLE asn_region_scan_chunks ADD COLUMN IF NOT EXISTS ping_completed_at timestamptz;
+CREATE TABLE IF NOT EXISTS asn_ping_candidates (
+  asn_id uuid NOT NULL,
+  cidr cidr NOT NULL,
+  ip inet NOT NULL CHECK (family(ip)=4 AND masklen(ip)=32 AND ip <<= cidr),
+  last_ping_at timestamptz NOT NULL,
+  PRIMARY KEY(asn_id,cidr,ip),
+  FOREIGN KEY(asn_id,cidr) REFERENCES asn_region_scan_chunks(asn_id,cidr) ON DELETE CASCADE
+);
 CREATE INDEX IF NOT EXISTS asn_region_scan_chunks_due_idx
   ON asn_region_scan_chunks(asn_id,last_scan_at);
 CREATE TABLE IF NOT EXISTS asn_region_scan_state (

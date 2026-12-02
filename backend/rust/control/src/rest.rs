@@ -256,6 +256,7 @@ fn validate_node(input: &ConfigInput) -> Option<Response> {
     if input.address.trim().is_empty()
         || input.address.len() > 253
         || input.address.contains(' ')
+        || input.address.contains(':')
     {
         return Some(error_fields(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -292,7 +293,7 @@ fn validate_network(input: &ConfigInput) -> Option<Response> {
             "名称长度需为 1–80 个字符",
         ));
     }
-    if input.cidr.trim().is_empty() || !input.cidr.contains('/') {
+    if crate::asn::normalize_v4_prefix(input.cidr.trim()).is_none() {
         return Some(error_fields(
             StatusCode::UNPROCESSABLE_ENTITY,
             "请检查表单中的内容",
@@ -590,7 +591,7 @@ async fn cf_target_list(
 
 async fn cf_pool_response(client: &tokio_postgres::Client, uri: &str, paged: bool) -> Response {
     let search = query_value(uri, "search");
-    let where_sql = " FROM cf_ip_pool s WHERE s.available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip) AND ($1='' OR position($1 in host(s.ip))>0)";
+    let where_sql = " FROM cf_ip_pool s WHERE family(s.ip)=4 AND s.available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip) AND ($1='' OR position($1 in host(s.ip))>0)";
     let p = match load_page(
         client,
         uri,
@@ -772,8 +773,8 @@ async fn get_cf_target(
 // ---------------------------------------------------------------------------
 
 const PROBE_ONLINE: &str = "COALESCE(enabled AND last_seen>now()-make_interval(secs=>CASE WHEN heartbeat_at IS NOT NULL THEN 90 ELSE GREATEST(90,interval_seconds*3) END),false)";
-const PROBE_TARGET_POOL: &str = "SELECT ip FROM shared_node_ip_pool WHERE available UNION SELECT ip FROM cf_ip_pool WHERE available";
-const PROBE_WINDOW: &str = "(interval_seconds + CEIL((SELECT count(*) FROM (SELECT ip FROM shared_node_ip_pool WHERE available UNION SELECT ip FROM cf_ip_pool WHERE available) targets)::numeric / concurrency)::integer * (CEIL(timeout_ms::numeric/1000)::integer+2) + 30)";
+const PROBE_TARGET_POOL: &str = "SELECT ip FROM shared_node_ip_pool WHERE available AND family(ip)=4 UNION SELECT ip FROM cf_ip_pool WHERE available AND family(ip)=4";
+const PROBE_WINDOW: &str = "(interval_seconds + CEIL((SELECT count(*) FROM (SELECT ip FROM shared_node_ip_pool WHERE available AND family(ip)=4 UNION SELECT ip FROM cf_ip_pool WHERE available AND family(ip)=4) targets)::numeric / concurrency)::integer * (CEIL(timeout_ms::numeric/1000)::integer+2) + 30)";
 
 async fn latency_probes_response(client: &tokio_postgres::Client, uri: &str, paged: bool) -> Response {
     let id = query_value(uri, "id");
@@ -1369,7 +1370,7 @@ async fn probe_history(
         return error(StatusCode::BAD_REQUEST, "探针 ID 无效");
     }
     let raw_ip = query_value(uri.query().unwrap_or(""), "ip");
-    let Ok(ip) = raw_ip.parse::<std::net::IpAddr>() else {
+    let Ok(ip) = raw_ip.parse::<std::net::Ipv4Addr>() else {
         return error(StatusCode::BAD_REQUEST, "IP 地址无效");
     };
     let hours = query_value(uri.query().unwrap_or(""), "hours")
@@ -1539,7 +1540,7 @@ async fn agent_results(State(state): State<AppState>, headers: HeaderMap, body: 
         let Some(ip) = item.ip.as_deref() else {
             return error(StatusCode::UNPROCESSABLE_ENTITY, "检测结果包含无效 IP 或延迟");
         };
-        if ip.parse::<std::net::IpAddr>().is_err() {
+        if ip.parse::<std::net::Ipv4Addr>().is_err() {
             return error(StatusCode::UNPROCESSABLE_ENTITY, "检测结果包含无效 IP 或延迟");
         }
         let Some(delay_ms) = item.delay_ms else {
@@ -2033,7 +2034,7 @@ async fn ip_location(
         return response;
     }
     let raw = query_value(uri.query().unwrap_or(""), "ip");
-    let Ok(ip) = raw.parse::<std::net::IpAddr>() else {
+    let Ok(ip) = raw.parse::<std::net::Ipv4Addr>() else {
         return error(StatusCode::BAD_REQUEST, "请输入公网 IP 地址");
     };
     let client = match database(&state).await {
@@ -2076,7 +2077,7 @@ async fn save_ip_location(
         return response;
     }
     let raw = query_value(uri.query().unwrap_or(""), "ip");
-    let Ok(ip) = raw.parse::<std::net::IpAddr>() else {
+    let Ok(ip) = raw.parse::<std::net::Ipv4Addr>() else {
         return error(StatusCode::BAD_REQUEST, "请输入公网 IP 地址");
     };
     let input: Value = match serde_json::from_slice(&body) {
@@ -2114,7 +2115,7 @@ async fn delete_ip_location(
         return response;
     }
     let raw = query_value(uri.query().unwrap_or(""), "ip");
-    let Ok(ip) = raw.parse::<std::net::IpAddr>() else {
+    let Ok(ip) = raw.parse::<std::net::Ipv4Addr>() else {
         return error(StatusCode::BAD_REQUEST, "请输入公网 IP 地址");
     };
     let client = match database(&state).await {
@@ -2141,7 +2142,7 @@ async fn ip_locations(
         .split('&')
         .filter_map(|part| part.split_once('='))
         .filter(|(key, _)| *key == "ip")
-        .filter_map(|(_, value)| url_decode(value).parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string()))
+        .filter_map(|(_, value)| url_decode(value).parse::<std::net::Ipv4Addr>().ok().map(|ip| ip.to_string()))
         .collect();
     if ips.is_empty() {
         return Json(json!([])).into_response();
@@ -2456,7 +2457,7 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
         return error(StatusCode::UNPROCESSABLE_ENTITY, "ASN 地区测试仅支持单次检测");
     }
     let timeout = input.get("timeout_ms").and_then(Value::as_i64).unwrap_or(5000);
-    let concurrency = input.get("concurrency").and_then(Value::as_i64).unwrap_or(64);
+    let concurrency = input.get("concurrency").and_then(Value::as_i64).unwrap_or(10);
     if !(1000..=15000).contains(&timeout) || !(1..=64).contains(&concurrency) {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "超时范围 1000–15000 毫秒，并发范围 1–64");
     }
@@ -2948,7 +2949,7 @@ async fn available_ip_links(
         return response;
     }
     let raw = query_value(uri.query().unwrap_or(""), "ip");
-    let Ok(ip) = raw.parse::<std::net::IpAddr>() else {
+    let Ok(ip) = raw.parse::<std::net::Ipv4Addr>() else {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "请输入有效的 IP 地址");
     };
     let client = match database(&state).await {
@@ -3149,7 +3150,7 @@ fn parse_share(raw: &str) -> Result<ParsedShare, String> {
         let (host, port) = hostport.rsplit_once(':').ok_or("链接需包含有效的服务器地址和端口")?;
         (host.to_string(), port.parse::<u16>().map_err(|_| "链接端口无效".to_string())?)
     };
-    if host.is_empty() || port == 0 {
+    if host.is_empty() || host.contains(':') || port == 0 {
         return Err("链接需包含有效的服务器地址和端口".into());
     }
     let fragment = raw.split('#').nth(1).unwrap_or("");
@@ -3165,6 +3166,19 @@ fn parse_share(raw: &str) -> Result<ParsedShare, String> {
 #[cfg(test)]
 mod scan_scope_tests {
     use super::*;
+
+    #[test]
+    fn rejects_ipv6_node_addresses_and_links() {
+        for address in ["::1", "2001:db8::1", "::ffff:192.0.2.1"] {
+            let input: ConfigInput = serde_json::from_value(json!({
+                "name": "test", "address": address, "port": 443
+            })).unwrap();
+            assert!(validate_node(&input).is_some());
+            assert!(parse_share(&format!("trojan://secret@[{address}]:443")).is_err());
+        }
+        assert!(parse_share("trojan://secret@192.0.2.1:443").is_ok());
+        assert!(parse_share("trojan://secret@node.example:443").is_ok());
+    }
 
     #[test]
     fn registers_routes_and_rejects_legacy_network_ids() {

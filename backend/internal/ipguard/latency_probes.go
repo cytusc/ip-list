@@ -20,7 +20,7 @@ const probeOnlineSQL = `COALESCE(enabled AND last_seen>now()-make_interval(secs=
 CASE WHEN heartbeat_at IS NOT NULL THEN 90 ELSE GREATEST(90,interval_seconds*3) END),false)`
 
 // Probe both pools so website-only IPs receive the same ongoing measurements.
-const probeTargetPoolSQL = `SELECT ip FROM shared_node_ip_pool WHERE available UNION SELECT ip FROM cf_ip_pool WHERE available`
+const probeTargetPoolSQL = `SELECT ip FROM shared_node_ip_pool WHERE available AND family(ip)=4 UNION SELECT ip FROM cf_ip_pool WHERE available AND family(ip)=4`
 
 // Account for worker batches and the system-ping deadline when aging samples.
 const probeSampleWindowSQL = `(interval_seconds + CEIL((SELECT count(*) FROM (` + probeTargetPoolSQL + `) targets)::numeric / concurrency)::integer * (CEIL(timeout_ms::numeric/1000)::integer+2) + 30)`

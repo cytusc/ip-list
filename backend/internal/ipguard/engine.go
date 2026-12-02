@@ -201,17 +201,6 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 				a.releaseLock(job.lockKey(), job.ID)
 			}
 		}()
-		if job.Input.PingFirst {
-			// Ping a full 4096-address batch can exceed the normal 45-second
-			// lease. Keep the queue lease alive through the prefilter; runScan
-			// resumes its normal heartbeat once probing starts.
-			if !a.extendScanLease(ctx, &job, 3*time.Minute) {
-				job.Status = "interrupted"
-				job.Error = "扫描租约续期失败"
-				_ = a.persistScan(ctx, &job)
-				return errors.New(job.Error)
-			}
-		}
 	}
 	if err := a.checkEngineScanScope(ctx, &job); err != nil {
 		return err
@@ -264,34 +253,19 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 		_ = a.persistScan(ctx, &job)
 		return err
 	}
-	if job.Input.PingFirst && len(ips) > 0 {
-		checked := len(ips)
-		passed, pingErr := pingFilterIPs(ctx, ips, asnPingTimeout, job.Input.Concurrency)
-		controlCtx, stop := context.WithTimeout(ctx, 3*time.Second)
-		control, controlErr := a.redis.Eval(controlCtx, scanControlScript, []string{job.lockKey(), scanKey(job.ID) + ":cancel"}, job.leaseID()).Int()
-		stop()
-		if ctx.Err() != nil {
-			a.persistQueuedFinal(&job, "interrupted", scanRoundInterruptedMessage())
-			return ctx.Err()
-		}
-		if controlErr != nil || control < 0 {
-			a.persistQueuedFinal(&job, "interrupted", "任务租约失效或 Redis 连接中断，请重试")
-			return errors.New(job.Error)
-		}
-		if control > 0 {
-			a.persistQueuedFinal(&job, "cancelled", "任务在 Ping 预筛期间被停止")
-			return nil
-		}
-		if pingErr != nil {
-			log.Printf("ASN 地区 Ping 预筛不可用，直接测连通性 job=%s error=%q", job.ID, pingErr)
-		} else {
-			job.Input.PingChecked = checked
-			job.Input.PingPassed = len(passed)
-			deadBlocks := pingDeadPrefixStats(ips, passed)
-			ips = excludePingDeadBlocks(ips, deadBlocks)
-			job.Input.PingSkipped = checked - len(ips)
-			log.Printf("ASN 地区 Ping 预筛 job=%s checked=%d passed=%d skipped=%d dead_blocks=%d", job.ID, checked, len(passed), job.Input.PingSkipped, len(deadBlocks))
-		}
+	candidates, err := a.loadPingCandidates(ctx, job)
+	if err != nil {
+		a.persistQueuedFinal(&job, "interrupted", "读取 Ping 候选 IP 失败，请重试")
+		return err
+	}
+	checked := len(ips)
+	ips = slices.DeleteFunc(ips, func(ip netip.Addr) bool { return !candidates[ip] })
+	job.Input.PingChecked = checked
+	job.Input.PingPassed = len(ips)
+	job.Input.PingSkipped = checked - len(ips)
+	job.Input.PingFirst = false
+	if job.Input.Concurrency < 1 {
+		job.Input.Concurrency = defaultNodeScanConcurrency
 	}
 	job.Total = len(ips)
 	job.Completed, job.Success = 0, 0

@@ -8,7 +8,7 @@ import (
 
 // Run on Windows to exercise real API calls and native structure layouts.
 func TestWindowsNativeICMPLoopback(t *testing.T) {
-	for _, address := range []string{"127.0.0.1", "::1"} {
+	for _, address := range []string{"127.0.0.1"} {
 		t.Run(address, func(t *testing.T) {
 			ip := netip.MustParseAddr(address)
 			delay, success, err := windowsICMPEcho(ip, ip, time.Second, "loopback")

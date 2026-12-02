@@ -28,8 +28,8 @@ func nodeLink(raw, name string, ip netip.Addr) (string, error) {
 
 func (a *app) generateIPLinks(w http.ResponseWriter, r *http.Request) {
 	ip, err := netip.ParseAddr(r.URL.Query().Get("ip"))
-	if err != nil || ip.Zone() != "" {
-		apiError(w, 422, "请输入有效的 IP 地址", nil)
+	if err != nil || !ip.Is4() {
+		apiError(w, 422, "请输入有效的 IPv4 地址", nil)
 		return
 	}
 	var available bool

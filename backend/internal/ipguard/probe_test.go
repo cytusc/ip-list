@@ -105,17 +105,17 @@ func TestShareLinkParameters(t *testing.T) {
 	}
 }
 func TestExpandPrefixes(t *testing.T) {
-	ips, err := expandPrefixes([]string{"192.0.2.0/30", "192.0.2.1/32", "2001:db8::/127"})
-	if err != nil || len(ips) != 6 {
+	ips, err := expandPrefixes([]string{"192.0.2.0/30", "192.0.2.1/32"})
+	if err != nil || len(ips) != 4 {
 		t.Fatalf("unexpected %v %v", ips, err)
 	}
-	for _, cidr := range []string{"0.0.0.0/0", "2001:db8::/32", "192.0.2.1/24"} {
+	for _, cidr := range []string{"0.0.0.0/0", "2001:db8::/32", "2001:db8::/127", "::1/128", "::ffff:192.0.2.1/128", "192.0.2.1/24"} {
 		if _, err := expandPrefixes([]string{cidr}); err == nil {
 			t.Fatal("accepted", cidr)
 		}
 	}
-	ips, err = expandPrefixes([]string{"255.255.255.255/32", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128"})
-	if err != nil || len(ips) != 2 {
+	ips, err = expandPrefixes([]string{"255.255.255.255/32"})
+	if err != nil || len(ips) != 1 {
 		t.Fatal("address boundary failed", err)
 	}
 }
