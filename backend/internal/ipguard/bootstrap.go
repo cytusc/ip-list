@@ -110,7 +110,6 @@ func (a *app) StartBackground(ctx context.Context) error {
 	go afterStartup(ctx, 5*time.Minute, maintenance.maintainConnectivityData)
 	go a.maintainAvailableIPSpeedTests(ctx)
 	go afterStartup(ctx, time.Minute, maintenance.maintainProbeSamples)
-	go afterStartup(ctx, 10*time.Minute, maintenance.revalidateLegacyCertificates)
 	go a.maintainNodeHealth(ctx)
 	go a.maintainASNRegionScans(ctx)
 	go a.maintainDNS(ctx)

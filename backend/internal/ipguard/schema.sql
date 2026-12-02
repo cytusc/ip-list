@@ -588,6 +588,15 @@ CREATE OR REPLACE VIEW shared_node_ip_pool AS
   FROM nodes WHERE enabled AND share_uri ~ '^(vless|trojan)://'
  ) protocols WHERE p.protocol='grpc';
 
+CREATE OR REPLACE VIEW available_node_ip_pool AS
+ SELECT p.ip,protocols.protocol,p.delay_ms,p.checked_at
+ FROM node_ip_evidence p CROSS JOIN (
+  SELECT DISTINCT split_part(share_uri, '://', 1)||'/'||
+   COALESCE(substring(share_uri FROM '[?&]type=([^&#]+)'), 'tcp') AS protocol
+  FROM nodes WHERE enabled AND share_uri ~ '^(vless|trojan)://'
+ ) protocols WHERE p.protocol='grpc' AND p.available
+ AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip);
+
 -- Detailed measurements serve live decisions; older measurements are compacted.
 CREATE TABLE IF NOT EXISTS latency_probe_rollups (
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

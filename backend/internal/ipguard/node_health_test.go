@@ -39,12 +39,12 @@ func TestNodeHealthRequiresFreshCompleteEvidence(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		a.generateIPLinks(w, httptest.NewRequest("GET", "/available-ips/links?ip="+ip, nil))
-		if want && w.Code != 200 || !want && w.Code != 409 {
-			t.Fatalf("links=%d want available=%v", w.Code, want)
+		if w.Code != 200 {
+			t.Fatalf("stored success links=%d", w.Code)
 		}
 		w = httptest.NewRecorder()
 		a.availableIPs(w, httptest.NewRequest("GET", "/available-ips", nil))
-		if w.Code != 200 || (w.Body.String() == "[]\n") == want {
+		if w.Code != 200 || w.Body.String() == "[]\n" {
 			t.Fatalf("available list=%d %s", w.Code, w.Body.String())
 		}
 		var websites int
@@ -77,7 +77,7 @@ func TestNodeHealthRequiresFreshCompleteEvidence(t *testing.T) {
 		save("passed")
 		check(true)
 	}
-	check(false) // An old scan alone proves nothing about current availability.
+	check(false)
 	save("passed")
 	check(false)
 	at = at.Add(16 * time.Minute) // A gap expires the first round.

@@ -47,12 +47,19 @@ type probeIPDelay struct {
 // One bulk write per round; completed probes also survive a manual stop.
 // In-flight canceled probes are absent from Results and never invalidate an IP.
 func (a *app) saveIPResults(ctx context.Context, job scanJob) error {
+	return a.saveIPPoolResults(ctx, job, false)
+}
+
+func (a *app) saveIPPoolResults(ctx context.Context, job scanJob, successesOnly bool) error {
 	if len(job.Results) == 0 || job.ConfigHash == "" || job.FinishedAt == nil {
 		return nil
 	}
 	data, err := json.Marshal(job.Results)
 	if err != nil {
 		return err
+	}
+	if successesOnly && job.Success == 0 {
+		return a.saveScanRecord(ctx, &job, data)
 	}
 	tx, err := a.db.Begin(ctx)
 	if err != nil {
@@ -72,21 +79,27 @@ func (a *app) saveIPResults(ctx context.Context, job scanJob) error {
 	_, err = tx.Exec(ctx, `INSERT INTO node_ip_pool(protocol,ip,available,delay_ms,checked_at,config_hash,certificate)
  SELECT $1,r.ip::inet,r.status='success',r.delay_ms,$3,$4,COALESCE(r.certificate,'{}'::jsonb)
  FROM jsonb_to_recordset($2::jsonb) AS r(ip text,status text,delay_ms integer,certificate jsonb)
+ WHERE NOT $5 OR r.status='success'
  ON CONFLICT(protocol,ip) DO UPDATE SET available=excluded.available,
  delay_ms=excluded.delay_ms,checked_at=excluded.checked_at,config_hash=excluded.config_hash,
  certificate=CASE WHEN node_ip_pool.config_hash=excluded.config_hash
  AND node_ip_pool.certificate->>'status'='invalid'
  AND COALESCE(excluded.certificate->>'status','') NOT IN ('passed','not_required','invalid')
  THEN node_ip_pool.certificate ELSE excluded.certificate END
- WHERE node_ip_pool.checked_at<=excluded.checked_at`, job.Protocol, string(data), job.FinishedAt, job.ConfigHash)
+ WHERE node_ip_pool.checked_at<=excluded.checked_at`, job.Protocol, string(data), job.FinishedAt, job.ConfigHash, successesOnly)
 	if err != nil {
 		return err
 	}
-	if err = a.disableEmptyNetworks(ctx, tx, job); err != nil {
-		return err
+	if !successesOnly {
+		if err = a.disableEmptyNetworks(ctx, tx, job); err != nil {
+			return err
+		}
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return err
+	}
+	if successesOnly {
+		return a.saveScanRecord(ctx, &job, data)
 	}
 	if job.Input.Source == "asn_region" {
 		if err = a.updateASNSeedStats(ctx, job); err != nil {
@@ -177,7 +190,7 @@ func (a *app) availableIPs(w http.ResponseWriter, r *http.Request) {
 		ranking = ` LEFT JOIN available_ip_speed_tests rank ON rank.ip=info.ip AND rank.success`
 		order = "rank.speed_mib_s " + direction + " NULLS LAST, info.ip"
 	case "checked_at":
-		ranking = ` LEFT JOIN LATERAL (SELECT max(checked_at) AS value FROM shared_node_ip_pool WHERE ip=info.ip AND available) rank ON true`
+		ranking = ` LEFT JOIN LATERAL (SELECT max(checked_at) AS value FROM available_node_ip_pool WHERE ip=info.ip) rank ON true`
 		order = "rank.value " + direction + " NULLS LAST, info.ip"
 	case "probe_delay":
 		ranking = ` LEFT JOIN LATERAL (
@@ -197,7 +210,7 @@ func (a *app) availableIPs(w http.ResponseWriter, r *http.Request) {
  SELECT info.*,row_number() OVER (ORDER BY `+order+`) AS position
  FROM dns_filtered info `+ranking+` ORDER BY `+order+` LIMIT $6 OFFSET $7)
  SELECT host(s.ip),s.protocol,s.delay_ms, '', '协议共用 IP 池',s.checked_at,COALESCE(info.asn,''),COALESCE(info.provider,'')
- FROM selected info JOIN shared_node_ip_pool s ON s.ip=info.ip AND s.available
+ FROM selected info JOIN available_node_ip_pool s ON s.ip=info.ip
  ORDER BY info.position,s.protocol`, append(args, p.Size, p.Offset())...)
 	if err != nil {
 		dbError(w, err)
@@ -327,14 +340,13 @@ ORDER BY t.ip,p.created_at`
 // probe samples only for those addresses. Region filters use the shared cache.
 const availableIPCandidatesSQL = `WITH candidates AS MATERIALIZED (
  SELECT s.ip,COALESCE(info.asn,'') AS asn,COALESCE(info.provider,'') AS provider,COALESCE(o.country,l.country,'') AS country
- FROM (SELECT DISTINCT ip FROM shared_node_ip_pool WHERE available) s ` + networkInfoJoin + `
+ FROM (SELECT DISTINCT ip FROM available_node_ip_pool) s ` + networkInfoJoin + `
  LEFT JOIN dns_ip_locations l ON l.ip=s.ip AND l.policy_version=3
  LEFT JOIN ip_location_overrides o ON o.ip=s.ip
- WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
 ), filtered AS (
  SELECT c.* FROM candidates c WHERE
  ($1='' OR position(lower($1) in lower(host(c.ip)||' '||c.asn||' '||c.provider||' 协议共用 IP 池'))>0)
- AND ($2='' OR $2='all' OR EXISTS(SELECT 1 FROM shared_node_ip_pool p WHERE p.ip=c.ip AND p.available AND p.protocol=$2))
+ AND ($2='' OR $2='all' OR EXISTS(SELECT 1 FROM available_node_ip_pool p WHERE p.ip=c.ip AND p.protocol=$2))
  AND ($3='' OR $3='all' OR ($3='unknown' AND c.country='') OR c.country=$3)
  AND ($4='' OR $4='all' OR ($4='missing' AND c.provider='') OR c.provider=substring($4 from 10))
 )`

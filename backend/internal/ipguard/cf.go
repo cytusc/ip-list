@@ -132,7 +132,7 @@ func probeCF(ctx context.Context, ip netip.Addr, raw string, config *tls.Config)
 }
 func (a *app) saveScanResults(ctx context.Context, j scanJob) error {
 	if j.TargetID == "" {
-		return a.saveIPResults(ctx, j)
+		return a.saveIPPoolResults(ctx, j, true)
 	}
 	if len(j.Results) == 0 || j.FinishedAt == nil {
 		return nil

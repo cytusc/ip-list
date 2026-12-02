@@ -1669,7 +1669,7 @@ async fn available_ip_data(
     let size = 20i64;
     let requested = page_number(uri)?;
     let base = r#"WITH available_checks AS MATERIALIZED (
-         SELECT ip,protocol,delay_ms,checked_at FROM shared_node_ip_pool WHERE available
+         SELECT ip,protocol,delay_ms,checked_at FROM available_node_ip_pool
        ), candidates AS MATERIALIZED (
          SELECT s.ip,COALESCE(info.asn,'') AS asn,COALESCE(info.provider,'') AS provider,COALESCE(o.country,l.country,'') AS country
          FROM (SELECT DISTINCT ip FROM available_checks) s
@@ -1680,7 +1680,6 @@ async fn available_ip_data(
          ) info ON true
          LEFT JOIN dns_ip_locations l ON l.ip=s.ip AND l.policy_version=3
          LEFT JOIN ip_location_overrides o ON o.ip=s.ip
-         WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
        ), filtered AS (
          SELECT c.* FROM candidates c WHERE
          ($1='' OR position(lower($1) in lower(host(c.ip)||' '||c.asn||' '||c.provider||' 协议共用 IP 池'))>0)
@@ -1716,7 +1715,7 @@ async fn available_ip_data(
                  WHERE "#.to_string()
                 + PROBE_ONLINE
                 + r#" AND latest.success
-                   AND latest.checked_at>now()-make_interval(secs=>(p.interval_seconds + CEIL((SELECT count(DISTINCT ip) FROM available_checks)::numeric / p.concurrency)::integer * (CEIL(p.timeout_ms::numeric/1000)::integer+2) + 30)*2)
+                   AND latest.checked_at>now()-make_interval(secs=>(p.interval_seconds + CEIL((SELECT count(DISTINCT ip) FROM shared_node_ip_pool WHERE available)::numeric / p.concurrency)::integer * (CEIL(p.timeout_ms::numeric/1000)::integer+2) + 30)*2)
                ) rank ON true"#,
             format!("rank.value {direction} NULLS LAST, info.ip"),
         ),
@@ -2457,9 +2456,8 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
         return error(StatusCode::UNPROCESSABLE_ENTITY, "ASN 地区测试仅支持单次检测");
     }
     let timeout = input.get("timeout_ms").and_then(Value::as_i64).unwrap_or(5000);
-    let concurrency = input.get("concurrency").and_then(Value::as_i64).unwrap_or(10);
-    if !(1000..=15000).contains(&timeout) || !(1..=64).contains(&concurrency) {
-        return error(StatusCode::UNPROCESSABLE_ENTITY, "超时范围 1000–15000 毫秒，并发范围 1–64");
+    if !(1000..=15000).contains(&timeout) {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "超时范围 1000–15000 毫秒");
     }
     let url = input.get("url").and_then(Value::as_str).unwrap_or("").trim();
     let Ok(parsed) = url::Url::parse(url) else {
@@ -2518,7 +2516,7 @@ async fn start_scan(State(state): State<AppState>, headers: HeaderMap, body: Byt
         "cidrs": &cidrs,
         "url": url,
         "timeout_ms": timeout,
-        "concurrency": concurrency,
+        "concurrency": 300,
     });
     let job = json!({
         "id": id,
@@ -2958,7 +2956,7 @@ async fn available_ip_links(
     };
     let available: bool = match client
         .query_one(
-            "SELECT EXISTS(SELECT 1 FROM shared_node_ip_pool WHERE available AND ip=$1::text::inet) OR EXISTS(SELECT 1 FROM cf_ip_pool WHERE available AND ip=$1::text::inet)",
+            "SELECT EXISTS(SELECT 1 FROM available_node_ip_pool WHERE ip=$1::text::inet) OR EXISTS(SELECT 1 FROM cf_ip_pool WHERE available AND ip=$1::text::inet)",
             &[&ip.to_string()],
         )
         .await

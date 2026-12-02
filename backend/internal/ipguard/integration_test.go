@@ -150,6 +150,7 @@ func TestIntegration(t *testing.T) {
 	}
 	defer func() { _, _ = db.Exec(ctx, "DELETE FROM node_scan_schedules WHERE protocol='grpc'") }()
 	scanID := request("POST", "/scans", scanInput, 202)["id"].(string)
+	defer a.releaseLock(scanLock+":"+connectivityProtocol, scanID)
 	var scheduleEnabled bool
 	if err = db.QueryRow(ctx, "SELECT enabled FROM node_scan_schedules WHERE protocol='grpc'").Scan(&scheduleEnabled); err != nil || scheduleEnabled {
 		t.Fatal("one-off scan did not replace old patrol", err)

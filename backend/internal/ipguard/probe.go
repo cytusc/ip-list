@@ -166,6 +166,7 @@ func expandPrefixes(cidrs []string) ([]netip.Addr, error) {
 func newProbe(template map[string]any, ip netip.Addr) (C.Proxy, error) {
 	config := maps.Clone(template)
 	config["server"] = ip.String()
+	config["skip-cert-verify"] = false
 	if iface := env("PROBE_INTERFACE", ""); iface != "" {
 		config["interface-name"] = iface
 	}

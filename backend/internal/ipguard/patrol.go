@@ -2,28 +2,63 @@ package ipguard
 
 import (
 	"context"
-	"log"
+	"errors"
+	"maps"
 	"net/netip"
+	"slices"
 	"time"
 )
 
 // A patrol is one explicitly started task. It owns the existing global lease
 // until stopped, and never overlaps rounds or accumulates overdue work.
-func (a *app) runScan(job scanJob, input scanInput, template map[string]any, ips []netip.Addr) {
-	a.runPatrol(job, input, template, ips, time.Duration(input.IntervalMinutes)*time.Minute)
+func (a *app) runScan(job scanJob, template map[string]any) error {
+	return a.runPatrol(job, template, time.Duration(job.Input.IntervalMinutes)*time.Minute)
 }
 
-func (a *app) runPatrol(job scanJob, input scanInput, template map[string]any, all []netip.Addr, interval time.Duration) {
+func (a *app) runPatrol(job scanJob, template map[string]any, interval time.Duration) error {
 	defer a.releaseLock(job.lockKey(), job.ID)
-	previous := make(map[string]scanResult, len(all))
-	targets := all
+	previous := map[string]scanResult{}
+	job.Input.Concurrency = defaultNodeScanConcurrency
 	for {
-		job = a.runScanRound(a.scanContext, job, input, template, targets, previous)
-		if err := a.updateDailyNetworkBackoff(a.scanContext, job); err != nil && a.scanContext.Err() == nil {
-			log.Printf("更新网段全量扫描间隔失败 job=%s error=%q", job.ID, err)
+		candidates, err := a.loadPingCandidates(a.scanContext, job)
+		if err != nil {
+			a.persistQueuedFinal(&job, "interrupted", "读取 Ping 候选 IP 失败，请重试")
+			return err
 		}
+		job.Input.PingFirst = false
+		job.Input.PingChecked, job.Input.PingPassed, job.Input.PingSkipped = 0, len(candidates), 0
+		if job.Input.Source == "asn_region" && len(job.CIDRs) == 1 {
+			job.Input.PingChecked = cidrAddressCount(job.CIDRs[0])
+			job.Input.PingSkipped = job.Input.PingChecked - job.Input.PingPassed
+		}
+		if job.Scope == "incremental" && len(candidates) > 0 {
+			checked, err := a.checkedScanIPs(a.scanContext, job.CIDRs, job.Protocol)
+			if err != nil {
+				a.persistQueuedFinal(&job, "interrupted", "读取已测 IP 失败，请重试")
+				return err
+			}
+			for _, raw := range checked {
+				ip, _ := netip.ParseAddr(raw)
+				delete(candidates, ip)
+			}
+		}
+		targets := slices.Collect(maps.Keys(candidates))
+		if interval > 0 {
+			targets, job.Scope = patrolTargets(targets, previous, job.Round, job.Input.FullEvery)
+		}
+		if len(targets) > 4096 {
+			message := "单次最多检测 4096 个 IP，请减少所选网段"
+			a.persistQueuedFinal(&job, "interrupted", message)
+			return errors.New(message)
+		}
+		job.Status = "running"
+		job.Total, job.Completed, job.Success = len(targets), 0, 0
+		if !a.savePatrol(&job) {
+			return errors.New("保存扫描任务失败")
+		}
+		job = a.runScanTargets(a.scanContext, job, job.Input, template, len(targets), slices.Values(targets), previous)
 		if interval == 0 || job.Status != "completed" {
-			return
+			return nil
 		}
 		for _, result := range job.Results {
 			previous[result.IP] = result
@@ -32,28 +67,19 @@ func (a *app) runPatrol(job scanJob, input scanInput, template map[string]any, a
 		job.NextRunAt = &next
 		job.Status = "waiting"
 		if !a.waitPatrol(&job) {
-			return
+			return nil
 		}
 		job.Round++
-		cidrs := job.CIDRs
-		if a.db != nil && job.Protocol != "" {
+		if len(job.Input.NetworkIDs) != 0 {
 			for {
-				var err error
-				cidrs, err = a.protocolRanges(a.scanContext, input.NetworkIDs, job.Protocol)
+				cidrs, err := a.protocolRanges(a.scanContext, job.Input.NetworkIDs, job.Protocol)
 				if err != nil {
 					job.Status = "interrupted"
 					job.Error = "读取协议网段失败"
 					a.savePatrol(&job)
-					return
+					return err
 				}
 				if len(cidrs) > 0 {
-					all, err = a.scanIPsExcludingBlacklist(a.scanContext, cidrs)
-					if err != nil {
-						job.Status = "interrupted"
-						job.Error = err.Error()
-						a.savePatrol(&job)
-						return
-					}
 					job.CIDRs = cidrs
 					break
 				}
@@ -63,31 +89,14 @@ func (a *app) runPatrol(job scanJob, input scanInput, template map[string]any, a
 				job.NextRunAt = &next
 				job.Error = "当前协议池的所选网段均已禁用，恢复网段后自动继续"
 				if !a.waitPatrol(&job) {
-					return
+					return nil
 				}
 			}
 		}
-		targets, job.Scope = patrolTargets(all, previous, job.Round, input.FullEvery)
-		if job.Scope == "full" && usesDailyNetworkBackoff(job) {
-			dueCIDRs, err := a.dueDailyFullScanCIDRs(a.scanContext, job, cidrs)
-			if err != nil {
-				job.Status = "interrupted"
-				job.Error = "读取网段全量扫描间隔失败"
-				a.savePatrol(&job)
-				return
-			}
-			targets = keepIPsInCIDRs(all, dueCIDRs)
-			job.CIDRs = dueCIDRs
-		}
-		job.Status = "running"
-		job.Total, job.Completed, job.Success = len(targets), 0, 0
 		job.Results = []scanResult{}
 		job.Error = ""
 		job.NextRunAt, job.FinishedAt = nil, nil
 		job.StartedAt = time.Now().UTC()
-		if !a.savePatrol(&job) {
-			return
-		}
 	}
 }
 
@@ -167,17 +176,6 @@ func (a *app) waitPatrol(job *scanJob) bool {
 		}
 		if !time.Now().Before(*job.NextRunAt) {
 			return true
-		}
-		// A waiting patrol retains its lease. Run one queued increment under that
-		// lease before the next round, without changing its selected ranges.
-		if a.db != nil && job.Protocol != "" {
-			worked, err := a.processAutomaticScan(a.scanContext, job.Protocol, job.ID)
-			if err != nil {
-				log.Printf("自动增量检测失败: %v", err)
-			}
-			if worked && !a.savePatrol(job) {
-				return false
-			}
 		}
 		if time.Since(job.UpdatedAt) >= scanHeartbeat && !a.savePatrol(job) {
 			return false

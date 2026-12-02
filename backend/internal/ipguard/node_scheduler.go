@@ -67,26 +67,7 @@ func (a *app) resumeDueNodeSchedules(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if usesDailyNetworkBackoff(job) {
-			cidrs, err = a.dueDailyFullScanCIDRs(ctx, job, cidrs)
-			if err != nil {
-				return err
-			}
-			if len(cidrs) == 0 {
-				job.Status = "waiting"
-				next := nextDailyScanAt()
-				job.NextRunAt = &next
-				if err = a.persistScan(ctx, &job); err != nil {
-					return err
-				}
-				continue
-			}
-		}
 		if len(cidrs) == 0 {
-			continue
-		}
-		ips, err := a.scanIPsExcludingBlacklist(ctx, cidrs)
-		if err != nil {
 			continue
 		}
 		// The sample may be replaced or deleted; another node of the same pool can
@@ -143,7 +124,7 @@ func (a *app) resumeDueNodeSchedules(ctx context.Context) error {
 		job.StartedAt = time.Now().UTC()
 		job.NextRunAt = nil
 		job.FinishedAt = nil
-		job.Total = len(ips)
+		job.Total = 0
 		job.Completed = 0
 		job.Success = 0
 		job.Results = []scanResult{}
@@ -152,7 +133,7 @@ func (a *app) resumeDueNodeSchedules(ctx context.Context) error {
 			a.releaseLock(job.lockKey(), job.ID)
 			return err
 		}
-		go a.runScan(job, job.Input, template, ips)
+		go a.runScan(job, template)
 	}
 	return nil
 }

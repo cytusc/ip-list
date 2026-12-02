@@ -645,7 +645,8 @@ func (a *app) executeDNSWithNodeCheck(ctx context.Context, c dnsConfig, report *
 
 // DNS may narrow the available pool, but cannot publish a new node IP outside it.
 func (a *app) filterDNSAvailableNodes(ctx context.Context, items []dnsCandidate) error {
-	rows, err := a.db.Query(ctx, availableIPCandidatesSQL+` SELECT host(ip) FROM candidates`, "", "", "", "")
+	rows, err := a.db.Query(ctx, `SELECT DISTINCT host(p.ip) FROM shared_node_ip_pool p
+ WHERE p.available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)`)
 	if err != nil {
 		return err
 	}

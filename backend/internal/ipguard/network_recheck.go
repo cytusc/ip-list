@@ -34,11 +34,6 @@ func (a *app) recheckNetwork(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 422, "请先启用该网段后再重新检测", nil)
 		return
 	}
-	ips, err := a.scanIPsExcludingBlacklist(r.Context(), []string{cidr})
-	if err != nil {
-		apiError(w, 422, err.Error(), nil)
-		return
-	}
 	rows, err := a.db.Query(r.Context(), "SELECT id::text,name,share_uri FROM nodes WHERE enabled AND share_uri<>'' ORDER BY created_at,id")
 	if err != nil {
 		dbError(w, err)
@@ -82,7 +77,7 @@ func (a *app) recheckNetwork(w http.ResponseWriter, r *http.Request) {
 	items := []networkRecheckItem{}
 	for _, node := range samples {
 		input := scanInput{NodeID: node.id, NetworkIDs: []string{id}, URL: "https://www.gstatic.com/generate_204", Timeout: 5000, Concurrency: defaultNodeScanConcurrency}
-		job, _, message := a.launchNodeScan(r.Context(), r.Context().Value(userContextKey{}).(user).ID, input, node.raw, node.name, node.template, []string{cidr}, ips, true)
+		job, _, message := a.launchNodeScan(r.Context(), r.Context().Value(userContextKey{}).(user).ID, input, node.raw, node.name, node.template, []string{cidr}, true)
 		items = append(items, networkRecheckItem{Protocol: node.protocol, JobID: job.ID, Error: message})
 	}
 	respond(w, 202, items)

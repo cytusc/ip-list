@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,10 +21,10 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-const defaultNodeScanConcurrency = 10
+const defaultNodeScanConcurrency = 300
 
 // Shared across protocol jobs so concurrent scans cannot double Xray memory use.
-var xrayScanSlots = make(chan struct{}, 64)
+var xrayScanSlots = make(chan struct{}, defaultNodeScanConcurrency)
 
 func acquireXrayScanSlot(ctx context.Context) bool {
 	select {
@@ -137,8 +136,8 @@ func (a *app) startScan(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 422, "巡检间隔为 1–1440 分钟，全量扫描频率为 1–288 轮", nil)
 		return
 	}
-	if input.Timeout < 1000 || input.Timeout > 15000 || input.Concurrency < 1 || input.Concurrency > 64 {
-		apiError(w, 422, "超时范围 1000–15000 毫秒，并发范围 1–64", nil)
+	if input.Timeout < 1000 || input.Timeout > 15000 {
+		apiError(w, 422, "超时范围 1000–15000 毫秒", nil)
 		return
 	}
 	target, err := url.Parse(input.URL)
@@ -190,37 +189,7 @@ func (a *app) startScan(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 422, "所选网段在当前协议池中均已禁用或删除，请恢复网段后重试", nil)
 		return
 	}
-	var ips []netip.Addr
-	if input.Incremental {
-		var checked []string
-		checked, err = a.checkedScanIPs(r.Context(), cidrs, protocol)
-		if err == nil {
-			var total int
-			var targets iter.Seq[netip.Addr]
-			dead := a.activeDeadPrefixes(r.Context(), cidrs)
-			total, targets, err = scanTargetsExcludingBlocks(cidrs, checked, dead)
-			if err == nil && total > 4096 {
-				err = errors.New("单次最多检测 4096 个新增 IP，请减少所选网段")
-			}
-			if err == nil {
-				ips = slices.Collect(targets)
-			}
-		} else {
-			dbError(w, err)
-			return
-		}
-	} else {
-		ips, err = a.scanIPsExcludingBlacklist(r.Context(), cidrs)
-	}
-	if err != nil {
-		apiError(w, 422, err.Error(), nil)
-		return
-	}
-	if len(ips) == 0 {
-		apiError(w, 422, "所选网段已全部检测，无新增 IP；如需复测请选择全量检测", nil)
-		return
-	}
-	job, status, message := a.launchNodeScan(r.Context(), r.Context().Value(userContextKey{}).(user).ID, input, raw, name, template, cidrs, ips, false)
+	job, status, message := a.launchNodeScan(r.Context(), r.Context().Value(userContextKey{}).(user).ID, input, raw, name, template, cidrs, false)
 	if message != "" {
 		apiError(w, status, message, nil)
 		return
@@ -229,7 +198,7 @@ func (a *app) startScan(w http.ResponseWriter, r *http.Request) {
 }
 
 // Rechecks share the normal task lease and persistence, but keep existing patrol schedules.
-func (a *app) launchNodeScan(ctx context.Context, userID string, input scanInput, raw, name string, template map[string]any, cidrs []string, ips []netip.Addr, keepSchedule bool) (scanJob, int, string) {
+func (a *app) launchNodeScan(ctx context.Context, userID string, input scanInput, raw, name string, template map[string]any, cidrs []string, keepSchedule bool) (scanJob, int, string) {
 	protocol := nodeConnectivityProtocol(raw)
 	if protocol == "" {
 		return scanJob{}, 422, "连通性检测仅使用 gRPC 节点"
@@ -246,7 +215,8 @@ func (a *app) launchNodeScan(ctx context.Context, userID string, input scanInput
 	if !locked {
 		return scanJob{}, 409, "已有测试正在运行，请等待完成或停止当前任务"
 	}
-	job := scanJob{Input: input, Round: 1, Scope: "full", StartedAt: time.Now().UTC(), ID: id, UserID: userID, NodeName: name, URL: input.URL, CIDRs: cidrs, Status: "running", Total: len(ips), Results: []scanResult{}}
+	input.Concurrency = defaultNodeScanConcurrency
+	job := scanJob{Input: input, Round: 1, Scope: "full", StartedAt: time.Now().UTC(), ID: id, UserID: userID, NodeName: name, URL: input.URL, CIDRs: cidrs, Status: "running", Results: []scanResult{}}
 	if input.Incremental {
 		job.Scope = "incremental"
 	}
@@ -278,7 +248,7 @@ func (a *app) launchNodeScan(ctx context.Context, userID string, input scanInput
 		}
 	}
 	if engineLocal || a.db == nil {
-		go a.runScan(job, input, template, ips)
+		go a.runScan(job, template)
 	} else if err = a.enqueueEngineJob(ctx, job.ID, "node_scan"); err != nil {
 		a.releaseLock(job.lockKey(), id)
 		a.discardScanRecord(ctx, job.ID)
@@ -357,10 +327,6 @@ func (a *app) releaseLock(key, id string) {
 	defer cancel()
 	_ = a.redis.Eval(ctx, `if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) end return 0`, []string{key}, id).Err()
 }
-func (a *app) runScanRound(parent context.Context, job scanJob, input scanInput, template map[string]any, ips []netip.Addr, previous map[string]scanResult) scanJob {
-	return a.runScanTargets(parent, job, input, template, len(ips), slices.Values(ips), previous)
-}
-
 func (a *app) runScanTargets(parent context.Context, job scanJob, input scanInput, template map[string]any, total int, targets iter.Seq[netip.Addr], previous map[string]scanResult) scanJob {
 	defer func() {
 		pool := job.Protocol
@@ -400,9 +366,14 @@ func (a *app) runScanTargets(parent context.Context, job scanJob, input scanInpu
 				if job.TargetID != "" {
 					code, err = probeCF(probeCtx, ip, input.URL, nil)
 				} else {
-					certificate, err = checkCertificate(probeCtx, template, ip)
+					delay, err = probeIP(probeCtx, template, ip, input.URL)
 					if err == nil {
-						delay, err = probeIP(probeCtx, template, ip, input.URL)
+						serverName, _ := template["servername"].(string)
+						status := "not_required"
+						if template["tls"] == true {
+							status = "passed"
+						}
+						certificate = &certificateCheck{Status: status, ServerName: serverName, CheckedAt: time.Now().UTC()}
 					}
 				}
 				stop()
@@ -421,9 +392,6 @@ func (a *app) runScanTargets(parent context.Context, job scanJob, input scanInpu
 					}
 					result.Status = "failed"
 					result.Error = probeError(err)
-					if certificate != nil && certificate.Status == "invalid" {
-						result.Error = certificate.Error
-					}
 					if job.TargetID != "" {
 						result.Error = "HTTPS 请求失败或超时"
 						if code >= 400 {

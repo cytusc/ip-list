@@ -2,6 +2,7 @@ package ipguard
 
 import (
 	"context"
+	"crypto/md5"
 	"encoding/json"
 	"fmt"
 	"net/netip"
@@ -51,6 +52,8 @@ func TestPatrolRedisLifecycle(t *testing.T) {
 	if redisURL == "" {
 		t.Skip("设置 TEST_REDIS_URL 可运行巡检集成测试")
 	}
+	a := paginationApp(t)
+	t.Setenv("PROBE_KERNEL", "mihomo")
 	options, err := redis.ParseURL(redisURL)
 	if err != nil {
 		t.Fatal(err)
@@ -59,8 +62,8 @@ func TestPatrolRedisLifecycle(t *testing.T) {
 	defer rdb.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	a := &app{redis: rdb, scanContext: ctx}
-	server, err := inbound.NewVless(&inbound.VlessOption{AllowInsecure: true, BaseOption: inbound.BaseOption{NameStr: "patrol-test", Listen: "127.0.0.1", Port: "0"}, Users: []inbound.VlessUser{{Username: "test", UUID: testUUID}}})
+	a.redis, a.scanContext = rdb, ctx
+	server, err := inbound.NewVless(&inbound.VlessOption{AllowInsecure: true, GrpcServiceName: "patrol", BaseOption: inbound.BaseOption{NameStr: "patrol-test", Listen: "127.0.0.1", Port: "0"}, Users: []inbound.VlessUser{{Username: "test", UUID: testUUID}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,26 +74,39 @@ func TestPatrolRedisLifecycle(t *testing.T) {
 	}
 	defer server.Close()
 	address := netip.MustParseAddrPort(server.Address())
-	raw := fmt.Sprintf("vless://%s@original.invalid:%d?security=none&type=tcp", testUUID, address.Port())
+	raw := fmt.Sprintf("vless://%s@original.invalid:%d?security=none&type=grpc&serviceName=patrol", testUUID, address.Port())
 	template, _, err := parseShare(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err = a.db.Exec(ctx, `INSERT INTO asns(asn_number,region_countries) VALUES(64512,ARRAY['JP']);
+ INSERT INTO asn_prefixes(asn_id,prefix,country) SELECT id,'127.0.0.0/29','JP' FROM asns;
+ INSERT INTO asn_region_scan_chunks(asn_id,cidr,country,ping_completed_at) SELECT asn_id,prefix,country,now() FROM asn_prefixes;
+ INSERT INTO asn_ping_candidates(asn_id,cidr,ip,last_ping_at)
+ SELECT asn_id,cidr,ip,ping_completed_at FROM asn_region_scan_chunks CROSS JOIN (VALUES ('127.0.0.1'::inet),('127.0.0.2'::inet)) v(ip)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.db.Exec(ctx, `INSERT INTO nodes(name,address,port,share_uri) VALUES('patrol','original.invalid',$1,$2)`, int(address.Port()), raw); err != nil {
+		t.Fatal(err)
+	}
 	id := fmt.Sprintf("%032x", time.Now().UnixNano())
-	locked, err := rdb.SetNX(ctx, scanLock, id, 45*time.Second).Result()
+	input := scanInput{URL: "http://probe.example/", Timeout: 1000, Concurrency: 2, IntervalMinutes: 1, FullEvery: 12}
+	job := scanJob{ID: id, Input: input, Protocol: connectivityProtocol, ConfigHash: fmt.Sprintf("%x", md5.Sum([]byte(raw))), CIDRs: []string{"127.0.0.0/29"}, Round: 1, Scope: "full", Status: "running", StartedAt: time.Now().UTC()}
+	lock := job.lockKey()
+	locked, err := rdb.SetNX(ctx, lock, id, 45*time.Second).Result()
 	if err != nil || !locked {
 		t.Fatal("test Redis has an active scan", err)
 	}
 	defer rdb.Del(context.Background(), scanKey(id), scanKey(id)+":cancel")
-	input := scanInput{URL: "http://probe.example/", Timeout: 1000, Concurrency: 2, IntervalMinutes: 1, FullEvery: 12}
-	job := scanJob{ID: id, Input: input, Round: 1, Scope: "full", Status: "running", Total: 2, StartedAt: time.Now().UTC()}
 	if !a.savePatrol(&job) {
 		t.Fatal("initial save failed")
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		a.runPatrol(job, input, template, []netip.Addr{address.Addr(), netip.MustParseAddr("127.0.0.2")}, 500*time.Millisecond)
+		if err := a.runPatrol(job, template, 500*time.Millisecond); err != nil {
+			t.Error(err)
+		}
 	}()
 	defer func() {
 		cancel()
@@ -115,17 +131,28 @@ func TestPatrolRedisLifecycle(t *testing.T) {
 		return scanJob{}
 	}
 	first := wait(1)
-	if first.Total != 2 || first.Success != 1 || first.NextRunAt == nil {
+	if first.Total != 2 || first.Success != 1 || first.NextRunAt == nil || first.Input.Concurrency != 300 {
 		t.Fatalf("first discovery: %+v", first)
+	}
+	var stored, visible int
+	if err = a.db.QueryRow(ctx, `SELECT (SELECT count(*) FROM node_ip_pool),
+ (SELECT count(*) FROM available_node_ip_pool WHERE ip='127.0.0.1')`).Scan(&stored, &visible); err != nil || stored != 1 || visible != 1 {
+		t.Fatalf("pool rows=%d, visible successes=%d: %v", stored, visible, err)
 	}
 	_ = server.Close()
 	second := wait(2)
 	if second.Scope != "available" || second.Total != 1 || second.Success != 0 || second.Results[0].Change != "lost" {
 		t.Fatalf("retest: %+v", second)
 	}
+	if _, err = a.db.Exec(ctx, `UPDATE asn_region_scan_chunks SET ping_completed_at=now()`); err != nil {
+		t.Fatal(err)
+	}
 	third := wait(3)
-	if third.Scope != "full" || third.Total != 2 {
-		t.Fatalf("empty-set recovery: %+v", third)
+	if third.Scope != "full" || third.Total != 0 || third.Completed != 0 {
+		t.Fatalf("no current Ping candidates: %+v", third)
+	}
+	if err = a.db.QueryRow(ctx, `SELECT count(*) FROM available_node_ip_pool WHERE ip='127.0.0.1'`).Scan(&visible); err != nil || visible != 1 {
+		t.Fatalf("previous success was lost: visible=%d err=%v", visible, err)
 	}
 	if err = rdb.Set(ctx, scanKey(id)+":cancel", "1", scanTTL).Err(); err != nil {
 		t.Fatal(err)
@@ -139,7 +166,7 @@ func TestPatrolRedisLifecycle(t *testing.T) {
 	if err = json.Unmarshal(data, &job); err != nil || job.Status != "cancelled" || job.NextRunAt != nil {
 		t.Fatalf("cancel state: %+v %v", job, err)
 	}
-	if rdb.Exists(ctx, scanLock).Val() != 0 {
+	if rdb.Exists(ctx, lock).Val() != 0 {
 		t.Fatal("lease was not released")
 	}
 }

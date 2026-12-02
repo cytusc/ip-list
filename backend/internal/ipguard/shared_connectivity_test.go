@@ -25,7 +25,7 @@ func TestConnectivityUsesOnlyGRPC(t *testing.T) {
 				t.Fatalf("%s: %q", raw, got)
 			}
 			if want == "" {
-				_, status, _ := (&app{}).launchNodeScan(context.Background(), "", scanInput{}, raw, "", nil, nil, nil, false)
+				_, status, _ := (&app{}).launchNodeScan(context.Background(), "", scanInput{}, raw, "", nil, nil, false)
 				if status != 422 {
 					t.Fatalf("non-gRPC scan accepted: %s", raw)
 				}

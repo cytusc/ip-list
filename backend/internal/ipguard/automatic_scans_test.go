@@ -38,6 +38,21 @@ func TestAutomaticNetworkScans(t *testing.T) {
 	if _, err = db.Exec(ctx, schema); err != nil {
 		t.Fatal(err)
 	}
+	var asnID string
+	if err = db.QueryRow(ctx, `INSERT INTO asns(asn_number,region_countries) VALUES(64512,ARRAY['JP']) RETURNING id::text`).Scan(&asnID); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Exec(ctx, `DELETE FROM asns WHERE id=$1`, asnID)
+	if _, err = db.Exec(ctx, `INSERT INTO asn_prefixes(asn_id,prefix,country) VALUES($1,'127.0.0.0/30','JP')`, asnID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(ctx, `WITH chunk AS (
+ INSERT INTO asn_region_scan_chunks(asn_id,cidr,country,ping_completed_at) VALUES($1,'127.0.0.0/30','JP',now())
+ RETURNING asn_id,cidr,ping_completed_at
+ ) INSERT INTO asn_ping_candidates(asn_id,cidr,ip,last_ping_at)
+ SELECT asn_id,cidr,ip,ping_completed_at FROM chunk CROSS JOIN (VALUES ('127.0.0.1'::inet),('127.0.0.2'::inet)) v(ip)`, asnID); err != nil {
+		t.Fatal(err)
+	}
 	a := &app{db: db, redis: rdb, scanContext: ctx}
 	suffix := fmt.Sprint(time.Now().UnixNano())
 	var userID, nodeID, targetID string
@@ -155,21 +170,13 @@ func TestAutomaticNetworkScans(t *testing.T) {
 	if !available || delay != 42 || !checked.Equal(old) {
 		t.Fatalf("old result changed: %v %d %v", available, delay, checked)
 	}
-	// Certificate failures are completed probes, even while quarantined.
-	// The next tick must drain this range instead of probing it forever.
-	if _, err = db.Exec(ctx, `UPDATE node_ip_pool
- SET certificate='{"status":"invalid","server_name":"sample.invalid","error":"hostname mismatch"}'::jsonb
- WHERE protocol=$1 AND ip='127.0.0.0'`, protocol); err != nil {
-		t.Fatal(err)
-	}
 	if worked, err := a.processAutomaticScan(ctx, protocol, "patrol-owner"); err != nil || worked {
-		t.Fatalf("completed certificate failure was scanned again: worked=%v err=%v", worked, err)
+		t.Fatalf("completed node request was scanned again: worked=%v err=%v", worked, err)
 	}
 	if n := count(); n != 1 {
 		t.Fatalf("completed node queue not drained: %d", n)
 	}
-	// A full recheck must revisit both old successes and fresh failures, then
-	// drain without repeating them. It preserves results until replacements arrive.
+	// A full recheck revisits the Ping candidates and preserves prior successes.
 	cutoff := time.Now().UTC().Truncate(time.Microsecond)
 	if _, err = db.Exec(ctx, `INSERT INTO network_scan_backoff(network_id,cidr,protocol,no_output_streak,interval_days,next_scan_at,updated_at)
  VALUES($1,'127.0.0.0/30',$2,1,15,now()+interval '1 day',now())
@@ -190,15 +197,15 @@ func TestAutomaticNetworkScans(t *testing.T) {
  WHERE protocol=$1 AND node_name=$2 ORDER BY started_at DESC LIMIT 1`, protocol, "auto"+suffix).Scan(&scope, &fullTotal, &incremental); err != nil {
 		t.Fatal(err)
 	}
-	if scope != "full" || fullTotal != 4 || incremental {
+	if scope != "full" || fullTotal != 2 || incremental {
 		t.Fatalf("full recheck scope=%s total=%d incremental=%v", scope, fullTotal, incremental)
 	}
 	if worked, err := a.processAutomaticScan(ctx, protocol, "patrol-owner"); err != nil || worked {
 		t.Fatalf("full recheck did not drain: %v %v", worked, err)
 	}
 	checkedSince, err := a.checkedScanIPsSince(ctx, []string{"127.0.0.0/29"}, protocol, &cutoff)
-	if err != nil || len(checkedSince) != 4 {
-		t.Fatalf("overlapping range did not reuse fresh results: %v %v", checkedSince, err)
+	if err != nil || len(checkedSince) != 0 {
+		t.Fatalf("failed tests wrote pool rows: %v %v", checkedSince, err)
 	}
 	// Existing CF rows older than the request must also be rechecked.
 	if _, err = db.Exec(ctx, `INSERT INTO cf_ip_pool(ip,available,delay_ms,http_status,checked_at)
@@ -255,7 +262,7 @@ func TestAutomaticNetworkScans(t *testing.T) {
 func TestAutomaticInputDefaults(t *testing.T) {
 	input := scanInput{Timeout: -1, Concurrency: 99}
 	normalizeAutomaticInput(&input)
-	if input.Timeout != 5000 || input.Concurrency != defaultNodeScanConcurrency || input.URL == "" {
+	if input.Timeout != 5000 || input.Concurrency != 10 || input.URL == "" {
 		t.Fatal(input)
 	}
 	valid := scanInput{Timeout: 1000, Concurrency: 64, URL: "https://example.com/check"}

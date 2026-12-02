@@ -7,10 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"iter"
 	"log"
-	"net/netip"
-	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -205,76 +202,8 @@ func (a *app) executeNodeScan(ctx context.Context, job scanJob) error {
 	if err := a.checkEngineScanScope(ctx, &job); err != nil {
 		return err
 	}
-	var ips []netip.Addr
-	if job.Scope == "incremental" {
-		var checked []string
-		checked, err = a.checkedScanIPs(ctx, job.CIDRs, protocol)
-		if err == nil {
-			var total int
-			var targets iter.Seq[netip.Addr]
-			dead := a.activeDeadPrefixes(ctx, job.CIDRs)
-			total, targets, err = scanTargetsExcludingBlocks(job.CIDRs, checked, dead)
-			if err == nil {
-				ips = slices.Collect(targets)
-				job.Total = total
-			}
-		}
-	} else {
-		var blocked []string
-		blocked, err = a.blacklistIPs(ctx, job.CIDRs)
-		if err == nil {
-			var total int
-			var targets iter.Seq[netip.Addr]
-			total, targets, err = scanTargetsExcluding(job.CIDRs, blocked)
-			if err == nil && total > 4096 {
-				err = errors.New("所选网段去重后超过 4096 个 IP，请减少选择")
-			}
-			if err == nil {
-				ips = slices.Collect(targets)
-			}
-		}
-	}
-	if err != nil {
-		if job.Input.Source == "asn_region" && err.Error() == "请选择至少一个网段" {
-			// Every address in this ASN chunk is already excluded by the IP
-			// blacklist. That is a completed sweep,
-			// not an interrupted task.
-			finished := time.Now().UTC()
-			job.Status, job.Error = "completed", ""
-			job.Total, job.Completed, job.Success = 0, 0, 0
-			job.Results = []scanResult{}
-			job.FinishedAt = &finished
-			_ = a.persistScan(ctx, &job)
-			log.Printf("ASN 地区分片已被黑名单完整排除 job=%s ranges=%v", job.ID, job.CIDRs)
-			return nil
-		}
-		job.Status = "interrupted"
-		job.Error = err.Error()
-		_ = a.persistScan(ctx, &job)
-		return err
-	}
-	candidates, err := a.loadPingCandidates(ctx, job)
-	if err != nil {
-		a.persistQueuedFinal(&job, "interrupted", "读取 Ping 候选 IP 失败，请重试")
-		return err
-	}
-	checked := len(ips)
-	ips = slices.DeleteFunc(ips, func(ip netip.Addr) bool { return !candidates[ip] })
-	job.Input.PingChecked = checked
-	job.Input.PingPassed = len(ips)
-	job.Input.PingSkipped = checked - len(ips)
-	job.Input.PingFirst = false
-	if job.Input.Concurrency < 1 {
-		job.Input.Concurrency = defaultNodeScanConcurrency
-	}
-	job.Total = len(ips)
-	job.Completed, job.Success = 0, 0
-	job.Results = []scanResult{}
-	job.Status = "running"
-	_ = a.persistScan(ctx, &job)
 	locked = false // runScan releases the lease when the round finishes.
-	a.runScan(job, job.Input, template, ips)
-	return nil
+	return a.runScan(job, template)
 }
 
 func (a *app) executeCFScan(ctx context.Context, job scanJob) error {

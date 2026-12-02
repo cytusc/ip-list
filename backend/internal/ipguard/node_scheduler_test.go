@@ -80,7 +80,7 @@ func TestNodeScheduleResumeAndStop(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if current.Round != 2 || current.Status != "waiting" || current.Completed != 1 {
+	if current.Round != 2 || current.Status != "waiting" || current.Total != 0 || current.Completed != 0 || current.Input.Concurrency != 300 {
 		t.Fatalf("resume failed: %+v", current)
 	}
 	if current.Input.NodeID != nodeID {

@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"log"
+	"maps"
 	"net/netip"
 	"slices"
 	"time"
@@ -182,22 +184,32 @@ func (a *app) processAutomaticScan(ctx context.Context, protocol, leaseID string
 	if err != nil {
 		return false, err
 	}
-	var dead []string
+	var total int
+	var targets iter.Seq[netip.Addr]
 	if job.TargetID == "" {
-		dead = a.activeDeadPrefixes(ctx, job.CIDRs)
-	}
-	total, targets, err := scanTargetsExcludingBlocks(job.CIDRs, checked, dead)
-	if err != nil {
-		return false, err
+		candidates, err := a.loadPingCandidates(ctx, job)
+		if err != nil {
+			return false, err
+		}
+		job.Input.PingPassed = len(candidates)
+		for _, raw := range checked {
+			ip, _ := netip.ParseAddr(raw)
+			delete(candidates, ip)
+		}
+		total, targets = len(candidates), maps.Keys(candidates)
+	} else {
+		total, targets, err = scanTargetsExcluding(job.CIDRs, checked)
+		if err != nil {
+			return false, err
+		}
 	}
 	if total == 0 {
-		if recheckAfter != nil {
+		if protocol == "cf" && recheckAfter != nil {
 			return false, a.finishAutomaticFullScan(ctx, networkID, protocol, cidr, createdAt, *recheckAfter)
 		}
 		return false, remove()
 	}
-	if (protocol != "cf" || recheckAfter != nil) && total > 4096 {
-		// Large node ranges are automatically drained in bounded batches.
+	if protocol == "cf" && recheckAfter != nil && total > 4096 {
 		batch := make([]netip.Addr, 0, 4096)
 		for ip := range targets {
 			batch = append(batch, ip)
@@ -221,8 +233,9 @@ func (a *app) processAutomaticScan(ctx context.Context, protocol, leaseID string
 	if job.Status != "completed" {
 		return true, fmt.Errorf("自动任务 %s: %s", job.ID, job.Error)
 	}
-	// Re-evaluate persisted results on the next tick. Interrupted tasks and
-	// address ranges larger than a node batch keep their remaining addresses.
+	if job.TargetID == "" {
+		return true, remove()
+	}
 	return true, nil
 }
 
@@ -269,12 +282,10 @@ func (a *app) automaticScanSample(ctx context.Context, protocol string) (scanInp
 		input.PingFirst = false
 		input.PingChecked = 0
 		input.PingPassed = 0
-	}
-	// Upgrade the former default without changing deliberate custom settings.
-	if input.Concurrency == 5 {
-		input.Concurrency = defaultNodeScanConcurrency
+		input.PingSkipped = 0
 	}
 	normalizeAutomaticInput(&input)
+	input.Concurrency = defaultNodeScanConcurrency
 	rows, err := a.db.Query(ctx, "SELECT id::text,name,share_uri FROM nodes WHERE enabled AND share_uri<>'' ORDER BY (id::text=$1) DESC,created_at,id", input.NodeID)
 	if err != nil {
 		return input, "", "", "", err
@@ -302,7 +313,7 @@ func normalizeAutomaticInput(input *scanInput) {
 		input.Timeout = 5000
 	}
 	if input.Concurrency < 1 || input.Concurrency > 64 {
-		input.Concurrency = defaultNodeScanConcurrency
+		input.Concurrency = 10
 	}
 	if input.URL == "" {
 		input.URL = "https://www.gstatic.com/generate_204"
