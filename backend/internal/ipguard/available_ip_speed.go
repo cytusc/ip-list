@@ -64,7 +64,8 @@ func (a *app) speedTestAvailableIP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var available bool
-	if err = a.db.QueryRow(r.Context(), availableIPCandidatesSQL+` SELECT EXISTS(SELECT 1 FROM candidates WHERE ip=$5::inet)`, "", "", "", "", ip.String()).Scan(&available); err != nil {
+	if err = a.db.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM current_node_ip_pool p WHERE p.ip=$1::inet AND p.available
+ AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip))`, ip.String()).Scan(&available); err != nil {
 		dbError(w, err)
 		return
 	}
