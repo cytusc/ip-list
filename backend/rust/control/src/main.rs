@@ -552,15 +552,41 @@ async fn delete_blacklist(State(state): State<AppState>, headers: HeaderMap, bod
     Json(json!({"ok": true})).into_response()
 }
 
+// A saturated pool used to wait forever: the request then sat in the proxy
+// while the browser's own timeout expired. Bound the wait so the client gets a
+// retryable error instead of a hung connection, and log it once.
+const DB_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 async fn db_client(state: &AppState) -> Result<deadpool_postgres::Client, Response> {
     let pool = state
         .database
         .as_ref()
         .ok_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE, "数据库暂时不可用，请稍后重试"))?;
-    pool.get().await.map_err(|err| {
-        crate::log_repeated("database pool error", &err.to_string());
-        error(StatusCode::SERVICE_UNAVAILABLE, "数据库暂时不可用，请稍后重试")
-    })
+    let started = std::time::Instant::now();
+    let client = match tokio::time::timeout(DB_ACQUIRE_TIMEOUT, pool.get()).await {
+        Ok(Ok(client)) => client,
+        Ok(Err(err)) => {
+            crate::log_repeated("database pool error", &err.to_string());
+            return Err(error(StatusCode::SERVICE_UNAVAILABLE, "数据库暂时不可用，请稍后重试"));
+        }
+        Err(_) => {
+            crate::log_repeated(
+                "database pool timeout",
+                &format!("waited {}s for a connection", DB_ACQUIRE_TIMEOUT.as_secs()),
+            );
+            return Err(error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "数据库繁忙，请稍后重试",
+            ));
+        }
+    };
+    if started.elapsed() > std::time::Duration::from_millis(500) {
+        crate::log_repeated(
+            "slow database acquire",
+            &format!("{}ms", started.elapsed().as_millis()),
+        );
+    }
+    Ok(client)
 }
 
 fn error_fields(status: StatusCode, message: &str, field: &str, value: &str) -> Response {

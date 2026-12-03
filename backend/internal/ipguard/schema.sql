@@ -1,3 +1,8 @@
+-- The projection view below reads node_ip_pool and networks, and this script
+-- alters column types on both. Postgres refuses those ALTERs while a dependent
+-- view exists, so the view is dropped first and recreated later in this script.
+DROP VIEW IF EXISTS available_ip_snapshot_source;
+
 CREATE TABLE IF NOT EXISTS users (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   username varchar(64) NOT NULL UNIQUE,
@@ -336,6 +341,9 @@ CREATE TABLE IF NOT EXISTS asn_prefixes (
   PRIMARY KEY(asn_id,prefix)
 );
 CREATE INDEX IF NOT EXISTS asn_prefixes_country_idx ON asn_prefixes(asn_id,country,prefix);
+-- 可用 IP 快照按 IP 反查最长前缀（ip <<= prefix）时用这个 GiST 索引；
+-- 没有它时每次刷新都会退化成对 asn_prefixes 的全表扫描。
+CREATE INDEX IF NOT EXISTS asn_prefixes_prefix_gist_idx ON asn_prefixes USING gist(prefix inet_ops);
 
 -- ASN 地区后台测试按最多 4096 个地址切成独立批次，避免一次展开整段 ASN
 -- 网段。source_hash 仅在所选地区前缀变化时重建分片，保留已扫描进度。
@@ -644,5 +652,88 @@ AND id<>COALESCE((SELECT id FROM dns_sync_runs WHERE report->>'mode'='sync' ORDE
 UPDATE dns_sync_runs SET report=report-'candidates'
 WHERE report ? 'candidates'
 AND id=COALESCE((SELECT id FROM dns_sync_runs WHERE report->>'mode'='sync' ORDER BY id DESC LIMIT 1),-1);
+
+-- The available-IP list is polled every 10 s. Its candidate set used to be
+-- rebuilt from the whole connectivity table on every request (three times per
+-- request: DNS pre-filter, count/facets and the page), which cost hundreds of
+-- milliseconds per call once node_ip_pool held millions of scan results.
+-- This projection is refreshed by the worker and read directly by the list
+-- endpoints; it keeps the admission rules of available_node_ip_pool and adds
+-- the metadata the list filters and sorts on.
+CREATE OR REPLACE VIEW available_ip_snapshot_source AS
+ WITH protocols AS MATERIALIZED (
+  SELECT DISTINCT split_part(share_uri,'://',1)||'/'||
+   COALESCE(substring(share_uri FROM '[?&]type=([^&#]+)'),'tcp') AS protocol
+  FROM nodes WHERE enabled AND share_uri ~ '^(vless|trojan)://'
+ ), checks AS MATERIALIZED (
+  SELECT p.ip,pr.protocol,p.delay_ms,p.checked_at
+  FROM node_ip_pool p CROSS JOIN protocols pr
+  WHERE p.protocol='grpc' AND p.available AND family(p.ip)=4
+   AND p.certificate->>'status' IN ('passed','not_required')
+   AND EXISTS(SELECT 1 FROM nodes n WHERE n.enabled AND n.share_uri<>'' AND md5(n.share_uri)=p.config_hash)
+   AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)
+ ), candidates AS MATERIALIZED (
+  SELECT ip,
+   array_agg(DISTINCT protocol ORDER BY protocol) AS protocols,
+   jsonb_agg(jsonb_build_object(
+    'protocol',protocol,'delay_ms',delay_ms,'node_id','','node_name','协议共用 IP 池',
+    'checked_at',checked_at) ORDER BY protocol) AS checks,
+   max(checked_at) AS last_checked_at
+  FROM checks GROUP BY ip
+ ), asn_match AS MATERIALIZED (
+  -- 手工维护的 networks 只覆盖少数网段（生产 189 段仅覆盖约 20% 的 IP），
+  -- 其余 IP 用 ASN 前缀库补齐，否则列表里大片 IP 的 ASN/服务商是空的。
+  -- 前缀匹配走 asn_prefixes_prefix_gist_idx，每个 IP 只保留最长前缀。
+  SELECT c.ip,('AS'||a.asn_number) AS asn,
+   COALESCE(NULLIF(a.holder,''),a.name,'') AS provider,
+   masklen(p.prefix) AS prefix_len
+  FROM candidates c
+  JOIN asn_prefixes p ON p.prefix >>= c.ip
+  JOIN asns a ON a.id=p.asn_id
+ ), asn_best AS MATERIALIZED (
+  SELECT DISTINCT ON (ip) ip,asn,provider FROM asn_match ORDER BY ip,prefix_len DESC
+ )
+ SELECT c.ip,
+  COALESCE(NULLIF(info.asn,''),asninfo.asn,'')::text AS asn,
+  COALESCE(NULLIF(info.provider,''),asninfo.provider,'')::text AS provider,
+  COALESCE(o.country,l.country,'')::text AS country,
+  c.protocols,c.checks,c.last_checked_at
+ FROM candidates c
+ LEFT JOIN LATERAL (
+  SELECT w.asn,w.provider FROM networks w
+  WHERE w.enabled AND c.ip <<= w.cidr AND (w.asn<>'' OR w.provider<>'')
+  ORDER BY masklen(w.cidr) DESC,w.updated_at DESC,w.id LIMIT 1
+ ) info ON true
+ LEFT JOIN asn_best asninfo ON asninfo.ip=c.ip
+ LEFT JOIN dns_ip_locations l ON l.ip=c.ip AND l.policy_version=3
+ LEFT JOIN ip_location_overrides o ON o.ip=c.ip;
+
+CREATE TABLE IF NOT EXISTS available_ip_snapshot (
+ ip inet PRIMARY KEY,
+ asn text NOT NULL DEFAULT '',
+ provider text NOT NULL DEFAULT '',
+ country text NOT NULL DEFAULT '',
+ protocols text[] NOT NULL DEFAULT '{}',
+ checks jsonb NOT NULL DEFAULT '[]'::jsonb,
+ last_checked_at timestamptz,
+ refreshed_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Seed the projection during the migration so the first request after the
+-- restart already has data; the worker keeps it current afterwards.
+INSERT INTO available_ip_snapshot(ip,asn,provider,country,protocols,checks,last_checked_at)
+SELECT ip,asn,provider,country,protocols,checks,last_checked_at FROM available_ip_snapshot_source
+ON CONFLICT(ip) DO NOTHING;
+
+-- Cached totals for lists whose count is expensive to recompute per request.
+CREATE TABLE IF NOT EXISTS list_counters (
+ name text PRIMARY KEY,
+ value bigint NOT NULL DEFAULT 0,
+ updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+INSERT INTO list_counters(name,value,updated_at)
+SELECT 'certificate_issues',count(*),now() FROM node_ip_pool WHERE certificate->>'status'='invalid'
+ON CONFLICT(name) DO NOTHING;
 
 

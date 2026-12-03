@@ -2,6 +2,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PageResult } from "@/lib/pagination";
 
+// A list request that never returns must not pin the table: the server answers
+// well inside this window once its own pool is free, and the retry below backs
+// off instead of hammering a busy database.
+const REQUEST_TIMEOUT_MS = 15000;
+const RETRY_BASE_MS = 5000;
+const RETRY_MAX_MS = 30000;
+
 // Abort old filters/pages and allow only one poll at a time. Retain the last
 // successful page when the server is unavailable.
 export function usePagedList<T>(
@@ -33,39 +40,71 @@ export function usePagedList<T>(
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
+    const lifecycle = new AbortController();
     latest.current = query;
     let inFlight = false;
     let retry: ReturnType<typeof setTimeout> | undefined;
+    let poll: ReturnType<typeof setTimeout> | undefined;
+    let retryDelay = RETRY_BASE_MS;
 
     async function load() {
-      if (inFlight) return;
+      if (inFlight || lifecycle.signal.aborted) return;
       inFlight = true;
       setLoading(true);
+      // Bound the wait: a list the server cannot answer must not leave the
+      // table spinning forever, and the poll below must not stack on top of it.
+      const request = new AbortController();
+      const abort = () => request.abort();
+      lifecycle.signal.addEventListener("abort", abort);
+      const timeout = window.setTimeout(abort, REQUEST_TIMEOUT_MS);
       try {
         const response = await fetch(`/api/lists/${kind}?${query}`, {
           cache: "no-store",
-          signal: controller.signal,
+          signal: request.signal,
         });
         const payload = await response.json();
         if (!response.ok) throw new Error(payload.error || "列表加载失败");
-        if (!controller.signal.aborted && latest.current === query) {
+        if (!lifecycle.signal.aborted && latest.current === query) {
+          retryDelay = RETRY_BASE_MS;
           clearTimeout(retry);
           setData(payload);
           setError("");
         }
       } catch (caught) {
-        if (!controller.signal.aborted) {
+        if (!lifecycle.signal.aborted) {
+          const timedOut =
+            caught instanceof DOMException && caught.name === "AbortError";
           setError(
-            caught instanceof Error ? caught.message : "列表加载失败，请重试",
+            timedOut
+              ? "请求超时，正在重试"
+              : caught instanceof Error
+                ? caught.message
+                : "列表加载失败，请重试",
           );
+          // Back off instead of retrying a busy server every five seconds.
           clearTimeout(retry);
-          retry = setTimeout(load, 5000);
+          retry = setTimeout(load, retryDelay);
+          retryDelay = Math.min(retryDelay * 2, RETRY_MAX_MS);
         }
       } finally {
+        window.clearTimeout(timeout);
+        lifecycle.signal.removeEventListener("abort", abort);
         inFlight = false;
-        if (!controller.signal.aborted) setLoading(false);
+        if (!lifecycle.signal.aborted) setLoading(false);
       }
+    }
+
+    // Chain the poll after the previous response so a slow server is never
+    // queried by overlapping intervals.
+    function schedule() {
+      if (!pollInterval || lifecycle.signal.aborted) return;
+      poll = setTimeout(() => {
+        if (document.hidden) {
+          schedule();
+          return;
+        }
+        void load().finally(schedule);
+      }, pollInterval);
     }
 
     const currentSearch = filters.search ?? "";
@@ -88,16 +127,12 @@ export function usePagedList<T>(
       }
     }
 
-    const poll = pollInterval
-      ? window.setInterval(() => {
-          if (!document.hidden) void load();
-        }, pollInterval)
-      : undefined;
+    schedule();
 
     return () => {
-      controller.abort();
+      lifecycle.abort();
       if (timer) clearTimeout(timer);
-      clearInterval(poll);
+      clearTimeout(poll);
       clearTimeout(retry);
     };
   }, [kind, query, pollInterval, version, filters.search, initial.items]);

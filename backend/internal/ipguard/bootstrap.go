@@ -108,6 +108,7 @@ func (a *app) StartBackground(ctx context.Context) error {
 		maintenanceDB.Close()
 	}()
 	go afterStartup(ctx, 5*time.Minute, maintenance.maintainConnectivityData)
+	go a.maintainAvailableIPSnapshot(ctx)
 	go a.maintainAvailableIPSpeedTests(ctx)
 	go afterStartup(ctx, time.Minute, maintenance.maintainProbeSamples)
 	go a.maintainNodeHealth(ctx)

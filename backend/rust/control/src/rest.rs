@@ -773,8 +773,12 @@ async fn get_cf_target(
 // ---------------------------------------------------------------------------
 
 const PROBE_ONLINE: &str = "COALESCE(enabled AND last_seen>now()-make_interval(secs=>CASE WHEN heartbeat_at IS NOT NULL THEN 90 ELSE GREATEST(90,interval_seconds*3) END),false)";
-const PROBE_TARGET_POOL: &str = "SELECT ip FROM shared_node_ip_pool WHERE available AND family(ip)=4 UNION SELECT ip FROM cf_ip_pool WHERE available AND family(ip)=4";
-const PROBE_WINDOW: &str = "(interval_seconds + CEIL((SELECT count(*) FROM (SELECT ip FROM shared_node_ip_pool WHERE available AND family(ip)=4 UNION SELECT ip FROM cf_ip_pool WHERE available AND family(ip)=4) targets)::numeric / concurrency)::integer * (CEIL(timeout_ms::numeric/1000)::integer+2) + 30)";
+const PROBE_TARGET_POOL: &str = "SELECT ip FROM shared_node_ip_pool WHERE available AND family(ip)=4 UNION SELECT ip FROM available_node_ip_pool WHERE family(ip)=4 UNION SELECT ip FROM cf_ip_pool WHERE available AND family(ip)=4";
+// 目标池大小取自 list_counters 的 probe_targets 计数（worker 每分钟刷新）。直接对
+// available_node_ip_pool 求 count 要走 40 万行的 node_ip_pool 视图，实测 295ms/次，
+// 而这个表达式在每次可用 IP 列表请求里都会求值。
+const PROBE_TARGET_COUNT: &str = "(SELECT COALESCE((SELECT value FROM list_counters WHERE name='probe_targets'),0))";
+const PROBE_WINDOW: &str = "(interval_seconds + CEIL(GREATEST((SELECT COALESCE((SELECT value FROM list_counters WHERE name='probe_targets'),0)),1)::numeric / concurrency)::integer * (CEIL(timeout_ms::numeric/1000)::integer+2) + 30)";
 
 async fn latency_probes_response(client: &tokio_postgres::Client, uri: &str, paged: bool) -> Response {
     let id = query_value(uri, "id");
@@ -923,6 +927,20 @@ async fn asn_scan_ranges(client: &tokio_postgres::Client, uri: &str) -> Result<R
 }
 
 pub async fn list_payload(state: &AppState, kind: &str, uri: &str) -> Option<Response> {
+    let started = std::time::Instant::now();
+    let response = list_payload_inner(state, kind, uri).await;
+    // The Go worker logs slow SQL; the control plane had no equivalent, so a
+    // slow list was invisible in the journal.
+    if started.elapsed() > std::time::Duration::from_millis(500) {
+        crate::log_repeated(
+            "slow list query",
+            &format!("kind={kind} elapsed={}ms query={uri}", started.elapsed().as_millis()),
+        );
+    }
+    response
+}
+
+async fn list_payload_inner(state: &AppState, kind: &str, uri: &str) -> Option<Response> {
     let client = match database(state).await {
         Ok(value) => value,
         Err(response) => return Some(response),
@@ -1618,12 +1636,52 @@ async fn agent_heartbeat(State(state): State<AppState>, headers: HeaderMap) -> R
 // Certificate issues and available-IP aggregation
 // ---------------------------------------------------------------------------
 
-async fn certificate_issues_data(
-    client: &tokio_postgres::Client,
-    uri: &str,
-) -> Result<(Value, i64, i64, i64), Response> {
-    let size = 50i64;
-    let requested = page_number(uri)?;
+// The invalid-certificate count is a full index walk over every stored failure
+// (tens of thousands of rows, ~1.9 s once the visibility map is cold). The list
+// asks for it on every page change, so the value is cached and refreshed by a
+// single request at a time: concurrent misses wait for one query instead of
+// queueing one full walk each.
+const CERTIFICATE_ISSUE_TOTAL_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+static CERTIFICATE_ISSUE_TOTAL: std::sync::Mutex<(Option<i64>, Option<std::time::Instant>)> =
+    std::sync::Mutex::new((None, None));
+static CERTIFICATE_ISSUE_TOTAL_REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn fresh_certificate_total() -> Option<i64> {
+    let guard = CERTIFICATE_ISSUE_TOTAL.lock().ok()?;
+    match *guard {
+        (Some(total), Some(at)) if at.elapsed() < CERTIFICATE_ISSUE_TOTAL_TTL => Some(total),
+        _ => None,
+    }
+}
+
+fn store_certificate_total(total: i64) {
+    if let Ok(mut guard) = CERTIFICATE_ISSUE_TOTAL.lock() {
+        *guard = (Some(total), Some(std::time::Instant::now()));
+    }
+}
+
+async fn certificate_total(client: &tokio_postgres::Client) -> Result<i64, Response> {
+    // The worker recomputes this total on its refresh cadence, so a single-row
+    // read replaces the index walk that the certificate pass keeps re-dirtying.
+    if let Ok(row) = client
+        .query_opt(
+            "SELECT value FROM list_counters WHERE name='certificate_issues' AND updated_at > now()-interval '5 minutes'",
+            &[],
+        )
+        .await
+    {
+        if let Some(row) = row {
+            return Ok(row.get::<_, i64>(0));
+        }
+    }
+    if let Some(total) = fresh_certificate_total() {
+        return Ok(total);
+    }
+    let _single = CERTIFICATE_ISSUE_TOTAL_REFRESH.lock().await;
+    // Another request may have refreshed it while this one waited for the lock.
+    if let Some(total) = fresh_certificate_total() {
+        return Ok(total);
+    }
     let total = count(
         client,
         "WITH active AS MATERIALIZED (SELECT DISTINCT md5(share_uri) AS config_hash FROM nodes WHERE enabled AND share_uri<>'') \
@@ -1631,6 +1689,17 @@ async fn certificate_issues_data(
         &[],
     )
     .await?;
+    store_certificate_total(total);
+    Ok(total)
+}
+
+async fn certificate_issues_data(
+    client: &tokio_postgres::Client,
+    uri: &str,
+) -> Result<(Value, i64, i64, i64), Response> {
+    let size = 50i64;
+    let requested = page_number(uri)?;
+    let total = certificate_total(client).await?;
     let page = normalized_page(requested, total, size);
     let sql = "WITH active AS MATERIALIZED (SELECT DISTINCT ON (md5(share_uri)) md5(share_uri) AS config_hash,id,name FROM nodes WHERE enabled AND share_uri<>'' ORDER BY md5(share_uri),id), \
          selected AS MATERIALIZED (SELECT p.checked_at,p.ip,p.protocol,p.config_hash FROM node_ip_pool p WHERE p.certificate->>'status'='invalid' AND p.config_hash=ANY(ARRAY(SELECT config_hash FROM active)) ORDER BY p.checked_at DESC,p.ip,p.protocol LIMIT $1 OFFSET $2) \
@@ -1680,24 +1749,16 @@ async fn available_ip_data(
     }
     let size = 20i64;
     let requested = page_number(uri)?;
-    let base = r#"WITH available_checks AS MATERIALIZED (
-         SELECT ip,protocol,delay_ms,checked_at FROM available_node_ip_pool
-       ), candidates AS MATERIALIZED (
-         SELECT s.ip,COALESCE(info.asn,'') AS asn,COALESCE(info.provider,'') AS provider,COALESCE(o.country,l.country,'') AS country
-         FROM (SELECT DISTINCT ip FROM available_checks) s
-         LEFT JOIN LATERAL (
-           SELECT w.asn,w.provider FROM networks w
-           WHERE w.enabled AND s.ip <<= w.cidr AND (w.asn<>'' OR w.provider<>'')
-           ORDER BY masklen(w.cidr) DESC,w.updated_at DESC,w.id LIMIT 1
-         ) info ON true
-         LEFT JOIN dns_ip_locations l ON l.ip=s.ip AND l.policy_version=3
-         LEFT JOIN ip_location_overrides o ON o.ip=s.ip
-       ), filtered AS (
-         SELECT c.* FROM candidates c WHERE
-         ($1='' OR position(lower($1) in lower(host(c.ip)||' '||c.asn||' '||c.provider||' 协议共用 IP 池'))>0)
-         AND ($2='' OR $2='all' OR EXISTS(SELECT 1 FROM available_checks p WHERE p.ip=c.ip AND p.protocol=$2))
-         AND ($3='' OR $3='all' OR ($3='unknown' AND c.country='') OR c.country=$3)
-         AND ($4='' OR $4='all' OR ($4='missing' AND c.provider='') OR c.provider=substring($4 from 10))
+    // The worker keeps available_ip_snapshot current (schema.sql builds it from
+    // available_node_ip_pool plus network/DNS metadata). Reading it here keeps
+    // the list independent of the multi-million-row connectivity table.
+    let base = r#"WITH filtered AS (
+         SELECT s.ip,s.asn,s.provider,s.country,s.protocols,s.checks,s.last_checked_at
+         FROM available_ip_snapshot s WHERE
+         ($1='' OR position(lower($1) in lower(host(s.ip)||' '||s.asn||' '||s.provider||' 协议共用 IP 池'))>0)
+         AND ($2='' OR $2='all' OR s.protocols @> ARRAY[$2::text])
+         AND ($3='' OR $3='all' OR ($3='unknown' AND s.country='') OR s.country=$3)
+         AND ($4='' OR $4='all' OR ($4='missing' AND s.provider='') OR s.provider=substring($4 from 10))
        )"#;
     let direction = if query_value(uri, "direction") == "desc" {
         "DESC"
@@ -1711,8 +1772,8 @@ async fn available_ip_data(
             format!("rank.speed_mib_s {direction} NULLS LAST, info.ip"),
         ),
         "checked_at" => (
-            " LEFT JOIN LATERAL (SELECT max(checked_at) AS value FROM available_checks WHERE ip=info.ip) rank ON true".to_string(),
-            format!("rank.value {direction} NULLS LAST, info.ip"),
+            String::new(),
+            format!("info.last_checked_at {direction} NULLS LAST, info.ip"),
         ),
         "probe_delay" => (
             r#" LEFT JOIN LATERAL (
@@ -1727,7 +1788,7 @@ async fn available_ip_data(
                  WHERE "#.to_string()
                 + PROBE_ONLINE
                 + r#" AND latest.success
-                   AND latest.checked_at>now()-make_interval(secs=>(p.interval_seconds + CEIL((SELECT count(DISTINCT ip) FROM shared_node_ip_pool WHERE available)::numeric / p.concurrency)::integer * (CEIL(p.timeout_ms::numeric/1000)::integer+2) + 30)*2)
+                   AND latest.checked_at>now()-make_interval(secs=>(p.interval_seconds + CEIL(GREATEST("# + PROBE_TARGET_COUNT + r#",1)::numeric / p.concurrency)::integer * (CEIL(p.timeout_ms::numeric/1000)::integer+2) + 30)*2)
                ) rank ON true"#,
             format!("rank.value {direction} NULLS LAST, info.ip"),
         ),
@@ -1777,9 +1838,9 @@ async fn available_ip_data(
     );
     let summary_sql = format!(
         "{filtered_sql} SELECT (SELECT count(*) FROM dns_filtered), json_build_object(\
-         'allTotal',count(*),\
-         'countries',COALESCE(json_agg(DISTINCT country ORDER BY country) FILTER (WHERE country<>''),'[]'),\
-         'providers',COALESCE(json_agg(DISTINCT provider ORDER BY provider) FILTER (WHERE provider<>''),'[]'))::text FROM candidates"
+         'allTotal',(SELECT count(*) FROM available_ip_snapshot),\
+         'countries',(SELECT COALESCE(json_agg(country ORDER BY country),'[]') FROM (SELECT DISTINCT country FROM available_ip_snapshot WHERE country<>'') c),\
+         'providers',(SELECT COALESCE(json_agg(provider ORDER BY provider),'[]') FROM (SELECT DISTINCT provider FROM available_ip_snapshot WHERE provider<>'') c))::text"
     );
     let summary = client
         .query_one(&summary_sql, &[&search, &protocol, &region, &provider, &dns_csv])
@@ -1793,17 +1854,19 @@ async fn available_ip_data(
          SELECT info.*,row_number() OVER (ORDER BY {order}) AS position
          FROM dns_filtered info {ranking} ORDER BY {order} LIMIT $6 OFFSET $7)
        SELECT COALESCE(json_agg(t),'[]'::json)::text FROM (
-         SELECT host(c.ip) AS ip,c.asn,c.provider,
-           (SELECT COALESCE(json_agg(json_build_object('protocol',p.protocol,'delay_ms',p.delay_ms,'node_id','','node_name','协议共用 IP 池','checked_at',p.checked_at) ORDER BY p.protocol),'[]'::json) FROM available_checks p WHERE p.ip=c.ip) AS checks,
+         SELECT host(c.ip) AS ip,c.asn,c.provider,c.checks,
            '[]'::json AS probe_delays,
-           (SELECT json_build_object('duration_ms',st.duration_ms,'speed_mib_s',st.speed_mib_s,'checked_at',st.checked_at,'success',st.success,'last_success_at',st.last_success_at) FROM available_ip_speed_tests st WHERE st.ip=c.ip) AS speed_test,
+           CASE WHEN st.ip IS NULL THEN NULL ELSE json_build_object(
+             'duration_ms',st.duration_ms,'speed_mib_s',st.speed_mib_s,'checked_at',st.checked_at,
+             'success',st.success,'last_success_at',st.last_success_at) END AS speed_test,
            CASE upper(c.country)
-             WHEN 'HK' THEN EXISTS(SELECT 1 FROM available_ip_speed_tests st WHERE st.ip=c.ip AND st.success AND st.speed_mib_s > 10)
-             WHEN 'SG' THEN EXISTS(SELECT 1 FROM available_ip_speed_tests st WHERE st.ip=c.ip AND st.success AND st.speed_mib_s >= 7)
-             ELSE EXISTS(SELECT 1 FROM available_ip_speed_tests st WHERE st.ip=c.ip AND st.success AND st.speed_mib_s >= 9)
+             WHEN 'HK' THEN COALESCE(st.success AND st.speed_mib_s > 10,false)
+             WHEN 'SG' THEN COALESCE(st.success AND st.speed_mib_s >= 7,false)
+             ELSE COALESCE(st.success AND st.speed_mib_s >= 9,false)
            END AS speed_passed,
            'unknown'::text AS node_dns_status,'unknown'::text AS url_dns_status
-         FROM selected c ORDER BY c.position) t"#
+         FROM selected c LEFT JOIN available_ip_speed_tests st ON st.ip=c.ip
+         ORDER BY c.position) t"#
     );
     let mut items = json_rows(
         client,

@@ -190,8 +190,7 @@ func (a *app) availableIPs(w http.ResponseWriter, r *http.Request) {
 		ranking = ` LEFT JOIN available_ip_speed_tests rank ON rank.ip=info.ip AND rank.success`
 		order = "rank.speed_mib_s " + direction + " NULLS LAST, info.ip"
 	case "checked_at":
-		ranking = ` LEFT JOIN LATERAL (SELECT max(checked_at) AS value FROM available_node_ip_pool WHERE ip=info.ip) rank ON true`
-		order = "rank.value " + direction + " NULLS LAST, info.ip"
+		order = "info.last_checked_at " + direction + " NULLS LAST, info.ip"
 	case "probe_delay":
 		ranking = ` LEFT JOIN LATERAL (
  SELECT avg(latest.delay_ms) AS value FROM latency_probes p
@@ -202,16 +201,15 @@ func (a *app) availableIPs(w http.ResponseWriter, r *http.Request) {
   ORDER BY checked_at DESC,id DESC LIMIT 1
  ) latest
  WHERE ` + probeOnlineSQL + ` AND latest.success
- AND latest.checked_at>now()-make_interval(secs=>(p.interval_seconds + CEIL((SELECT count(DISTINCT ip) FROM shared_node_ip_pool WHERE available)::numeric / p.concurrency)::integer * (CEIL(p.timeout_ms::numeric/1000)::integer+2) + 30)*2)
+ AND latest.checked_at>now()-make_interval(secs=>(p.interval_seconds + CEIL((SELECT count(*) FROM (` + probeTargetPoolSQL + `) t)::numeric / p.concurrency)::integer * (CEIL(p.timeout_ms::numeric/1000)::integer+2) + 30)*2)
 ) rank ON true`
 		order = "rank.value " + direction + " NULLS LAST, info.ip"
 	}
 	rows, err := a.db.Query(r.Context(), candidatesSQL+`, selected AS MATERIALIZED (
  SELECT info.*,row_number() OVER (ORDER BY `+order+`) AS position
  FROM dns_filtered info `+ranking+` ORDER BY `+order+` LIMIT $6 OFFSET $7)
- SELECT host(s.ip),s.protocol,s.delay_ms, '', '协议共用 IP 池',s.checked_at,COALESCE(info.asn,''),COALESCE(info.provider,'')
- FROM selected info JOIN available_node_ip_pool s ON s.ip=info.ip
- ORDER BY info.position,s.protocol`, append(args, p.Size, p.Offset())...)
+ SELECT host(s.ip),s.asn,s.provider,s.checks::text
+ FROM selected s ORDER BY s.position`, append(args, p.Size, p.Offset())...)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -219,17 +217,12 @@ func (a *app) availableIPs(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	items := []availableIP{}
 	for rows.Next() {
-		var ip, asn, provider string
-		var check ipCheck
-		if err = rows.Scan(&ip, &check.Protocol, &check.Delay, &check.NodeID, &check.NodeName, &check.CheckedAt, &asn, &provider); err != nil {
+		var ip, asn, provider, checksRaw string
+		if err = rows.Scan(&ip, &asn, &provider, &checksRaw); err != nil {
 			dbError(w, err)
 			return
 		}
-		if len(items) == 0 || items[len(items)-1].IP != ip {
-			items = append(items, availableIP{IP: ip, ASN: asn, Provider: provider, Checks: []ipCheck{}})
-		}
-		last := &items[len(items)-1]
-		last.Checks = append(last.Checks, check)
+		items = append(items, availableIP{IP: ip, ASN: asn, Provider: provider, Checks: decodeSnapshotChecks(checksRaw)})
 	}
 	if err = rows.Err(); err != nil {
 		dbError(w, err)
@@ -309,12 +302,13 @@ func (a *app) availableIPs(w http.ResponseWriter, r *http.Request) {
 
 // Each latest lookup is bounded by the measurement index and LIMIT 1. A global
 // DISTINCT ON can be rescanned once per target by a nested-loop plan.
-const availableIPProbesSQL = `WITH all_targets AS MATERIALIZED (
- SELECT DISTINCT ip FROM shared_node_ip_pool WHERE available
-), targets AS (
+// 目标池大小取自 list_counters 的 probe_targets（每分钟由 worker 刷新）。直接对
+// probeTargetPoolSQL 求 count 需要扫 40 万行的 node_ip_pool 视图，实测 295ms/次，
+// 而这段 SQL 在每个可用 IP 列表请求里都会执行。
+const availableIPProbesSQL = `WITH targets AS (
  SELECT ip FROM unnest($1::inet[]) AS selected(ip)
 ), probes AS MATERIALIZED (
- SELECT p.*, (interval_seconds + CEIL((SELECT count(*) FROM all_targets)::numeric / concurrency)::integer * (CEIL(timeout_ms::numeric/1000)::integer+2) + 30) AS sample_window
+ SELECT p.*, (interval_seconds + CEIL(GREATEST(COALESCE((SELECT value FROM list_counters WHERE name='probe_targets'),0),1)::numeric / concurrency)::integer * (CEIL(timeout_ms::numeric/1000)::integer+2) + 30) AS sample_window
  FROM latency_probes p WHERE p.enabled
 )
 SELECT host(t.ip),p.id::text,p.name,p.mode,p.tcp_port,l.delay_ms,l.success,l.checked_at,` + probeOnlineSQL + `,
@@ -336,17 +330,16 @@ LEFT JOIN LATERAL (
 ) recent ON true
 ORDER BY t.ip,p.created_at`
 
-// Filter unique addresses before applying LIMIT, then fetch protocol checks and
-// probe samples only for those addresses. Region filters use the shared cache.
+// The candidate set is the worker's pre-aggregated snapshot, so filtering,
+// counting and paging never re-evaluate the multi-million-row connectivity
+// table. Snapshot columns are named like the previous CTE output to keep the
+// DNS pre-filter, facet and existence queries below unchanged.
 const availableIPCandidatesSQL = `WITH candidates AS MATERIALIZED (
- SELECT s.ip,COALESCE(info.asn,'') AS asn,COALESCE(info.provider,'') AS provider,COALESCE(o.country,l.country,'') AS country
- FROM (SELECT DISTINCT ip FROM available_node_ip_pool) s ` + networkInfoJoin + `
- LEFT JOIN dns_ip_locations l ON l.ip=s.ip AND l.policy_version=3
- LEFT JOIN ip_location_overrides o ON o.ip=s.ip
+ SELECT s.ip,s.asn,s.provider,s.country,s.protocols,s.checks,s.last_checked_at FROM available_ip_snapshot s
 ), filtered AS (
  SELECT c.* FROM candidates c WHERE
  ($1='' OR position(lower($1) in lower(host(c.ip)||' '||c.asn||' '||c.provider||' 协议共用 IP 池'))>0)
- AND ($2='' OR $2='all' OR EXISTS(SELECT 1 FROM available_node_ip_pool p WHERE p.ip=c.ip AND p.protocol=$2))
+ AND ($2='' OR $2='all' OR c.protocols @> ARRAY[$2::text])
  AND ($3='' OR $3='all' OR ($3='unknown' AND c.country='') OR c.country=$3)
  AND ($4='' OR $4='all' OR ($4='missing' AND c.provider='') OR c.provider=substring($4 from 10))
 )`
