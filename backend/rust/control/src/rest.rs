@@ -1684,16 +1684,14 @@ fn store_certificate_total(total: i64) {
 async fn certificate_total(client: &tokio_postgres::Client) -> Result<i64, Response> {
     // The worker recomputes this total on its refresh cadence, so a single-row
     // read replaces the index walk that the certificate pass keeps re-dirtying.
-    if let Ok(row) = client
+    if let Ok(Some(row)) = client
         .query_opt(
             "SELECT value FROM list_counters WHERE name='certificate_issues' AND updated_at > now()-interval '5 minutes'",
             &[],
         )
         .await
     {
-        if let Some(row) = row {
-            return Ok(row.get::<_, i64>(0));
-        }
+        return Ok(row.get::<_, i64>(0));
     }
     if let Some(total) = fresh_certificate_total() {
         return Ok(total);
