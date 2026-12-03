@@ -64,8 +64,8 @@ func (a *app) speedTestAvailableIP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var available bool
-	if err = a.db.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM current_node_ip_pool p WHERE p.ip=$1::inet AND p.available
- AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip))`, ip.String()).Scan(&available); err != nil {
+	if err = a.db.QueryRow(r.Context(), `SELECT EXISTS(SELECT 1 FROM available_ip_snapshot s WHERE s.ip=$1::inet
+ AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip))`, ip.String()).Scan(&available); err != nil {
 		dbError(w, err)
 		return
 	}
@@ -224,15 +224,14 @@ func (a *app) maintainAvailableIPSpeedTests(ctx context.Context) {
 }
 
 func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
-	rows, err := a.db.Query(ctx, `SELECT host(p.ip) FROM shared_node_ip_pool p
- LEFT JOIN available_ip_speed_tests s ON s.ip=p.ip
- WHERE p.available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)
- AND (s.ip IS NULL OR s.checked_at <= now()-CASE
-   WHEN NOT s.success THEN interval '5 minutes'
-   WHEN s.speed_mib_s < 5 THEN interval '15 minutes'
+	rows, err := a.db.Query(ctx, `SELECT host(s.ip) FROM available_ip_snapshot s
+ LEFT JOIN available_ip_speed_tests t ON t.ip=s.ip
+ WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
+ AND (t.ip IS NULL OR t.checked_at <= now()-CASE
+   WHEN NOT t.success THEN interval '5 minutes'
+   WHEN t.speed_mib_s < 5 THEN interval '15 minutes'
    ELSE interval '4 hours' END)
- GROUP BY p.ip,s.ip,s.checked_at,s.success,s.speed_mib_s
- ORDER BY (s.ip IS NULL) DESC,s.checked_at NULLS FIRST,host(p.ip)
+ ORDER BY (t.ip IS NULL) DESC,t.checked_at NULLS FIRST,host(s.ip)
  LIMIT $1`, availableIPSpeedTestRoundLimit)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -379,7 +378,7 @@ func (a *app) saveAvailableIPSpeedResults(ctx context.Context, samples []availab
 	_, err = a.db.Exec(ctx, `INSERT INTO available_ip_speed_tests(ip,duration_ms,speed_mib_s,checked_at,success,last_success_at)
  SELECT r.ip::inet,r.duration_ms,r.speed_mib_s,now(),r.success,CASE WHEN r.success THEN now() END
  FROM jsonb_to_recordset($1::jsonb) AS r(ip text,duration_ms bigint,speed_mib_s double precision,success boolean)
- WHERE EXISTS(SELECT 1 FROM shared_node_ip_pool p WHERE p.ip=r.ip::inet AND p.available)
+ WHERE EXISTS(SELECT 1 FROM available_ip_snapshot s WHERE s.ip=r.ip::inet)
  AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=r.ip::inet)
  ON CONFLICT(ip) DO UPDATE SET
  duration_ms=CASE WHEN excluded.success THEN excluded.duration_ms ELSE available_ip_speed_tests.duration_ms END,

@@ -33,6 +33,10 @@ func TestAvailableIPSpeedSurvivesOutageAndRetries(t *testing.T) {
 		t.Fatalf("history lost while pool unavailable: count=%d err=%v", count, err)
 	}
 	verifyPoolFixture(t, a.db)
+	// The page snapshot, not the health-gated node pool, is the speed-test
+	// candidate set: every address shown as available must get a measurement.
+	exec(`INSERT INTO available_ip_snapshot(ip)
+ SELECT ip::inet FROM unnest(ARRAY['192.0.2.1','192.0.2.2','192.0.2.3','192.0.2.4','192.0.2.5']) ip`)
 	// The upgrade backfills timestamps for successful results saved by older versions.
 	exec(`ALTER TABLE available_ip_speed_tests DROP COLUMN last_success_at`)
 	exec(schema)
