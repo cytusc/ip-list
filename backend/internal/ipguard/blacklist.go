@@ -2,7 +2,6 @@ package ipguard
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -136,24 +135,4 @@ func (a *app) blacklistIPs(ctx context.Context, cidrs []string) ([]string, error
 		ips = append(ips, ip)
 	}
 	return ips, rows.Err()
-}
-
-func (a *app) scanIPsExcludingBlacklist(ctx context.Context, cidrs []string) ([]netip.Addr, error) {
-	blocked, err := a.blacklistIPs(ctx, cidrs)
-	if err != nil {
-		return nil, err
-	}
-	dead := a.activeDeadPrefixes(ctx, cidrs)
-	total, targets, err := scanTargetsExcludingBlocks(cidrs, blocked, dead)
-	if err != nil {
-		return nil, err
-	}
-	if total > 4096 {
-		return nil, errors.New("所选网段去重后超过 4096 个 IP，请减少选择")
-	}
-	ips := make([]netip.Addr, 0)
-	for ip := range targets {
-		ips = append(ips, ip)
-	}
-	return ips, nil
 }

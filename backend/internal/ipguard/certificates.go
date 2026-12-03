@@ -110,28 +110,14 @@ func checkCertificateWithRoots(ctx context.Context, template map[string]any, ip 
 }
 
 func (a *app) certificateIssues(w http.ResponseWriter, r *http.Request) {
-	const pageSize = 50
-	page := 1
-	if raw := r.URL.Query().Get("page"); raw != "" {
-		var err error
-		page, err = strconv.Atoi(raw)
-		if err != nil || page < 1 {
-			apiError(w, 422, "页码必须是正整数", nil)
-			return
-		}
-	}
-	var total int
-	err := a.db.QueryRow(r.Context(), `WITH active AS MATERIALIZED (
+	p, ok := a.listPage(w, r, 50, `WITH active AS MATERIALIZED (
  SELECT DISTINCT md5(share_uri) AS config_hash FROM nodes WHERE enabled AND share_uri<>''
  ) SELECT count(*) FROM node_ip_pool p JOIN active n ON n.config_hash=p.config_hash
  WHERE p.certificate->>'status'='invalid'
- `).Scan(&total)
-	if err != nil {
-		dbError(w, err)
+ `)
+	if !ok {
 		return
 	}
-	lastPage := max(1, (total+pageSize-1)/pageSize)
-	page = min(page, lastPage)
 	// Locate the page using only indexed columns before fetching certificate
 	// JSON. Deep pages must not read every preceding certificate from the heap.
 	rows, err := a.db.Query(r.Context(), `WITH active AS MATERIALIZED (
@@ -143,7 +129,7 @@ func (a *app) certificateIssues(w http.ResponseWriter, r *http.Request) {
  ORDER BY p.checked_at DESC,p.ip,p.protocol LIMIT $1 OFFSET $2
  ) SELECT host(p.ip),p.protocol,n.id::text,n.name,p.certificate,p.checked_at
  FROM selected s JOIN node_ip_pool p ON p.protocol=s.protocol AND p.ip=s.ip
- JOIN active n ON n.config_hash=s.config_hash ORDER BY s.checked_at DESC,s.ip,s.protocol`, pageSize, (page-1)*pageSize)
+ JOIN active n ON n.config_hash=s.config_hash ORDER BY s.checked_at DESC,s.ip,s.protocol`, p.Size, p.Offset())
 	if err != nil {
 		dbError(w, err)
 		return
@@ -170,8 +156,5 @@ func (a *app) certificateIssues(w http.ResponseWriter, r *http.Request) {
 		dbError(w, err)
 		return
 	}
-	w.Header().Set("X-Total-Count", strconv.Itoa(total))
-	w.Header().Set("X-Page", strconv.Itoa(page))
-	w.Header().Set("X-Page-Size", strconv.Itoa(pageSize))
 	respond(w, 200, items)
 }

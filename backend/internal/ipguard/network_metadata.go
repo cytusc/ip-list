@@ -230,8 +230,8 @@ func lookupNetworkMetadata(ctx context.Context, client *http.Client, base string
 		}
 	}
 	holder := strings.Join(holders, " / ")
-	// Keep the existing schema's 100-character provider limit.
-	result = networkMetadata{ASN: asns, Provider: string([]rune(holder)[:min(100, len([]rune(holder)))])}
+	// Keep the schema's provider limit so the value always fits the column.
+	result = networkMetadata{ASN: asns, Provider: string([]rune(holder)[:min(200, len([]rune(holder)))])}
 	return result, nil
 }
 

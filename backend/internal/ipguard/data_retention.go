@@ -35,7 +35,7 @@ func (a *app) pruneConnectivityData(ctx context.Context) (int64, error) {
 	// results, which made every pool projection scan far more than the few
 	// thousand addresses it actually needed.
 	tag, err = a.db.Exec(ctx, `DELETE FROM node_ip_pool p
- WHERE NOT p.available AND p.checked_at < now()-interval '1 day'`)
+ WHERE NOT p.available AND p.checked_at < now()-interval '3 days'`)
 	if err != nil {
 		return 0, err
 	}

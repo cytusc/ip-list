@@ -74,7 +74,7 @@ func Open(ctx context.Context, initialize bool) (*app, func(), error) {
 	options.DialTimeout = 3 * time.Second
 	options.ReadTimeout = 3 * time.Second
 	options.WriteTimeout = 3 * time.Second
-	options.MaxRetries = 1
+	options.MaxRetries = 3
 	rdb := redis.NewClient(options)
 	if err := rdb.Ping(startup).Err(); err != nil {
 		rdb.Close()

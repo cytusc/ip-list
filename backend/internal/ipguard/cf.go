@@ -96,7 +96,7 @@ func (j scanJob) lockKey() string {
 
 const cfLatestKey = "ipfilter:cf:latest"
 const cfDoneKey = "ipfilter:cf:done"
-const cfDoneKeep = 5
+const cfDoneKeep = 50
 
 // Keep the original URL (Host and SNI), pin only the TCP endpoint. Never use
 // environment proxies or follow redirects to an untested address.

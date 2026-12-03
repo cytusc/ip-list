@@ -34,6 +34,26 @@ pub(crate) fn page_offset(page: i64, size: i64) -> i64 {
     (page - 1) * size
 }
 
+/// Lists keep a default page size, but the client may ask for any size inside
+/// this range instead of being pinned to a single constant.
+const MIN_PAGE_SIZE: i64 = 20;
+const MAX_PAGE_SIZE: i64 = 200;
+
+fn clamp_page_size(size: i64) -> i64 {
+    size.clamp(MIN_PAGE_SIZE, MAX_PAGE_SIZE)
+}
+
+pub(crate) fn page_size(uri: &str, fallback: i64) -> Result<i64, Response> {
+    let raw = query_value(uri, "size");
+    if raw.is_empty() {
+        return Ok(clamp_page_size(fallback));
+    }
+    match raw.parse::<i64>() {
+        Ok(value) if value >= 1 => Ok(clamp_page_size(value)),
+        _ => Err(error(StatusCode::UNPROCESSABLE_ENTITY, "每页条数必须是正整数")),
+    }
+}
+
 pub(crate) async fn database(state: &AppState) -> Result<deadpool_postgres::Client, Response> {
     db_client(state).await
 }
@@ -117,6 +137,7 @@ pub(crate) async fn load_page(
     size: i64,
 ) -> Result<Page, Response> {
     let requested = page_number(uri)?;
+    let size = page_size(uri, size)?;
     let total = count(client, count_sql, params).await?;
     let page = normalized_page(requested, total, size);
     Ok(Page {
@@ -1697,7 +1718,7 @@ async fn certificate_issues_data(
     client: &tokio_postgres::Client,
     uri: &str,
 ) -> Result<(Value, i64, i64, i64), Response> {
-    let size = 50i64;
+    let size = page_size(uri, 50)?;
     let requested = page_number(uri)?;
     let total = certificate_total(client).await?;
     let page = normalized_page(requested, total, size);
@@ -1747,7 +1768,7 @@ async fn available_ip_data(
             ));
         }
     }
-    let size = 20i64;
+    let size = page_size(uri, 20)?;
     let requested = page_number(uri)?;
     // The worker keeps available_ip_snapshot current (schema.sql builds it from
     // available_node_ip_pool plus network/DNS metadata). Reading it here keeps
@@ -1928,8 +1949,8 @@ async fn available_ip_data(
                        FROM latency_probe_results
                        WHERE probe_id=p.id AND ip=t.ip AND mode=p.mode
                          AND tcp_port=CASE WHEN p.mode='tcp' THEN p.tcp_port ELSE 0 END
-                         AND checked_at >= date_trunc('minute', now()) - interval '17 minutes'
-                       ORDER BY checked_at DESC, id DESC LIMIT 256
+                         AND checked_at >= date_trunc('minute', now()) - make_interval(secs => p.sample_window * 3)
+                       ORDER BY checked_at DESC, id DESC LIMIT 128
                      ) sample
                    ) recent ON true
                  ) x GROUP BY host(x.ip)

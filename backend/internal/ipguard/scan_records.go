@@ -14,7 +14,7 @@ import (
 
 // Records keep the shape of one round, not of the whole task: a patrol writes a
 // new row for every round so the list shows history instead of one moving job.
-const scanRecordLimit = 100
+const scanRecordLimit = 300
 const scanRecordResultRounds = 30
 
 // A round that stops writing heartbeats was killed together with the process.

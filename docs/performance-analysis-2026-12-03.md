@@ -210,3 +210,25 @@ seq 1 32 | xargs -P32 -I{} curl -s -o /dev/null -w "%{time_total}\n" \
 - 该机器 2 vCPU 上还跑着别人的 `node`（约 30% CPU）与 php 定时任务，load average 长期 10–15；本服务查询本身是 1–25 ms，剩余抖动来自宿主机 CPU 争抢，不是查询或锁。
 
 最终分位数（load 10.07 时采样）：单发 available-ips p50 **0.79 s** / min 0.50 s（含 123 KB 响应体）、单发证书问题 p50 **0.078 s** / max 0.29 s、16 并发 available-ips p50 2.2 s。此前同一机器上单发是 5.1 s、证书问题 12 s 不返回，16 并发 5.3–11.8 s。
+
+## 十一、过度限制清理（2026-12-03 第三轮）
+
+排查「写死的上限」时发现一批与业务无关、只是当年图省事留下的常量，逐项放开或改成可配置：
+
+| 位置 | 原值 | 现值 | 说明 |
+| --- | --- | --- | --- |
+| `pagination.go` / `rest.rs` | 页大小写死 20 / 50 | `?size=` 可选，20–200 夹取 | 超出 200 自动降到 200，非数字返回 422 |
+| `certificates.go` | 自己解析 page + 写 header（约 25 行） | 统一走 `listPage` | 与其它列表行为一致 |
+| `dns_policy.go` | 兜底 `min(limit, 3)` | `max(3, MaxIPs)` | 兜底不应低于配置 |
+| `network_metadata.go` | provider 截断 100 字符 | 200 字符 | 长注册名不再被切 |
+| `certificate_upgrade.go` | 证书复检并发 3 | 6 | 复检更快收敛 |
+| `asn_scans.go` | ASN 地区扫描并发 2 | `ASN_SCAN_MAX_ACTIVE`（默认 3，上限 16） | 可配置 |
+| `data_retention.go` | 死 IP 保留 1 天 | 3 天 | 避免误删刚失败的记录 |
+| `cf.go` | 已完成 CF 任务保留 5 条 | 50 条 | 历史可回溯 |
+| `bootstrap.go` | 启动重试 1 次 | 3 次 | 冷启动更稳 |
+| `scan_records.go` | 扫描记录 100 条 | 300 条 | 与每轮 30 轮结果匹配 |
+| `rest.rs` | 探针样本窗口 17 分钟 / LIMIT 256 | 随 `sample_window * 3` / LIMIT 128 | 不再写死，体积减半 |
+
+同时删除确认无调用方的死代码：`nextASNNeighborTarget`、`nextASNSeedTarget`、`scanIPsExcludingBlacklist`、`releaseScan`、`dueDailyFullScanCIDRs`、`keepIPsInCIDRs`、`updateDailyNetworkBackoff`、`nextDailyScanAt`、`usesDailyNetworkBackoff`。`resumeNodeSchedules`、`maintainNetworkMetadata` 保留待确认（生产未注册，疑似功能缺口）。
+
+上线版本：`5a1cbeeac0220b6d41f10100b6ddc880e339eb7a`。验收：`?size=100` 返回 100 条（0.085 s）、`?size=500` 夹到 200 条（0.124 s）、`?size=abc` 返回 422；证书问题 `?size=200` 0.153 s。

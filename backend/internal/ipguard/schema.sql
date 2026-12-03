@@ -305,6 +305,9 @@ INSERT INTO cf_ip_pool(ip,available,delay_ms,http_status,checked_at)
 ALTER TABLE networks ADD COLUMN IF NOT EXISTS asn varchar(12) NOT NULL DEFAULT '';
 ALTER TABLE networks ALTER COLUMN asn TYPE varchar(255);
 ALTER TABLE networks ADD COLUMN IF NOT EXISTS provider varchar(100) NOT NULL DEFAULT '';
+-- Holder names from some registries exceed 100 characters; the extra room keeps
+-- the provider label readable instead of silently truncated.
+ALTER TABLE networks ALTER COLUMN provider TYPE varchar(200);
 -- WHOIS allocation metadata is distinct from the operator and IP geolocation.
 ALTER TABLE networks ADD COLUMN IF NOT EXISTS registry_country varchar(2) NOT NULL DEFAULT '';
 ALTER TABLE networks ADD COLUMN IF NOT EXISTS registry_holder varchar(200) NOT NULL DEFAULT '';

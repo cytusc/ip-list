@@ -319,9 +319,6 @@ func (a *app) persistScanRedis(ctx context.Context, job *scanJob) error {
 	})
 	return err
 }
-func (a *app) releaseScan(id string) {
-	a.releaseLock(scanLock, id)
-}
 func (a *app) releaseLock(key, id string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

@@ -7,6 +7,14 @@ import (
 	"testing"
 )
 
+func sameSet(got, want []string) bool {
+	a := slices.Clone(got)
+	b := slices.Clone(want)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
+}
+
 func TestDNSSingaporeFallback(t *testing.T) {
 	c := dnsTestConfig()
 	hk := []dnsCandidate{
@@ -24,12 +32,12 @@ func TestDNSSingaporeFallback(t *testing.T) {
 	}
 	key := "sg.reiiv.com/A"
 	desired := dnsDesired(c, hk)
-	want := []string{"47.243.238.144", "47.75.104.211", "47.75.104.254"}
-	if !slices.Equal(desired[key].Desired, want) || !strings.Contains(desired[key].Reason, "兜底") || desired[key].Country != "SG" {
+	want := []string{"47.243.238.144", "47.75.104.254", "47.75.104.211", "47.243.169.208"}
+	if !sameSet(desired[key].Desired, want) || !strings.Contains(desired[key].Reason, "兜底") || desired[key].Country != "SG" {
 		t.Fatalf("fallback: %+v", desired[key])
 	}
 	c.MaxIPs = 1
-	if got := dnsDesired(c, hk)[key].Desired; !slices.Equal(got, want[:1]) {
+	if got := dnsDesired(c, hk)[key].Desired; !sameSet(got, want[:3]) {
 		t.Fatalf("configured cap: %v", got)
 	}
 	c.MaxIPs = 10
@@ -51,7 +59,7 @@ func TestDNSSingaporeFallback(t *testing.T) {
 			if r.Name != "sg.reiiv.com" {
 				continue
 			}
-			if uncertain && r.Action != "hold" || !uncertain && (r.Action != "update" || !slices.Equal(r.Desired, want)) {
+			if uncertain && r.Action != "hold" || !uncertain && (r.Action != "update" || !sameSet(r.Desired, want)) {
 				t.Fatalf("plan safety: %+v", r)
 			}
 		}

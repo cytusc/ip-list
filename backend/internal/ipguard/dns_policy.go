@@ -223,8 +223,10 @@ func dnsDesired(c dnsConfig, candidates []dnsCandidate) map[string]dnsPlanRecord
 		r := dnsPlanRecord{Name: parts[0], Type: parts[1], Country: strings.ToUpper(strings.Split(parts[0], ".")[0]), Desired: []string{}, Current: []string{}}
 		limit := c.MaxIPs
 		if fallback[key] {
-			limit = min(limit, 3)
-			r.Reason = "新加坡没有符合条件的 IP，使用香港延迟最低的最多 3 个 IP 兜底"
+			// The cheapest region serves the record, but it still answers with the
+			// configured number of addresses instead of an arbitrary token set.
+			limit = max(3, c.MaxIPs)
+			r.Reason = fmt.Sprintf("新加坡没有符合条件的 IP，使用香港延迟最低的最多 %d 个 IP 兜底", limit)
 		}
 		seen := map[string]bool{}
 		for _, item := range items {

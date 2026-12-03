@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"log"
 	"net/netip"
+	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -74,6 +76,20 @@ func (a *app) maintainASNRegionScans(ctx context.Context) {
 	}
 }
 
+// asnRegionScanLimit keeps the queue bounded by default while letting larger
+// hosts raise it without a rebuild.
+func asnRegionScanLimit() int {
+	raw := strings.TrimSpace(os.Getenv("ASN_SCAN_MAX_ACTIVE"))
+	if raw == "" {
+		return 3
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 1 {
+		return 3
+	}
+	return min(value, 16)
+}
+
 func (a *app) runASNRegionScanScheduler(ctx context.Context) {
 	if ctx.Err() != nil || a.db == nil || a.redis == nil {
 		return
@@ -82,7 +98,7 @@ func (a *app) runASNRegionScanScheduler(ctx context.Context) {
 		log.Printf("刷新 ASN 地区测试分片失败: %v", err)
 		return
 	}
-	const maxActive = 2
+	maxActive := asnRegionScanLimit()
 	active, err := a.countActiveASNRegionScans(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -419,56 +435,6 @@ func (a *app) markDuplicateASNRegionTargets(ctx context.Context, configHash stri
   AND r.status='completed' AND r.finished_at > now()-interval '24 hours'
   AND (n.last_scan_at IS NULL OR n.last_scan_at < r.finished_at)`, configHash)
 	return err
-}
-
-func (a *app) nextASNNeighborTarget(ctx context.Context, configHash string) (asnSeedTarget, bool, error) {
-	var target asnSeedTarget
-	err := a.db.QueryRow(ctx, `SELECT n.asn_id::text,a.asn_number,n.cidr::text,n.country
- FROM asn_region_scan_neighbor_targets n
- JOIN asns a ON a.id=n.asn_id
- WHERE n.config_hash=$1 AND n.country=ANY(a.region_countries)
-  AND NOT EXISTS(SELECT 1 FROM asn_region_scan_seed_targets s
-   WHERE s.config_hash=n.config_hash AND s.asn_id=n.asn_id AND s.cidr=n.cidr)
-  AND NOT EXISTS(SELECT 1 FROM node_scan_rounds r
-   WHERE r.cidrs[1]::cidr=n.cidr AND r.status IN ('queued','running','completed')
-    AND r.input->>'source'='asn_region'
-    AND r.updated_at > now()-interval '24 hours')
-  AND (n.last_scan_at IS NULL OR n.last_scan_at < now()-make_interval(hours=>$2))
- ORDER BY (SELECT count(*) FROM node_ip_pool p
-   WHERE p.protocol='grpc' AND p.config_hash=n.config_hash AND p.available AND p.ip <<= n.source_cidr) DESC,
-  n.last_scan_at NULLS FIRST,n.cidr
- LIMIT 1`, configHash, int(asnRegionNeighborRetry/time.Hour)).Scan(&target.asnID, &target.asnNumber, &target.cidr, &target.country)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return asnSeedTarget{}, false, nil
-	}
-	if err != nil {
-		return asnSeedTarget{}, false, err
-	}
-	return target, true, nil
-}
-
-func (a *app) nextASNSeedTarget(ctx context.Context, configHash string) (asnSeedTarget, bool, error) {
-	var target asnSeedTarget
-	err := a.db.QueryRow(ctx, `SELECT s.asn_id::text,a.asn_number,s.cidr::text,s.country
- FROM asn_region_scan_seed_targets s
- JOIN asns a ON a.id=s.asn_id
- WHERE s.config_hash=$1 AND s.country=ANY(a.region_countries)
-  AND NOT EXISTS(SELECT 1 FROM node_scan_rounds r
-   WHERE r.cidrs[1]::cidr=s.cidr AND r.status IN ('queued','running','completed')
-    AND r.input->>'source'='asn_region'
-    AND r.updated_at > now()-interval '24 hours')
-  AND (s.last_scan_at IS NULL OR s.last_scan_at < now()-make_interval(hours=>$2))
- ORDER BY (SELECT count(*) FROM node_ip_pool p
-   WHERE p.protocol='grpc' AND p.config_hash=s.config_hash AND p.available AND p.ip <<= s.cidr) DESC,
-  s.last_scan_at NULLS FIRST,s.cidr
- LIMIT 1`, configHash, int(asnRegionSeed24Retry/time.Hour)).Scan(&target.asnID, &target.asnNumber, &target.cidr, &target.country)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return asnSeedTarget{}, false, nil
-	}
-	if err != nil {
-		return asnSeedTarget{}, false, err
-	}
-	return target, true, nil
 }
 
 func (a *app) nextASNRegionChunk(ctx context.Context) (asnSeedTarget, bool, error) {

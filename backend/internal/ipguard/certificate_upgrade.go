@@ -8,6 +8,10 @@ import (
 	"time"
 )
 
+// Historical rechecks are individually cheap but there are tens of thousands of
+// them; a handful of workers drains the queue without starving the API.
+const certificateUpgradeWorkers = 6
+
 // Recheck historical successes once after upgrading. Until this finishes the
 // current pool view hides them, so unchecked records cannot bypass admission.
 // Normal scan timestamp/configuration guards also protect these writes.
@@ -45,7 +49,7 @@ func (a *app) revalidateLegacyCertificates(ctx context.Context) {
 	log.Printf("开始复检 %d 条历史可用 IP 的入口证书和代理连通性", len(targets))
 	work := make(chan candidate)
 	var workers sync.WaitGroup
-	for i := 0; i < min(3, len(targets)); i++ {
+	for i := 0; i < min(certificateUpgradeWorkers, len(targets)); i++ {
 		workers.Go(func() {
 			for target := range work {
 				if ctx.Err() != nil {
