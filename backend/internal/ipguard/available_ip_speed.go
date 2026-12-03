@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -11,15 +12,25 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sync"
 	"time"
 
 	C "github.com/metacubex/mihomo/constant"
 )
 
-const availableIPAutomaticSpeedTestBytes = 100_000_000
-const availableIPSpeedTestChunkBytes = 100_000_000
-const availableIPSpeedTestURL = "https://hkg.download.datapacket.com/100mb.bin"
-const availableIPSpeedSaveBatch = 10
+const (
+	availableIPAutomaticSpeedTestBytes = 32 << 20
+	availableIPSpeedTestURL            = "https://hkg.download.datapacket.com/100mb.bin"
+	// A second CDN gives slow or regionally routed exits a fair measurement
+	// instead of turning one bad route into "no successful download result".
+	availableIPSpeedTestFallbackURL = "https://speed.cloudflare.com/__down?bytes=33554432"
+	availableIPSpeedTestMinBytes    = 1 << 20
+	availableIPSpeedSaveBatch       = 20
+	availableIPSpeedTestWorkers     = 4
+	availableIPSpeedTestRoundLimit  = 200
+	availableIPSpeedMeasureWindow   = 10 * time.Second
+	availableIPSpeedTestTimeout     = 25 * time.Second
+)
 
 type availableIPSpeedResult struct {
 	Duration  int64   `json:"duration_ms"`
@@ -71,8 +82,8 @@ func (a *app) speedTestAvailableIP(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 503, "HK2-gRPC 节点配置无效", nil)
 		return
 	}
-	testCtx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
-	result, err := downloadSpeedIP(testCtx, template, ip, availableIPAutomaticSpeedTestBytes)
+	testCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	result, err := testAvailableIPSpeed(testCtx, template, ip)
 	cancel()
 	if saveErr := a.saveAvailableIPSpeedResult(r.Context(), ip, result, err == nil); saveErr != nil {
 		dbError(w, saveErr)
@@ -85,7 +96,22 @@ func (a *app) speedTestAvailableIP(w http.ResponseWriter, r *http.Request) {
 	respond(w, http.StatusOK, result)
 }
 
-func downloadSpeedIP(ctx context.Context, template map[string]any, ip netip.Addr, bytes int64) (availableIPSpeedResult, error) {
+// Prefer the primary CDN and only spend a second sample when the first path
+// is unusable or below the DNS threshold. The better live route wins, so a
+// single bad peering path no longer hides a usable exit.
+func testAvailableIPSpeed(ctx context.Context, template map[string]any, ip netip.Addr) (availableIPSpeedResult, error) {
+	result, err := downloadSpeedIP(ctx, template, ip, availableIPSpeedTestURL, availableIPAutomaticSpeedTestBytes)
+	if err == nil && result.SpeedMiBs >= dnsMinSpeedMiBs {
+		return result, nil
+	}
+	fallback, fallbackErr := downloadSpeedIP(ctx, template, ip, availableIPSpeedTestFallbackURL, availableIPAutomaticSpeedTestBytes)
+	if fallbackErr == nil && (err != nil || fallback.SpeedMiBs > result.SpeedMiBs) {
+		return fallback, nil
+	}
+	return result, err
+}
+
+func downloadSpeedIP(ctx context.Context, template map[string]any, ip netip.Addr, target string, bytes int64) (availableIPSpeedResult, error) {
 	proxy, err := newProbe(template, ip)
 	if err != nil {
 		return availableIPSpeedResult{}, err
@@ -94,7 +120,8 @@ func downloadSpeedIP(ctx context.Context, template map[string]any, ip netip.Addr
 	stopClose := context.AfterFunc(ctx, func() { _ = proxy.Close() })
 	defer stopClose()
 	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSClientConfig:    &tls.Config{MinVersion: tls.VersionTLS12},
+		DisableCompression: true,
 		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
 			metadata := &C.Metadata{NetWork: C.TCP}
 			if err := metadata.SetRemoteAddress(address); err != nil {
@@ -104,39 +131,82 @@ func downloadSpeedIP(ctx context.Context, template map[string]any, ip netip.Addr
 		},
 	}
 	defer transport.CloseIdleConnections()
-	target, err := url.Parse(availableIPSpeedTestURL)
+	return downloadThroughput(ctx, transport, target, bytes)
+}
+
+// A bounded sample makes one test cheap enough to cover the whole pool. Slow
+// exits still get a result from the bytes received before the window closes;
+// only addresses that cannot move 1 MiB in ten seconds are marked failed.
+func downloadThroughput(ctx context.Context, transport http.RoundTripper, target string, maxBytes int64) (availableIPSpeedResult, error) {
+	targetURL, err := url.Parse(target)
 	if err != nil {
 		return availableIPSpeedResult{}, err
 	}
-	started := time.Now()
+	if maxBytes <= 0 {
+		maxBytes = availableIPAutomaticSpeedTestBytes
+	}
+	measureCtx, cancel := context.WithTimeout(ctx, availableIPSpeedMeasureWindow)
+	defer cancel()
+	request, err := http.NewRequestWithContext(measureCtx, http.MethodGet, targetURL.String(), nil)
+	if err != nil {
+		return availableIPSpeedResult{}, err
+	}
+	request.Header.Set("Range", fmt.Sprintf("bytes=0-%d", maxBytes-1))
 	client := &http.Client{Transport: transport}
+	started := time.Now()
+	response, err := client.Do(request)
+	if err != nil {
+		return availableIPSpeedResult{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent {
+		return availableIPSpeedResult{}, fmt.Errorf("download server returned HTTP %d", response.StatusCode)
+	}
 	var downloaded int64
-	for downloaded < bytes {
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
-		if err != nil {
-			return availableIPSpeedResult{}, err
+	var firstByte time.Time
+	buffer := make([]byte, 32<<10)
+	for downloaded < maxBytes {
+		n, readErr := response.Body.Read(buffer)
+		if n > 0 {
+			if firstByte.IsZero() {
+				firstByte = time.Now()
+			}
+			downloaded += int64(n)
 		}
-		response, err := client.Do(request)
-		if err != nil {
-			return availableIPSpeedResult{}, err
+		if readErr == io.EOF {
+			break
 		}
-		if response.StatusCode != http.StatusOK {
-			_ = response.Body.Close()
-			return availableIPSpeedResult{}, fmt.Errorf("download server returned HTTP %d", response.StatusCode)
+		if readErr != nil {
+			if measureCtx.Err() != nil || errors.Is(readErr, context.DeadlineExceeded) {
+				break
+			}
+			return availableIPSpeedResult{}, readErr
 		}
-		chunk := min(availableIPSpeedTestChunkBytes, bytes-downloaded)
-		count, copyErr := io.CopyN(io.Discard, response.Body, chunk)
-		_ = response.Body.Close()
-		if copyErr != nil {
-			return availableIPSpeedResult{}, copyErr
-		}
-		downloaded += count
 	}
-	duration := time.Since(started)
-	if duration < time.Millisecond {
-		duration = time.Millisecond
+	total := time.Since(started)
+	if downloaded < availableIPSpeedTestMinBytes {
+		if measureCtx.Err() != nil {
+			return availableIPSpeedResult{}, fmt.Errorf("下载测速在 %s 内仅收到 %d 字节", availableIPSpeedMeasureWindow, downloaded)
+		}
+		return availableIPSpeedResult{}, fmt.Errorf("下载测速样本不足：%d 字节", downloaded)
 	}
-	return availableIPSpeedResult{Duration: duration.Milliseconds(), SpeedMiBs: float64(downloaded) / (1 << 20) / duration.Seconds()}, nil
+	transfer := total
+	if !firstByte.IsZero() {
+		transfer = time.Since(firstByte)
+	}
+	if transfer < 100*time.Millisecond {
+		transfer = total
+	}
+	if transfer < time.Millisecond {
+		transfer = time.Millisecond
+	}
+	if total < time.Millisecond {
+		total = time.Millisecond
+	}
+	return availableIPSpeedResult{
+		Duration:  total.Milliseconds(),
+		SpeedMiBs: float64(downloaded) / (1 << 20) / transfer.Seconds(),
+	}, nil
 }
 
 func (a *app) maintainAvailableIPSpeedTests(ctx context.Context) {
@@ -153,11 +223,16 @@ func (a *app) maintainAvailableIPSpeedTests(ctx context.Context) {
 }
 
 func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
-	rows, err := a.db.Query(ctx, `SELECT DISTINCT host(p.ip) FROM shared_node_ip_pool p
+	rows, err := a.db.Query(ctx, `SELECT host(p.ip) FROM shared_node_ip_pool p
  LEFT JOIN available_ip_speed_tests s ON s.ip=p.ip
  WHERE p.available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)
- AND (s.ip IS NULL OR s.checked_at <= now()-CASE WHEN s.success THEN interval '4 hours' ELSE interval '5 minutes' END)
- ORDER BY host(p.ip)`)
+ AND (s.ip IS NULL OR s.checked_at <= now()-CASE
+   WHEN NOT s.success THEN interval '5 minutes'
+   WHEN s.speed_mib_s < 5 THEN interval '15 minutes'
+   ELSE interval '4 hours' END)
+ GROUP BY p.ip,s.ip,s.checked_at,s.success,s.speed_mib_s
+ ORDER BY (s.ip IS NULL) DESC,s.checked_at NULLS FIRST,host(p.ip)
+ LIMIT $1`, availableIPSpeedTestRoundLimit)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("读取可用 IP 测速列表失败: %v", err)
@@ -204,6 +279,8 @@ func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
 	}
 	pending := make([]availableIPSpeedSample, 0, availableIPSpeedSaveBatch)
 	failedCount := 0
+	lowCount := 0
+	tested := 0
 	saveErrors := 0
 	flush := func() {
 		if len(pending) == 0 {
@@ -215,33 +292,46 @@ func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
 		pending = pending[:0]
 	}
 	defer flush()
-	for i, ip := range ips {
-		testCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		result, testErr := downloadSpeedIP(testCtx, template, ip, availableIPAutomaticSpeedTestBytes)
-		cancel()
-		if ctx.Err() != nil {
-			return
-		}
-		if testErr != nil {
+
+	jobs := make(chan netip.Addr, len(ips))
+	for _, ip := range ips {
+		jobs <- ip
+	}
+	close(jobs)
+	samples := make(chan availableIPSpeedSample, len(ips))
+	var wg sync.WaitGroup
+	for worker := 0; worker < availableIPSpeedTestWorkers; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ip := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				testCtx, cancel := context.WithTimeout(ctx, availableIPSpeedTestTimeout)
+				result, testErr := testAvailableIPSpeed(testCtx, template, ip)
+				cancel()
+				samples <- availableIPSpeedSample{IP: ip, Result: result, Success: testErr == nil}
+			}
+		}()
+	}
+	wg.Wait()
+	close(samples)
+	for sample := range samples {
+		tested++
+		if !sample.Success {
 			failedCount++
+		} else if sample.Result.SpeedMiBs < dnsMinSpeedMiBs {
+			lowCount++
 		}
-		pending = append(pending, availableIPSpeedSample{IP: ip, Result: result, Success: testErr == nil})
+		pending = append(pending, sample)
 		if len(pending) >= availableIPSpeedSaveBatch {
 			flush()
 		}
-		if i < len(ips)-1 {
-			timer := time.NewTimer(3 * time.Second)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		}
 	}
 	flush()
-	if failedCount > 0 || saveErrors > 0 {
-		log.Printf("IP 测速完成 tested=%d failed=%d save_errors=%d", len(ips), failedCount, saveErrors)
+	if failedCount > 0 || lowCount > 0 || saveErrors > 0 {
+		log.Printf("IP 测速完成 tested=%d failed=%d low=%d save_errors=%d", tested, failedCount, lowCount, saveErrors)
 	}
 }
 

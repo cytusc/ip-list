@@ -177,7 +177,15 @@ func (a *app) recheckWebsiteHealth(ctx context.Context) error {
 	if !c.WebsiteEnabled || c.WebsiteURL == "" {
 		return nil
 	}
-	rows, err := a.db.Query(ctx, `SELECT host(ip) FROM cf_ip_pool p WHERE available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip) ORDER BY ip`)
+	targetID, err := a.cfWebsiteTargetID(ctx, c.WebsiteURL)
+	if err != nil {
+		return err
+	}
+	poolSQL := "SELECT host(ip) FROM cf_ip_pool p WHERE available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)"
+	if targetID != "" {
+		poolSQL = `SELECT host(r.ip) FROM cf_results r WHERE r.target_id='` + targetID + `'::uuid AND r.available AND family(r.ip)=4`
+	}
+	rows, err := a.db.Query(ctx, poolSQL+` ORDER BY 1`)
 	if err != nil {
 		return err
 	}

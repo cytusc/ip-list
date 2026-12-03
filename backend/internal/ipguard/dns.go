@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -77,7 +78,7 @@ func (a *app) loadDNSConfig(ctx context.Context) (dnsConfig, error) {
 	// Upgrade legacy website policies using their existing scan target. The
 	// effective URL is returned to the UI and stored in subsequent reports.
 	if err == nil && c.WebsiteEnabled && c.WebsiteURL == "" {
-		err = a.db.QueryRow(ctx, "SELECT COALESCE((SELECT url FROM cf_targets ORDER BY created_at LIMIT 1),'')").Scan(&c.WebsiteURL)
+		err = a.db.QueryRow(ctx, "SELECT COALESCE((SELECT url FROM cf_targets ORDER BY last_checked_at DESC NULLS LAST,created_at DESC LIMIT 1),'')").Scan(&c.WebsiteURL)
 	}
 	return c, err
 }
@@ -167,6 +168,23 @@ func (a *app) listDNSItems(w http.ResponseWriter, r *http.Request) {
 	}
 	respond(w, 200, data)
 }
+func cfTargetName(raw string) string {
+	name := strings.TrimSpace(raw)
+	for _, prefix := range []string{"https://", "http://"} {
+		name = strings.TrimPrefix(name, prefix)
+	}
+	if cut := strings.IndexAny(name, "/?#"); cut >= 0 {
+		name = name[:cut]
+	}
+	if name == "" {
+		name = "website"
+	}
+	if runes := []rune(name); len(runes) > 100 {
+		name = string(runes[:100])
+	}
+	return name
+}
+
 func (a *app) saveDNS(w http.ResponseWriter, r *http.Request) {
 	var c dnsConfig
 	if !decode(w, r, &c) {
@@ -193,6 +211,12 @@ func (a *app) saveDNS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer dnsUnlock(conn)
+	if c.WebsiteEnabled {
+		if _, err = conn.Exec(r.Context(), `INSERT INTO cf_targets(name,url) VALUES($1,$2) ON CONFLICT(url) DO NOTHING`, cfTargetName(c.WebsiteURL), c.WebsiteURL); err != nil {
+			dbError(w, err)
+			return
+		}
+	}
 	raw, _ := json.Marshal(c)
 	_, err = conn.Exec(r.Context(), "UPDATE dns_settings SET config=$1,requested='',next_run_at=now()+make_interval(secs=>$2) WHERE id", string(raw), c.Interval)
 	if err != nil {
@@ -326,6 +350,17 @@ func (a *app) runDNSOnce(ctx context.Context) {
 	}
 }
 
+// A website URL without its own CF scan target has no per-domain evidence;
+// only then is the legacy shared pool used.
+func (a *app) cfWebsiteTargetID(ctx context.Context, websiteURL string) (string, error) {
+	if websiteURL == "" {
+		return "", nil
+	}
+	var id string
+	err := a.db.QueryRow(ctx, `SELECT COALESCE((SELECT id::text FROM cf_targets WHERE url=$1),'')`, websiteURL).Scan(&id)
+	return id, err
+}
+
 func (a *app) dnsCandidates(ctx context.Context, c dnsConfig) ([]dnsCandidate, bool, error) {
 	return a.dnsPoolCandidates(ctx, c, false)
 }
@@ -346,7 +381,18 @@ func (a *app) dnsPoolCandidates(ctx context.Context, c dnsConfig, website bool) 
  FROM nodes WHERE enabled AND share_uri ~ '^(vless|trojan)://'
  ) n WHERE p.protocol='grpc'`
 	if website {
-		poolSQL = "SELECT ip,''::text AS protocol,available FROM cf_ip_pool WHERE family(ip)=4"
+		// The url record must be published from the CF target that represents
+		// the configured business URL. Falling back to the shared pool keeps
+		// legacy installs working until their first save creates the target.
+		targetID, targetErr := a.cfWebsiteTargetID(ctx, c.WebsiteURL)
+		if targetErr != nil {
+			return nil, false, targetErr
+		}
+		if targetID != "" {
+			poolSQL = `SELECT r.ip,''::text AS protocol,r.available FROM cf_results r WHERE r.target_id='` + targetID + `'::uuid AND family(r.ip)=4`
+		} else {
+			poolSQL = "SELECT ip,''::text AS protocol,available FROM cf_ip_pool WHERE family(ip)=4"
+		}
 		c.Protocol = ""
 	}
 

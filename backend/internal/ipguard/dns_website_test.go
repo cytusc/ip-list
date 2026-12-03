@@ -6,6 +6,18 @@ import (
 	"testing"
 )
 
+func TestDNSValidateNormalizesWebsiteURL(t *testing.T) {
+	c := dnsTestConfig()
+	c.WebsiteEnabled = true
+	c.WebsiteURL = "https://Sub.Bycn.de"
+	if err := c.validate(); err != nil {
+		t.Fatal(err)
+	}
+	if c.WebsiteURL != "https://sub.bycn.de/" {
+		t.Fatalf("normalized website URL = %q", c.WebsiteURL)
+	}
+}
+
 func TestWebsiteDNSUsesSharedLatencySelection(t *testing.T) {
 	c := dnsTestConfig()
 	c.WebsiteEnabled = true

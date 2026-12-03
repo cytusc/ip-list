@@ -35,6 +35,12 @@ func (c *dnsConfig) validate() error {
 		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || len(c.WebsiteURL) > 2048 {
 			return fmt.Errorf("网站优选需填写实际业务的 HTTPS 检测地址，例如 https://api.example.com/，不含账号或片段")
 		}
+		u.Scheme = strings.ToLower(u.Scheme)
+		u.Host = strings.ToLower(u.Host)
+		if u.Path == "" {
+			u.Path = "/"
+		}
+		c.WebsiteURL = u.String()
 	}
 	c.Domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c.Domain), "."))
 	if len(c.Domain) > 253 || !regexp.MustCompile(`^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`).MatchString(c.Domain) {

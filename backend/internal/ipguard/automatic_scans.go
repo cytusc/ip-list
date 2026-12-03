@@ -255,7 +255,8 @@ func (a *app) automaticScanSample(ctx context.Context, protocol string) (scanInp
 		}
 		var id, name, url string
 		err := a.db.QueryRow(ctx, `SELECT id::text,name,url FROM cf_targets
-   ORDER BY (id::text=$1) DESC,last_checked_at DESC NULLS LAST,created_at,id LIMIT 1`, preferred).Scan(&id, &name, &url)
+   ORDER BY (url=(SELECT config->>'website_url' FROM dns_settings WHERE id)) DESC,
+            (id::text=$1) DESC,last_checked_at DESC NULLS LAST,created_at,id LIMIT 1`, preferred).Scan(&id, &name, &url)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return input, "", "", "", nil
 		}
