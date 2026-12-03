@@ -64,7 +64,7 @@ export function ConfigManager({
   const label = isNode ? "节点" : "网段";
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("all");
-  const {data,setData,setPage,refresh,loading,error}=usePagedList(kind,initial,{search,status});
+  const { setSize,data,setData,setPage,refresh,loading,error}=usePagedList(kind,initial,{search,status});
   const items=data.items;
   const [editor, setEditor] = useState<{ item: Node | Network | null } | null>(
     null,
@@ -399,7 +399,7 @@ export function ConfigManager({
             )}
           </div>
         )}
-        <ListPagination data={data} onPage={setPage} loading={loading}/>
+        <ListPagination data={data} onPage={setPage} onSize={setSize} loading={loading}/>
       </section>
       <p className="mt-5 flex items-start gap-2 text-xs leading-5 text-muted-foreground">
         <Info className="mt-0.5 size-3.5 shrink-0" />

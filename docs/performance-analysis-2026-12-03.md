@@ -217,7 +217,7 @@ seq 1 32 | xargs -P32 -I{} curl -s -o /dev/null -w "%{time_total}\n" \
 
 | 位置 | 原值 | 现值 | 说明 |
 | --- | --- | --- | --- |
-| `pagination.go` / `rest.rs` | 页大小写死 20 / 50 | `?size=` 可选，20–200 夹取 | 超出 200 自动降到 200，非数字返回 422 |
+| `pagination.go` / `rest.rs` | 页大小写死 20 / 50 | `?size=` 可选，20–200 夹取 | 超出 200 自动降到 200，非数字返回 422；前端分页条提供 20/50/100/200 下拉，切换后回到第 1 页 |
 | `certificates.go` | 自己解析 page + 写 header（约 25 行） | 统一走 `listPage` | 与其它列表行为一致 |
 | `dns_policy.go` | 兜底 `min(limit, 3)` | `max(3, MaxIPs)` | 兜底不应低于配置 |
 | `network_metadata.go` | provider 截断 100 字符 | 200 字符 | 长注册名不再被切 |

@@ -45,7 +45,7 @@ const blank: Config = {
 };
 
 export function LatencyProbeManager({ initial, tlsPin }: { initial: PageResult<LatencyProbe>; tlsPin: string }) {
-  const {data,setData,setPage,refresh,loading,error:statusError}=usePagedList("latency-probes",initial,{},10000);
+  const { setSize,data,setData,setPage,refresh,loading,error:statusError}=usePagedList("latency-probes",initial,{},10000);
   const items=data.items;
   function setItems(update:(items:LatencyProbe[])=>LatencyProbe[]) {setData(current=>({...current,items:update(current.items)}));refresh();}
   const [draft, setDraft] = useState(blank);
@@ -289,7 +289,7 @@ export function LatencyProbeManager({ initial, tlsPin }: { initial: PageResult<L
             </div></td>
           </tr>)}</tbody>
         </table></div> : <div className="rounded-xl border border-dashed bg-white p-8 text-center text-sm text-muted-foreground">还没有探针。创建后可获取一键部署命令。</div>}
-        <ListPagination data={data} onPage={setPage} loading={loading}/>
+        <ListPagination data={data} onPage={setPage} onSize={setSize} loading={loading}/>
       </section>
 
       <div className="rounded-lg border bg-slate-50 p-4 text-xs leading-5 text-muted-foreground">

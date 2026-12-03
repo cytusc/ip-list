@@ -166,7 +166,7 @@ export function NetworkSelector({
                 );
               })}
             </CommandList>
-            <ListPagination data={options.data} onPage={options.setPage} loading={options.loading}/>
+            <ListPagination data={options.data} onPage={options.setPage} onSize={options.setSize} loading={options.loading}/>
           </Command>
           <div className="flex shrink-0 items-center justify-between border-t px-3 py-2">
             <span role="status" className="text-xs text-muted-foreground">

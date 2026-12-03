@@ -14,7 +14,7 @@ import { Input } from "@/components/ui/input";
 
 export function BlacklistManager({ initialItems }: { initialItems: PageResult<BlacklistedIP> }) {
   const [search,setSearch]=useState("");
-  const {data,setData,setPage,refresh,loading,error}=usePagedList("blacklist",initialItems,{search});
+  const { setSize,data,setData,setPage,refresh,loading,error}=usePagedList("blacklist",initialItems,{search});
   const items=data.items;
   const [value, setValue] = useState("");
   const [pending, startTransition] = useTransition();
@@ -112,7 +112,7 @@ export function BlacklistManager({ initialItems }: { initialItems: PageResult<Bl
         ) : (
           <div className="px-5 py-12 text-center text-sm text-muted-foreground">{search ? "没有匹配的 IP" : "黑名单为空"}</div>
         )}
-        <ListPagination data={data} onPage={setPage} loading={loading}/>
+        <ListPagination data={data} onPage={setPage} onSize={setSize} loading={loading}/>
       </section>
     </div>
   );

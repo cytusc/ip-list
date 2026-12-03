@@ -20,11 +20,16 @@ export function usePagedList<T>(
   const [data, setData] = useState(initial);
   const pollInterval = typeof interval === "function" ? interval(data) : interval;
   const [page, setPage] = useState(initial.page);
+  const [size, setSizeState] = useState(initial.pageSize || 50);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [version, setVersion] = useState(0);
 
-  const query = new URLSearchParams({ ...filters, page: String(page) }).toString();
+  const query = new URLSearchParams({
+    ...filters,
+    page: String(page),
+    size: String(size),
+  }).toString();
   const latest = useRef(query);
   const isFirstMount = useRef(true);
   const prevSearch = useRef(filters.search ?? "");
@@ -37,6 +42,14 @@ export function usePagedList<T>(
   const handleSetPage = useCallback((nextPage: number) => {
     setLoading(true);
     setPage(nextPage);
+  }, []);
+
+  // Changing the page size renumbers the pages, so the first page is the only
+  // position that stays meaningful.
+  const handleSetSize = useCallback((nextSize: number) => {
+    setLoading(true);
+    setSizeState(nextSize);
+    setPage(1);
   }, []);
 
   useEffect(() => {
@@ -68,6 +81,11 @@ export function usePagedList<T>(
           retryDelay = RETRY_BASE_MS;
           clearTimeout(retry);
           setData(payload);
+          // The server clamps the size to its own range; follow its answer so
+          // the selector never disagrees with the rows on screen.
+          if (payload.pageSize && payload.pageSize !== size) {
+            setSizeState(payload.pageSize);
+          }
           setError("");
         }
       } catch (caught) {
@@ -135,7 +153,17 @@ export function usePagedList<T>(
       clearTimeout(poll);
       clearTimeout(retry);
     };
-  }, [kind, query, pollInterval, version, filters.search, initial.items]);
+  }, [kind, query, size, pollInterval, version, filters.search, initial.items]);
 
-  return { data, setData, page, setPage: handleSetPage, loading, error, refresh };
+  return {
+    data,
+    setData,
+    page,
+    setPage: handleSetPage,
+    size,
+    setSize: handleSetSize,
+    loading,
+    error,
+    refresh,
+  };
 }

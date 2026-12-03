@@ -68,7 +68,7 @@ export function AvailableIPList({
     setPage(1);
   }
   const SortIcon = direction === "asc" ? ArrowUp : ArrowDown;
-  const {data,setData,setPage,refresh:reload,loading:refreshing,error}=usePagedList("available-ips",initialItems,{search:search.trim(),node_dns_status:nodeDNS,url_dns_status:urlDNS,region,provider,sort,direction},10000);
+  const { setSize,data,setData,setPage,refresh:reload,loading:refreshing,error}=usePagedList("available-ips",initialItems,{search:search.trim(),node_dns_status:nodeDNS,url_dns_status:urlDNS,region,provider,sort,direction},10000);
   const items=data.items;
   const [locationVersion, setLocationVersion] = useState(0);
   const [copied, setCopied] = useState(false);
@@ -482,7 +482,7 @@ export function AvailableIPList({
           <span aria-live="polite">
             共 {data.total} 个 IP
           </span>
-          <ListPagination data={data} onPage={setPage} loading={refreshing}/>
+          <ListPagination data={data} onPage={setPage} onSize={setSize} loading={refreshing}/>
         </div>
       </div>
     </div>

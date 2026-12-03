@@ -420,7 +420,7 @@ export function ASNDetailView({ initial }: { initial: ASNDetail }) {
           </div>
         )}
         {prefixes.error && <p role="alert" className="py-4 text-sm text-destructive">{prefixes.error}</p>}
-        {!!detail.regions.length && <ListPagination data={prefixes.data} onPage={prefixes.setPage} loading={prefixes.loading} />}
+        {!!detail.regions.length && <ListPagination data={prefixes.data} onPage={prefixes.setPage} onSize={prefixes.setSize} loading={prefixes.loading} />}
       </section>
 
       <p className="mt-6 flex items-start gap-2 text-xs leading-5 text-muted-foreground">

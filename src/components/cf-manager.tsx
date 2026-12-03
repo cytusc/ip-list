@@ -98,7 +98,7 @@ export function CFTargetList({
   initial: PageResult<CFTarget>;
   networks: Network[];
 }) {
-  const {data,setPage,refresh,loading,error}=usePagedList("cf-targets",initial);
+  const { setSize,data,setPage,refresh,loading,error}=usePagedList("cf-targets",initial);
   const items=data.items;
   const { job } = useCFScan();
   const running = job?.status === "running";
@@ -143,7 +143,7 @@ export function CFTargetList({
           </p>
         </div>
       )}
-      <ListPagination data={data} onPage={setPage} loading={loading}/>
+      <ListPagination data={data} onPage={setPage} onSize={setSize} loading={loading}/>
     </div>
   );
 }
@@ -528,7 +528,7 @@ function ScanConfigForm({
                   {item.name} · {item.url}
                 </SelectItem>
               ))}
-              <ListPagination data={targetOptions.data} onPage={targetOptions.setPage} loading={targetOptions.loading}/>
+              <ListPagination data={targetOptions.data} onPage={targetOptions.setPage} onSize={targetOptions.setSize} loading={targetOptions.loading}/>
             </SelectContent>
           </Select>
           <p className="text-xs leading-5 text-muted-foreground">
@@ -617,7 +617,7 @@ function ScanConfigForm({
 export function CFDetailView({ initial }: { initial: CFDetail & PageResult<CFIP> }) {
   const router = useRouter();
   const [search,setSearch]=useState("");
-  const {data:detail,setPage,loading,error:loadError}=usePagedList("cf-detail",initial,{id:initial.target.id,search},15000);
+  const { setSize,data:detail,setPage,loading,error:loadError}=usePagedList("cf-detail",initial,{id:initial.target.id,search},15000);
   const [error,setError]=useState("");
   const id=initial.target.id;
   const [pending, start] = useTransition();
@@ -787,7 +787,7 @@ export function CFDetailView({ initial }: { initial: CFDetail & PageResult<CFIP>
                   ))}
               </TableBody>
             </Table>
-            <ListPagination data={detail} onPage={setPage} loading={loading}/>
+            <ListPagination data={detail} onPage={setPage} onSize={setSize} loading={loading}/>
           </>
         ) : (
           <div className="rounded-lg border border-dashed px-6 py-10 text-center text-sm text-muted-foreground">

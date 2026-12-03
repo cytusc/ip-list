@@ -56,7 +56,7 @@ type ASNPage = PageResult<ASNRecord> & {
 
 export function ASNManager({ initial }: { initial: PageResult<ASNRecord> }) {
   const [search, setSearch] = useState("");
-  const { data, setData, setPage, refresh, loading, error } = usePagedList<ASNRecord>(
+  const { setSize,data, setData, setPage, refresh, loading, error } = usePagedList<ASNRecord>(
     "asns",
     initial,
     { search },
@@ -382,7 +382,7 @@ export function ASNManager({ initial }: { initial: PageResult<ASNRecord> }) {
             )}
           </div>
         )}
-        <ListPagination data={data} onPage={setPage} loading={loading} />
+        <ListPagination data={data} onPage={setPage} onSize={setSize} loading={loading} />
       </section>
 
       <p className="mt-5 flex items-start gap-2 text-xs leading-5 text-muted-foreground">

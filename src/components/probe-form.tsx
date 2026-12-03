@@ -177,7 +177,7 @@ function ProbeForm({
                     nodeProtocol(node.share_uri)}
                 </SelectItem>
               ))}
-              <ListPagination data={nodeOptions.data} onPage={nodeOptions.setPage} loading={nodeOptions.loading}/>
+              <ListPagination data={nodeOptions.data} onPage={nodeOptions.setPage} onSize={nodeOptions.setSize} loading={nodeOptions.loading}/>
             </SelectContent>
           </Select>
           <p className="text-xs leading-5 text-muted-foreground">

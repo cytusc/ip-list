@@ -38,7 +38,7 @@ export type ScanDetail = PageResult<ScanResult> & { record: Omit<ScanRecord, "re
 
 export function ProbeDetail({ initial }: { initial: ScanDetail }) {
   const [filter, setFilter] = useState("all");
-  const {data,setPage,error,loading}=usePagedList("scan-detail",initial,{id:String(initial.record.id),filter},data=>(data as ScanDetail).record.status==="running" ? 2000 : 10000);
+  const { setSize,data,setPage,error,loading}=usePagedList("scan-detail",initial,{id:String(initial.record.id),filter},data=>(data as ScanDetail).record.status==="running" ? 2000 : 10000);
   const record=(data as ScanDetail).record;
   const [stopping,setStopping]=useState(false);
   const running=record.status==="running";
@@ -282,7 +282,7 @@ export function ProbeDetail({ initial }: { initial: ScanDetail }) {
                   ))}
               </TableBody>
             </Table>
-            <ListPagination data={data} onPage={setPage} loading={loading}/>
+            <ListPagination data={data} onPage={setPage} onSize={setSize} loading={loading}/>
           </>
         ) : (
           <p className="border-t p-10 text-center text-sm text-muted-foreground">

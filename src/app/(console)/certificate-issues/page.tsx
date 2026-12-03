@@ -9,7 +9,7 @@ import type { CertificateIssue } from "@/lib/types";
 const initial = emptyPage<CertificateIssue>();
 
 export default function CertificateIssuesPage() {
-  const { data, setPage, loading, error } = usePagedList(
+  const { data, setPage, setSize, loading, error } = usePagedList(
     "certificate-issues",
     initial,
   );
@@ -44,6 +44,23 @@ export default function CertificateIssuesPage() {
           {Math.min(data.page * data.pageSize, data.total)} 条
         </p>
         <div className="flex items-center gap-2">
+          <label className="flex items-center gap-1.5 text-sm text-muted-foreground">
+            每页
+            <select
+              aria-label="每页条数"
+              value={data.pageSize}
+              disabled={loading}
+              onChange={(event) => setSize(Number(event.target.value))}
+              className="rounded-lg border bg-white px-2 py-1.5 text-sm disabled:opacity-50"
+            >
+              {[20, 50, 100, 200].map((size) => (
+                <option key={size} value={size}>
+                  {size}
+                </option>
+              ))}
+            </select>
+            条
+          </label>
           <button
             type="button"
             disabled={data.page <= 1}

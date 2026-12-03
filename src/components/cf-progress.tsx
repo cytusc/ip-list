@@ -234,7 +234,7 @@ export function CFProgressView({
 
 function PoolTable({ pool }: { pool: PageResult<CFIP> }) {
   const [search, setSearch] = useState("");
-  const {data,setPage,loading,error}=usePagedList("cf-pool",pool,{search},10000);
+  const { setSize,data,setPage,loading,error}=usePagedList("cf-pool",pool,{search},10000);
   const items=data.items;
   async function copy(text: string) {
     try {
@@ -334,7 +334,7 @@ function PoolTable({ pool }: { pool: PageResult<CFIP> }) {
               ))}
             </TableBody>
           </Table>
-          <ListPagination data={data} onPage={setPage} loading={loading}/>
+          <ListPagination data={data} onPage={setPage} onSize={setSize} loading={loading}/>
         </>
       ) : (
         <p className="py-10 text-center text-sm text-muted-foreground">

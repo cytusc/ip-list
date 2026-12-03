@@ -56,7 +56,7 @@ export function ProbeList({
   initial: ScanRecordList & PageResult<ScanRecord>;
 }) {
   const [protocol,setProtocol]=useState("");
-  const {data,setPage,refresh,loading,error}=usePagedList("scan-records",initial,{protocol},data=>(data as typeof initial).active ? 2000 : 10000);
+  const { setSize,data,setPage,refresh,loading,error}=usePagedList("scan-records",initial,{protocol},data=>(data as typeof initial).active ? 2000 : 10000);
   const [stopping,setStopping]=useState(false);
   const active=(data as typeof initial).active;
   const scanNetworks = (data as typeof initial).networks ?? [];
@@ -173,7 +173,7 @@ export function ProbeList({
             active={active}
             onRetried={() => refresh()}
           />
-          <ListPagination data={data} onPage={setPage} loading={loading}/>
+          <ListPagination data={data} onPage={setPage} onSize={setSize} loading={loading}/>
         </>
       ) : (
         <div className="rounded-xl border border-dashed bg-white/60 px-6 py-14 text-center">
