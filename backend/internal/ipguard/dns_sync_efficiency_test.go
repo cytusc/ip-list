@@ -28,10 +28,6 @@ func dnsEfficiencyApp(t *testing.T) *app {
  INSERT INTO node_ip_pool(protocol,ip,available,delay_ms,checked_at,config_hash,certificate)
  SELECT 'grpc',ip::inet,true,20,now(),md5('vless://test@sample.invalid:443?type=grpc&security=tls'),' {"status":"passed"}'::jsonb
  FROM unnest(ARRAY['1.1.1.1','8.8.8.8']) ip;
- INSERT INTO latency_probes(name,token_hash,last_seen,heartbeat_at) VALUES('probe','probe',now(),now());
- INSERT INTO latency_probe_results(probe_id,ip,success,delay_ms,checked_at)
- SELECT id,ip::inet,true,20,now()-make_interval(secs=>age) FROM latency_probes
- CROSS JOIN unnest(ARRAY['1.1.1.1','8.8.8.8']) ip CROSS JOIN generate_series(1,121,20) age;
  INSERT INTO ip_location_overrides(ip,country) VALUES('1.1.1.1','US'),('8.8.8.8','DE');
  INSERT INTO available_ip_speed_tests(ip,duration_ms,speed_mib_s,checked_at,success)
  SELECT ip::inet,1000,20,now(),true FROM unnest(ARRAY['1.1.1.1','8.8.8.8']) ip;`)
@@ -63,18 +59,66 @@ func TestDNSPoolsShareProbeReads(t *testing.T) {
 	c.WebsiteEnabled, c.WebsiteURL = true, "https://site.example/"
 	c.Protocol = "vless/grpc"
 	items, uncertain, err := a.dnsCandidates(ctx, c)
-	if err != nil || uncertain || len(items) != 3 || counter.samples != 2 {
+	if err != nil || uncertain || len(items) != 3 || counter.samples != 0 {
 		t.Fatalf("items=%+v uncertain=%v reads=%d err=%v", items, uncertain, counter.samples, err)
 	}
 	for _, item := range items {
 		if item.State != "healthy" || item.Delay != 20 {
 			t.Fatalf("shared sample changed health: %+v", item)
 		}
+		if item.Pool == "cf" && (item.HTTPSState != "healthy" || item.HTTPSURL != c.WebsiteURL) {
+			t.Fatalf("website scan evidence not reused: %+v", item)
+		}
 	}
 	c.Protocol = "trojan/ws"
 	items, _, err = a.dnsCandidates(ctx, c)
 	if err != nil || len(items) != 1 || items[0].Pool != "cf" {
 		t.Fatalf("node protocol filter affected website: %+v err=%v", items, err)
+	}
+	if _, err := a.db.Exec(ctx, "UPDATE cf_results SET delay_ms=0"); err != nil {
+		t.Fatal(err)
+	}
+	items, _, err = a.dnsCandidates(ctx, c)
+	if err != nil || len(items) != 1 || items[0].State != "pending" {
+		t.Fatalf("missing URL latency accepted: %+v err=%v", items, err)
+	}
+}
+
+func TestDNSChangedRecordsShareCloudSnapshot(t *testing.T) {
+	a := dnsEfficiencyApp(t)
+	fake := &dnsFakeProvider{}
+	reads := 0
+	fake.onRecords = func() { reads++ }
+	report := dnsReport{Mode: "sync"}
+	if err := a.executeDNS(context.Background(), dnsTestConfig(), &report, fake); err != nil {
+		t.Fatal(err)
+	}
+	if reads != 2 || len(fake.writes) != 2 {
+		t.Fatalf("reads=%d writes=%+v", reads, fake.writes)
+	}
+}
+
+func TestDNSWebsiteSyncReusesScan(t *testing.T) {
+	a := dnsEfficiencyApp(t)
+	ctx := context.Background()
+	if _, err := a.db.Exec(ctx, `
+ INSERT INTO cf_targets(name,url) VALUES('site','https://status.icu.im/');
+ INSERT INTO cf_results(target_id,ip,available,delay_ms,http_status,checked_at)
+ SELECT id,ip::inet,true,delay,200,now() FROM cf_targets
+ CROSS JOIN (VALUES('1.1.1.1',20),('8.8.8.8',40)) s(ip,delay);
+ UPDATE ip_location_overrides SET country='HK';
+ UPDATE available_ip_speed_tests SET success=false;`); err != nil {
+		t.Fatal(err)
+	}
+	c := dnsTestConfig()
+	c.WebsiteEnabled, c.WebsiteURL = true, "https://status.icu.im/"
+	fake := &dnsFakeProvider{}
+	report := dnsReport{Mode: "sync"}
+	if err := a.executeDNS(ctx, c, &report, fake); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.writes) != 1 || fake.writes[0].Name != "url.reiiv.com" || !sameSet(fake.writes[0].Desired, []string{"1.1.1.1"}) {
+		t.Fatalf("website sync did not use URL scan delay: %+v", report)
 	}
 }
 

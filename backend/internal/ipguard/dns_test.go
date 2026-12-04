@@ -7,13 +7,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func dnsTestConfig() dnsConfig {
@@ -57,7 +54,7 @@ func TestDNSInterruption(t *testing.T) {
 		contain string
 	}{
 		{"service stop", fmt.Errorf("DNS 发布前节点复查失败: %w", context.Canceled), true, "服务重启"},
-		{"run deadline", context.DeadlineExceeded, true, "4 分钟"},
+		{"run deadline", context.DeadlineExceeded, true, "1 分钟"},
 		{"real failure", errors.New("查询华为云解析失败"), false, ""},
 		{"validation failure", errors.New("请输入有效的托管域名"), false, ""},
 	} {
@@ -286,24 +283,11 @@ func (f *dnsFakeProvider) Apply(_ context.Context, _ string, r dnsPlanRecord, _ 
 }
 
 func TestDNSIntegration(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("requires TEST_DATABASE_URL")
-	}
+	a := paginationApp(t)
 	ctx := context.Background()
-	db, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	if !strings.HasSuffix(db.Config().ConnConfig.Database, "_test") {
-		t.Fatal("requires test database")
-	}
-	if _, err = db.Exec(ctx, schema); err != nil {
-		t.Fatal(err)
-	}
+	db := a.db
 	protocol := "dns/test"
-	_, err = db.Exec(ctx, `INSERT INTO node_ip_pool(protocol,ip,available,delay_ms,checked_at) VALUES
+	_, err := db.Exec(ctx, `INSERT INTO node_ip_pool(protocol,ip,available,delay_ms,checked_at) VALUES
  ('dns/test','191.222.220.126',true,39,now()),('dns/test','103.135.251.114',true,39,now()),('dns/test','8.8.8.8',true,39,now());
  INSERT INTO dns_ip_locations(ip,country,policy_version) VALUES('191.222.220.126','HK',3),('8.8.8.8','US',3) ON CONFLICT(ip) DO UPDATE SET country=excluded.country,policy_version=excluded.policy_version,checked_at=now()`)
 	if err != nil {
@@ -330,7 +314,6 @@ func TestDNSIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &app{db: db}
 	execute := a.executeDNS
 	c := dnsTestConfig()
 	c.Protocol = "vless/grpc"
@@ -344,7 +327,7 @@ func TestDNSIntegration(t *testing.T) {
 		t.Fatal(report)
 	}
 	for _, ip := range report.Candidates {
-		if ip.IP == "103.135.251.114" && ip.State != "failed" {
+		if ip.IP == "103.135.251.114" && ip.State != "pending" {
 			t.Fatal(ip)
 		}
 	}
@@ -355,13 +338,13 @@ func TestDNSIntegration(t *testing.T) {
 	if len(fake.writes) != 3 || !report.Records[0].Applied {
 		t.Fatal(report)
 	}
-	// A live heartbeat with a broken probe network must not remove IPs.
+	// DNS reuses connectivity results regardless of probe network state.
 	if _, err = db.Exec(ctx, "UPDATE latency_probe_results SET success=false WHERE probe_id=$1", probe); err != nil {
 		t.Fatal(err)
 	}
 	fake.writes = nil
-	if err = execute(ctx, c, &report, fake); err != nil || len(fake.writes) != 0 || !slices.Contains(report.Records[0].Desired, "103.135.251.114") {
-		t.Fatalf("network outage removed record: %+v, %v", report, err)
+	if err = execute(ctx, c, &report, fake); err != nil || len(fake.writes) != 3 || slices.Contains(report.Records[0].Desired, "103.135.251.114") {
+		t.Fatalf("probe outage changed connectivity selection: %+v, %v", report, err)
 	}
 	if _, err = db.Exec(ctx, "UPDATE latency_probe_results SET success=true WHERE probe_id=$1 AND ip='191.222.220.126'", probe); err != nil {
 		t.Fatal(err)
@@ -385,18 +368,19 @@ func TestDNSIntegration(t *testing.T) {
 			}
 		}
 	}
-	// The probe can disconnect during cloud reads or geolocation work.
+	// A disconnected probe does not block publication of scanned IPs.
 	if _, err = db.Exec(ctx, "UPDATE latency_probes SET last_seen=now() WHERE id=$1", probe); err != nil {
 		t.Fatal(err)
 	}
-	if err = execute(ctx, c, &report, fake); err != nil || len(fake.writes) != 0 || report.Warning != dnsMonitorUnavailable {
+	if err = execute(ctx, c, &report, fake); err != nil || len(fake.writes) != 3 || report.Warning != "" {
 		t.Fatalf("probe disconnected during sync: %+v, %v", report, err)
 	}
 	fake.onRecords = nil
+	fake.writes = nil
 	if err = execute(ctx, c, &report, fake); err != nil {
 		t.Fatal(err)
 	}
-	if len(fake.writes) != 0 || report.Records[0].Action != "hold" {
+	if len(fake.writes) != 3 || report.Records[0].Action != "update" {
 		t.Fatal(report)
 	}
 	// Auth is covered by the protected router; exercise settings/queue SQL here.

@@ -15,9 +15,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import type { DNSConfig, DNSStatus, DNSReport, DNSRecord } from "@/lib/dns";
-import type { LatencyProbe } from "@/lib/types";
 import { protocolLabels } from "@/lib/protocol";
-import { useListOptions } from "@/components/use-list-options";
 import { ListPagination } from "@/components/list-pagination";
 import { usePagedList } from "@/components/use-paged-list";
 import type { PageResult } from "@/lib/pagination";
@@ -25,7 +23,7 @@ import type { PageResult } from "@/lib/pagination";
 const emptyList:PageResult<never>={items:[],page:1,pageSize:50,total:0};
 
 const actionNames: Record<string, string> = { create: "新增", update: "更新", delete: "移除", hold: "保留", unchanged: "一致" };
-const stateNames: Record<string, string> = { healthy: "符合条件", failed: "不可用", unknown: "待确认", pending: "超过延迟门槛" };
+const stateNames: Record<string, string> = { healthy: "符合条件", failed: "不可用", unknown: "待确认", pending: "未达筛选条件" };
 const timeText = (value?: string) => value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
 function countryName(code: string) {
   try { return new Intl.DisplayNames(["zh-CN"], { type: "region" }).of(code) || code; }
@@ -46,10 +44,6 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
   const records=usePagedList<DNSRecord>("dns-records",emptyList,{},5000);
   const history=usePagedList<DNSStatus["history"][number]>("dns-history",emptyList,{},10000);
   const [tab, setTab] = useState("records");
-  const probeOptions=useListOptions<LatencyProbe>("latency-probes",config.probe_id ? [config.probe_id] : []);
-  const probes=[...probeOptions.data.items];
-  const selectedProbe=probeOptions.items.find(p=>p.id===config.probe_id);
-  if(selectedProbe && !probes.some(p=>p.id===selectedProbe.id))probes.push(selectedProbe);
   const [pending, startTransition] = useTransition();
   const [pollError, setPollError] = useState("");
   const busy = status.running || !!status.requested;
@@ -95,7 +89,7 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
           <div className="hidden size-12 shrink-0 items-center justify-center rounded-2xl border border-blue-100 bg-white text-blue-600 shadow-sm sm:flex"><Globe className="size-6" /></div>
           <div><div className="mb-2 flex flex-wrap items-center gap-2"><span className="text-[11px] font-semibold tracking-widest text-blue-700">DNS CONTROL</span><Badge variant="outline" className={cn("gap-1 border-0 text-[11px]", status.credentials_ready ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800")}><ShieldCheck className="size-3" />{status.credentials_ready ? `${dnsProviderLabel(status.config.provider)} 凭据已配置` : `待配置 ${dnsProviderLabel(status.config.provider)}`}</Badge></div>
             <h1 className="text-2xl font-semibold tracking-tight">域名解析</h1>
-            <p className="mt-2 max-w-xl text-sm leading-6 text-muted-foreground">将探针验证可用的 IP 按地区发布，让每一次解析变化都清晰可见。</p>
+            <p className="mt-2 max-w-xl text-sm leading-6 text-muted-foreground">复用连通性检测结果，筛选符合延迟与网速要求的 IP，按地区同步解析。</p>
           </div>
         </div>
         <div className="flex gap-2 self-center"><Button variant="outline" className="bg-white" disabled={pending || busy || dirty || !status.credentials_ready} onClick={() => run("preview")}><Search />预览变化</Button><Button disabled={pending || busy || dirty || !status.credentials_ready} onClick={() => run("sync")}><RefreshCw className={cn(busy && "animate-spin motion-reduce:animate-none")} />立即同步</Button></div>
@@ -109,7 +103,7 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
     </section>
     {!status.credentials_ready && <div className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm leading-6 text-amber-900">请先在服务器配置 {dnsProviderLabel(status.config.provider)} 凭据，完成连接后即可预览和同步。</div>}
     <div aria-live="polite" className="space-y-2 text-sm">
-      {busy && <p className="flex items-center gap-2 rounded-xl border border-blue-100 bg-blue-50 px-4 py-3 text-blue-800"><Loader2 className="size-4 animate-spin motion-reduce:animate-none" />{status.running ? "正在检查探针与云端解析…" : "任务已排队…"}</p>}
+      {busy && <p className="flex items-center gap-2 rounded-xl border border-blue-100 bg-blue-50 px-4 py-3 text-blue-800"><Loader2 className="size-4 animate-spin motion-reduce:animate-none" />{status.running ? "正在筛选可用 IP 并核对云端解析…" : "任务已排队…"}</p>}
       {dirty && <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-amber-900"><span>策略有未保存的修改，保存后可预览或同步。</span><Button variant="ghost" size="sm" onClick={() => setTab("policy")}>查看策略<ArrowRight className="size-3.5" /></Button></div>}
       {pollError && <p role="alert" className="text-destructive">{pollError}</p>}
       {reportOutdated && <p className="text-amber-700">这是旧策略的结果，请重新预览当前策略。</p>}
@@ -159,18 +153,8 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
         <div className="space-y-2"><Label htmlFor="dns-domain">托管域名</Label><Input id="dns-domain" value={config.domain} required placeholder="9929.kdns.fr" onChange={e => update("domain", e.target.value)} /></div>
         {([
           ["interval_seconds", "更新间隔（秒）", 60, 86400], ["ttl", "TTL（秒）", 60, 86400],
-          ["max_ips", "每个地区每种记录最多 IP 数", 1, 50], ["min_success_percent", "最低采样成功率（%）", 1, 100], ["window_minutes", "探针观察窗口（分钟）", 2, 60],
+          ["max_ips", "每个地区每种记录最多 IP 数", 1, 50],
         ] as const).map(([key, label, min, max]) => <div key={key} className="space-y-2"><Label htmlFor={`dns-${key}`}>{label}</Label><Input id={`dns-${key}`} type="number" required min={min} max={max} value={config[key]} onChange={e => update(key, Number(e.target.value))} /></div>)}
-        <div className="space-y-2"><Label htmlFor="dns-probe">依据探针</Label>
-          <Select value={config.probe_id || "any"} onValueChange={v => update("probe_id", v === "any" ? "" : v)} disabled={pending || busy}>
-            <SelectTrigger id="dns-probe"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="any">任一在线探针验证通过</SelectItem>
-              <Input aria-label="搜索探针" placeholder="搜索探针名称" value={probeOptions.search} onChange={e=>probeOptions.setSearch(e.target.value)} onKeyDown={e=>e.stopPropagation()}/>
-              {probes.map(p => <SelectItem key={p.id} value={p.id} disabled={!p.enabled}>{p.name}{!p.enabled ? "（停用）" : !p.online ? "（离线）" : ""}</SelectItem>)}
-              {probeOptions.error && <p role="alert" className="text-sm text-destructive">{probeOptions.error}</p>}
-              <ListPagination data={probeOptions.data} onPage={probeOptions.setPage} onSize={probeOptions.setSize} loading={probeOptions.loading}/>
-            </SelectContent>
-          </Select>
-        </div>
         <div className="space-y-2"><Label htmlFor="dns-protocol">可用 IP 协议池</Label>
           <Select value={config.protocol || "any"} onValueChange={v => update("protocol", v === "any" ? "" : v)} disabled={pending || busy}>
             <SelectTrigger id="dns-protocol"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="any">任一协议可用</SelectItem>
@@ -180,12 +164,12 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
         </div>
       </fieldset>
       <fieldset disabled={pending || busy} className="space-y-4 rounded-lg border bg-slate-50/50 p-4">
-        <div className="flex items-center justify-between gap-4"><div><Label htmlFor="dns-website-enabled">SaaS 网站优选</Label><p className="mt-1 text-xs text-muted-foreground">向 url.{config.domain || "托管域名"} 发布通过 HTTPS 和稳定性验证的 IP。</p></div><Switch id="dns-website-enabled" checked={!!config.website_enabled} onCheckedChange={v => update("website_enabled", v)} /></div>
-        {config.website_enabled && <div className="space-y-2"><Label htmlFor="dns-website-url">实际业务 HTTPS 检测地址</Label><Input id="dns-website-url" type="url" required value={config.website_url || ""} placeholder="https://api.example.com/" onChange={e => update("website_url", e.target.value)} /><p className="text-xs leading-5 text-muted-foreground">填写 SaaS 已绑定的业务域名及可访问路径。每轮同步保留该域名的 Host/SNI，指定 IP 验证证书与 HTTP 200–399 响应，不跟随重定向。HTTP 80 端口不在此策略的保障范围内。</p></div>}
-        <p className="text-xs leading-5 text-muted-foreground">HTTPS 连续两次失败且存在健康对照 IP 时移出；短暂失败或所有地址同时检测失败时保留已有解析、暂停新增。</p>
+        <div className="flex items-center justify-between gap-4"><div><Label htmlFor="dns-website-enabled">SaaS 网站优选</Label><p className="mt-1 text-xs text-muted-foreground">向 url.{config.domain || "托管域名"} 发布符合地区与延迟要求的 HTTPS 可用 IP。</p></div><Switch id="dns-website-enabled" checked={!!config.website_enabled} onCheckedChange={v => update("website_enabled", v)} /></div>
+        {config.website_enabled && <div className="space-y-2"><Label htmlFor="dns-website-url">实际业务 HTTPS 检测地址</Label><Input id="dns-website-url" type="url" required value={config.website_url || ""} placeholder="https://status.icu.im/" onChange={e => update("website_url", e.target.value)} /><p className="text-xs leading-5 text-muted-foreground">复用该地址的 CF HTTPS 扫描结果，保留业务域名的 Host/SNI 并验证证书及 HTTP 200–399 响应。同步时不重复检测；更换地址后需先完成该地址的扫描。</p></div>}
+        <p className="text-xs leading-5 text-muted-foreground">仅使用香港、日本、新加坡的 IP，按扫描延迟筛选；没有合格替代 IP 时保留已有解析。</p>
       </fieldset>
-      <p className="text-xs leading-6 text-muted-foreground">仅发布当前可用池中未屏蔽、通过证书检查的 IP。用成功采样的延迟按 P95 去除峰值后计算平均值，每个国家或地区独立以本地区最快 IP 的平均值为基准：亚太允许本地区基准 +10 ms，其他地区允许本地区基准 +20 ms。例如香港最低 38 ms，则香港选取 ≤48 ms；美国最低 140 ms，则美国选取 ≤160 ms。代理池与 CF 池分别筛选。观察窗口成功率必须达到策略门槛，失败样本不参与延迟计算但计入成功率。连续失败满 5 分钟且探针有健康对照时移出。节点发布前使用 Mihomo 复查已导入的 TLS WS、gRPC、XHTTP、HTTPUpgrade 节点。节点和网站入口均需连续通过 3 轮、每轮间隔至少 5 分钟、覆盖至少 10 分钟才可新增或恢复；存在健康对照时，入口复查持续待确认超过 30 分钟会移出。</p>
-      <p className="text-xs leading-6 text-muted-foreground">接管对应国家或地区的「全网默认」A / AAAA 记录，保留其他线路和其他子域名。已接管记录没有合格 IP 时会移除；单个 IP 采样或定位待确认时，仅保留它的已有解析，不阻止其他地址更新。指定依据探针后，仅使用该探针的数据；该探针离线或缺少新鲜采样时，暂停全部 DNS 同步，包括网站解析，保留当前解析。关闭定时同步会保留当前解析。</p>
+      <p className="text-xs leading-6 text-muted-foreground">普通地区子域名复用已通过证书验证的连通性结果，要求最近一次下载测速成功且不低于 5 MiB/s。各地区按扫描延迟筛选：亚太允许本地区最低延迟 +10 ms，其他地区 +20 ms。节点池与 CF 池分别筛选，同步不等待探针采样、重复连通性检测或恢复观察。</p>
+      <p className="text-xs leading-6 text-muted-foreground">接管对应国家或地区的默认解析，保留其他线路和其他子域名。没有合格替代 IP 时保留已有解析。关闭定时同步会保留当前解析。</p>
       <div className="flex flex-wrap items-center justify-between gap-3"><span className="text-xs text-muted-foreground">{dirty ? "配置有修改，请先保存再预览或同步。" : config.enabled ? `下次同步：${timeText(status.next_run_at)}` : "定时同步已关闭，可手动预览或同步。"}</span>
         <Button type="submit" disabled={pending || busy || !dirty}>{pending && <Loader2 className="animate-spin" />}保存策略</Button>
       </div>

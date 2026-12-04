@@ -139,6 +139,24 @@ func TestCFProbePinnedTLS(t *testing.T) {
 	}
 }
 
+func TestCFLatencyPersistence(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	var targetID string
+	if err := a.db.QueryRow(ctx, "INSERT INTO cf_targets(name,url) VALUES('site','https://site.example/') RETURNING id::text").Scan(&targetID); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	job := scanJob{TargetID: targetID, StartedAt: now, FinishedAt: &now, Status: "completed", Results: []scanResult{{IP: "192.0.2.1", Status: "success", Delay: 20, HTTPStatus: 200}}}
+	if err := a.saveScanResults(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	var sharedDelay, targetDelay int
+	if err := a.db.QueryRow(ctx, `SELECT p.delay_ms,r.delay_ms FROM cf_ip_pool p JOIN cf_results r USING(ip) WHERE r.target_id=$1`, targetID).Scan(&sharedDelay, &targetDelay); err != nil || sharedDelay != 20 || targetDelay != 20 {
+		t.Fatalf("shared=%d target=%d err=%v", sharedDelay, targetDelay, err)
+	}
+}
+
 func TestCFPersistence(t *testing.T) {
 	raw := os.Getenv("TEST_DATABASE_URL")
 	if raw == "" {

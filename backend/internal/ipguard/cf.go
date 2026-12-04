@@ -157,8 +157,8 @@ func (a *app) saveScanResults(ctx context.Context, j scanJob) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	_, err = tx.Exec(ctx, `INSERT INTO cf_ip_pool(ip,available,delay_ms,http_status,checked_at)
- SELECT r.ip::inet,r.status='success',0,COALESCE(r.http_status,0),$2
- FROM jsonb_to_recordset($1::jsonb) r(ip text,status text,http_status integer)
+ SELECT r.ip::inet,r.status='success',COALESCE(r.delay_ms,0),COALESCE(r.http_status,0),$2
+ FROM jsonb_to_recordset($1::jsonb) r(ip text,status text,delay_ms integer,http_status integer)
  ON CONFLICT(ip) DO UPDATE SET available=excluded.available,delay_ms=excluded.delay_ms,http_status=excluded.http_status,checked_at=excluded.checked_at
  WHERE cf_ip_pool.checked_at<=excluded.checked_at`, string(data), j.FinishedAt)
 	if err != nil {
@@ -167,8 +167,8 @@ func (a *app) saveScanResults(ctx context.Context, j scanJob) error {
 	// The same round is also recorded per domain, so a domain page can show
 	// which IPs answered this domain rather than the shared pool.
 	_, err = tx.Exec(ctx, `INSERT INTO cf_results(target_id,ip,available,delay_ms,http_status,checked_at)
- SELECT $1,r.ip::inet,r.status='success',0,COALESCE(r.http_status,0),$3
- FROM jsonb_to_recordset($2::jsonb) r(ip text,status text,http_status integer)
+ SELECT $1,r.ip::inet,r.status='success',COALESCE(r.delay_ms,0),COALESCE(r.http_status,0),$3
+ FROM jsonb_to_recordset($2::jsonb) r(ip text,status text,delay_ms integer,http_status integer)
  ON CONFLICT(target_id,ip) DO UPDATE SET available=excluded.available,delay_ms=excluded.delay_ms,http_status=excluded.http_status,checked_at=excluded.checked_at
  WHERE cf_results.checked_at<=excluded.checked_at`, j.TargetID, string(data), j.FinishedAt)
 	if err != nil {

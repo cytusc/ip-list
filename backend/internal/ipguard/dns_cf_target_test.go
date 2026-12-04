@@ -43,6 +43,14 @@ JOIN cf_targets t ON t.url=v.url;`)
 	if len(candidates) != 1 || candidates[0].IP != "192.0.2.11" {
 		t.Fatalf("other target candidates = %#v, want only 192.0.2.11", candidates)
 	}
+	if _, err := a.db.Exec(ctx, `INSERT INTO cf_ip_pool(ip,available,delay_ms,http_status,checked_at) VALUES('192.0.2.13',true,10,200,now())`); err != nil {
+		t.Fatal(err)
+	}
+	c.WebsiteURL = "https://unscanned.example/"
+	candidates, _, err = a.dnsPoolCandidates(ctx, c, true)
+	if err != nil || len(candidates) != 0 {
+		t.Fatalf("unscanned URL reused unrelated evidence: %+v err=%v", candidates, err)
+	}
 }
 
 func TestDNSWebsiteTargetName(t *testing.T) {

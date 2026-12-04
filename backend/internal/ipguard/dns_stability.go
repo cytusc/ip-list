@@ -67,7 +67,7 @@ func dnsSelectLatency(candidates []dnsCandidate) {
 		if dnsAsiaPacific(item.Country) {
 			margin = 10
 		}
-		item.Reason = fmt.Sprintf("P95 去峰平均延迟 %.1f ms，%s 地区最低 %.1f ms，上限 %.1f ms", item.Delay, strings.ToUpper(item.Country), minimum, minimum+margin)
+		item.Reason = fmt.Sprintf("扫描延迟 %.1f ms，%s 地区最低 %.1f ms，上限 %.1f ms", item.Delay, strings.ToUpper(item.Country), minimum, minimum+margin)
 		if item.Delay > minimum+margin {
 			item.State = "pending"
 			item.Reason = "超过地区延迟门槛：" + item.Reason

@@ -62,7 +62,7 @@ func dnsInterruption(err error) (string, bool) {
 	case errors.Is(err, context.Canceled):
 		return "任务因服务重启或停机而中断，本轮未完成；已完成的云端写入保持不变，重启后立即重新核对", true
 	case errors.Is(err, context.DeadlineExceeded):
-		return "任务超过单轮 4 分钟时限而暂停，本轮未完成；已完成的云端写入保持不变，下轮重新核对", true
+		return "任务超过单轮 1 分钟时限而暂停，本轮未完成；已完成的云端写入保持不变，下轮重新核对", true
 	default:
 		return "", false
 	}
@@ -300,7 +300,7 @@ func (a *app) runDNSOnce(ctx context.Context) {
 	if _, err = conn.Exec(ctx, "UPDATE dns_settings SET running=true,requested='' WHERE id"); err != nil {
 		return
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 8*time.Minute)
+	runCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	report := dnsReport{Mode: requested, Domain: c.Domain, Config: c, StartedAt: time.Now().UTC(), Records: []dnsPlanRecord{}, Candidates: []dnsCandidate{}}
 	if err = c.validate(); err == nil {
@@ -350,8 +350,6 @@ func (a *app) runDNSOnce(ctx context.Context) {
 	}
 }
 
-// A website URL without its own CF scan target has no per-domain evidence;
-// only then is the legacy shared pool used.
 func (a *app) cfWebsiteTargetID(ctx context.Context, websiteURL string) (string, error) {
 	if websiteURL == "" {
 		return "", nil
@@ -365,155 +363,56 @@ func (a *app) dnsCandidates(ctx context.Context, c dnsConfig) ([]dnsCandidate, b
 	return a.dnsCandidatesForPools(ctx, c, true, c.WebsiteEnabled)
 }
 
-func (a *app) dnsMonitorReady(ctx context.Context, c dnsConfig) (bool, error) {
-	var monitorReady bool
-	err := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM latency_probes p WHERE `+probeOnlineSQL+`
- AND ($1='' OR p.id::text=$1) AND EXISTS(SELECT 1 FROM latency_probe_results r
- WHERE r.probe_id=p.id AND r.mode=p.mode AND r.tcp_port=CASE WHEN p.mode='tcp' THEN p.tcp_port ELSE 0 END
- AND r.checked_at>now()-make_interval(secs=>LEAST(300,`+probeSampleWindowSQL+`*2))))`, c.ProbeID).Scan(&monitorReady)
-	return monitorReady, err
-}
-
 func (a *app) dnsPoolCandidates(ctx context.Context, c dnsConfig, website bool) ([]dnsCandidate, bool, error) {
 	return a.dnsCandidatesForPools(ctx, c, !website, website)
 }
 
 func (a *app) dnsCandidatesForPools(ctx context.Context, c dnsConfig, node, website bool) ([]dnsCandidate, bool, error) {
-	// Expired proofs must be rechecked, not silently treated as absent/failed.
-	poolSQL := `SELECT p.ip,n.protocol,p.available FROM node_ip_evidence p CROSS JOIN (
+	poolSQL := `SELECT p.ip,n.protocol,p.available,p.delay_ms FROM node_ip_evidence p CROSS JOIN (
  SELECT DISTINCT split_part(share_uri,'://',1)||'/'||COALESCE(substring(share_uri FROM '[?&]type=([^&#]+)'),'tcp') AS protocol
  FROM nodes WHERE enabled AND share_uri ~ '^(vless|trojan)://'
  ) n WHERE p.protocol='grpc'`
-	poolSQL = `SELECT ip,''::text AS pool,available FROM (` + poolSQL + `) s WHERE ($1='' OR protocol=$1)`
+	poolSQL = `SELECT ip,''::text AS pool,available,delay_ms FROM (` + poolSQL + `) s WHERE ($1='' OR protocol=$1)`
 	if !node {
 		poolSQL += ` AND false`
 	}
 	if website {
-		// The url record must be published from the CF target that represents
-		// the configured business URL. Falling back to the shared pool keeps
-		// legacy installs working until their first save creates the target.
 		targetID, targetErr := a.cfWebsiteTargetID(ctx, c.WebsiteURL)
 		if targetErr != nil {
 			return nil, false, targetErr
 		}
 		if targetID != "" {
-			poolSQL += ` UNION ALL SELECT r.ip,'cf'::text AS pool,r.available FROM cf_results r WHERE r.target_id='` + targetID + `'::uuid AND family(r.ip)=4`
-		} else {
-			poolSQL += ` UNION ALL SELECT ip,'cf'::text AS pool,available FROM cf_ip_pool WHERE family(ip)=4`
+			poolSQL += ` UNION ALL SELECT r.ip,'cf'::text AS pool,r.available,r.delay_ms FROM cf_results r WHERE r.target_id='` + targetID + `'::uuid AND family(r.ip)=4`
 		}
 	}
 
-	// An empty pool must not turn a monitoring outage into record deletions.
-	monitorReady, err := a.dnsMonitorReady(ctx, c)
-	if err != nil {
-		return nil, false, err
-	}
-	rows, err := a.db.Query(ctx, `SELECT DISTINCT host(s.ip),COALESCE(info.provider,''),s.pool FROM (`+poolSQL+`) s `+networkInfoJoin+` WHERE s.available
- AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip) ORDER BY host(s.ip),s.pool`, c.Protocol)
+	rows, err := a.db.Query(ctx, `SELECT host(s.ip),COALESCE(info.provider,''),s.pool,min(s.delay_ms) FROM (`+poolSQL+`) s `+networkInfoJoin+` WHERE s.available
+ AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip) GROUP BY s.ip,info.provider,s.pool ORDER BY host(s.ip),s.pool`, c.Protocol)
 	if err != nil {
 		return nil, false, err
 	}
 	items := []dnsCandidate{}
-	index := map[string][]int{}
 	for rows.Next() {
-		var ip, provider, pool string
-		if err = rows.Scan(&ip, &provider, &pool); err != nil {
+		item := dnsCandidate{State: "healthy", Reason: "复用已通过的连通性检测结果"}
+		if err = rows.Scan(&item.IP, &item.Provider, &item.Pool, &item.Delay); err != nil {
 			rows.Close()
 			return nil, false, err
 		}
-		index[ip] = append(index[ip], len(items))
-		items = append(items, dnsCandidate{IP: ip, Provider: provider, Pool: pool, State: "unknown", Reason: "没有在线探针的新鲜完整采样"})
+		if item.Pool == "cf" {
+			item.HTTPSState, item.HTTPSURL = "healthy", c.WebsiteURL
+			item.HTTPSReason = "复用该业务 URL 的 CF HTTPS 扫描结果"
+			if item.Delay <= 0 {
+				item.State, item.Reason = "pending", "该 URL 缺少扫描延迟，等待 CF 扫描更新"
+			}
+		}
+		items = append(items, item)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return nil, false, err
 	}
-	// Only selected, online probes and samples matching the current mode count.
-	// Materialize fresh probe controls once. The previous correlated anti-join
-	// searched all retained history again for every candidate and successful row.
-	rows, err = a.db.Query(ctx, `WITH probes AS MATERIALIZED (
- SELECT p.*,LEAST(300,`+probeSampleWindowSQL+`*2) AS fresh FROM latency_probes p
- WHERE `+probeOnlineSQL+` AND ($2='' OR p.id::text=$2)
- ), controls AS MATERIALIZED (
- SELECT p.id AS probe_id,r.ip,r.success FROM probes p
- CROSS JOIN LATERAL (SELECT DISTINCT ON (ip) ip,success
- FROM latency_probe_results WHERE probe_id=p.id AND mode=p.mode
- AND tcp_port=CASE WHEN p.mode='tcp' THEN p.tcp_port ELSE 0 END
- AND checked_at>now()-make_interval(secs=>p.fresh)
- ORDER BY ip,checked_at DESC,id DESC) r
- )
- SELECT host(t.ip),p.fresh,COALESCE(samples.data,'[]'::jsonb),
- EXISTS(SELECT 1 FROM controls ok WHERE ok.probe_id=p.id AND ok.ip<>t.ip AND ok.success)
- FROM probes p CROSS JOIN (SELECT DISTINCT ip FROM (`+poolSQL+`) s WHERE available
- AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)) t
- LEFT JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object('At',checked_at,'Success',success,'Delay',delay_ms) ORDER BY checked_at,id) AS data
- FROM latency_probe_results WHERE probe_id=p.id AND ip=t.ip AND mode=p.mode AND tcp_port=CASE WHEN p.mode='tcp' THEN p.tcp_port ELSE 0 END
- AND checked_at>=now()-make_interval(mins=>$3)) samples ON true`, c.Protocol, c.ProbeID, max(c.Window, 10))
-	if err != nil {
-		return nil, false, err
-	}
-	now := time.Now()
-	states := map[string][]string{}
-	for rows.Next() {
-		var ip string
-		var fresh int
-		var data []byte
-		var otherTargetOK bool
-		if err = rows.Scan(&ip, &fresh, &data, &otherTargetOK); err != nil {
-			break
-		}
-		var samples []dnsSample
-		if err = json.Unmarshal(data, &samples); err != nil {
-			break
-		}
-		state, delay := dnsProbeHealth(samples, now, time.Duration(fresh)*time.Second, c)
-		uncorroborated := (state == "failed" || state == "pending") && !otherTargetOK
-		state = dnsCorroborateFailure(state, otherTargetOK)
-		states[ip] = append(states[ip], state)
-		for _, i := range index[ip] {
-			if uncorroborated && items[i].State != "healthy" {
-				items[i].Reason = "探针近期没有其他目标成功，无法区分探针网络异常与 IP 故障"
-			}
-			if state == "healthy" && (items[i].State != "healthy" || delay < items[i].Delay) {
-				items[i].State = "healthy"
-				items[i].Delay = delay
-				items[i].Reason = "平均延迟按成功样本 P95 剔除峰值后计算"
-			}
-		}
-	}
-	if err == nil {
-		err = rows.Err()
-	}
-	rows.Close()
-	if err != nil {
-		return nil, false, err
-	}
-	for i := range items {
-		if items[i].State == "healthy" {
-			continue
-		}
-		s := states[items[i].IP]
-		if len(s) > 0 {
-			failed := true
-			pending := true
-			for _, v := range s {
-				if v != "failed" && v != "pending" {
-					pending = false
-				}
-				if v != "failed" {
-					failed = false
-				}
-			}
-			if failed {
-				items[i].State = "failed"
-				items[i].Reason = "连续失败至少 5 分钟"
-			} else if pending {
-				items[i].State, items[i].Reason = "pending", "观察窗口成功率低于策略门槛"
-			}
-		}
-	}
-	return items, !monitorReady, nil
+	return items, false, nil
 }
 
 func (a *app) dnsLocation(ctx context.Context, ip string) (string, error) {
@@ -553,23 +452,15 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	}
 	candidates, uncertain, err := a.dnsCandidates(ctx, c)
 	if err != nil {
-		return fmt.Errorf("读取节点探针采样失败: %w", err)
+		return fmt.Errorf("读取连通性检测结果失败: %w", err)
 	}
 	report.Candidates = candidates
-	if c.WebsiteEnabled {
-		if err := a.dnsCheckWebsiteHealth(ctx, c, candidates); err != nil {
-			return fmt.Errorf("DNS 发布前网站复查失败: %w", err)
-		}
-	}
-	if err := a.filterDNSAvailableNodes(ctx, candidates); err != nil {
-		return fmt.Errorf("读取可用 IP 池失败: %w", err)
-	}
 	if err := a.filterDNSSlowIPs(ctx, candidates); err != nil {
 		return fmt.Errorf("读取下载测速结果失败: %w", err)
 	}
 	// Resolve each IP once even when it belongs to both pools. A lookup failure
 	// affects this IP only: retain it if published, and block new grouping.
-	geoCtx, stopGeo := context.WithTimeout(ctx, 60*time.Second)
+	geoCtx, stopGeo := context.WithTimeout(ctx, 10*time.Second)
 	defer stopGeo()
 	byIP := map[string][]int{}
 	for i := range candidates {
@@ -628,32 +519,25 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	if report.Mode == "preview" {
 		return nil
 	}
+	var latest []dnsRemoteRecord
 	for i := range report.Records {
 		r := &report.Records[i]
 		if r.Action == "hold" {
 			continue
 		}
 		if r.Action != "unchanged" {
-			// Check the target again after potentially slow probe/geolocation work.
-			// Huawei DNS has no conditional update; this narrows concurrent-edit races.
-			latest, readErr := provider.Records(ctx, zone)
-			if readErr != nil {
-				return readErr
+			if latest == nil {
+				latest, err = provider.Records(ctx, zone)
+				if err != nil {
+					return err
+				}
+				if latest == nil {
+					latest = []dnsRemoteRecord{}
+				}
 			}
 			if !dnsSameRemote(remote, latest, r.Name, r.Type) {
 				r.Action = "hold"
 				r.Reason = "云端解析在检查期间发生变化，下轮重新核对"
-				continue
-			}
-			ready, readyErr := a.dnsMonitorReady(ctx, c)
-			if readyErr != nil {
-				return fmt.Errorf("复查依据探针状态失败: %w", readyErr)
-			}
-			if !ready {
-				r.Action = "hold"
-				r.Desired = append([]string{}, r.Current...)
-				r.Reason = dnsMonitorUnavailable
-				report.Warning = dnsMonitorUnavailable
 				continue
 			}
 			if err = provider.Apply(ctx, zone, *r, c.TTL); err != nil {

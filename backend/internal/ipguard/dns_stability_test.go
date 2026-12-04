@@ -113,7 +113,9 @@ func TestDNSSelectedProbeOutage(t *testing.T) {
 	}
 	_, err = a.db.Exec(ctx, `
  INSERT INTO latency_probes(name,token_hash,last_seen,heartbeat_at) VALUES('other','other',now(),now());
- INSERT INTO cf_ip_pool(ip,available,delay_ms,http_status,checked_at) VALUES('103.26.8.38',true,65,200,now());
+ INSERT INTO cf_targets(name,url) VALUES('site','https://site.example/');
+ INSERT INTO cf_results(target_id,ip,available,delay_ms,http_status,checked_at)
+ SELECT id,'103.26.8.38',true,65,200,now() FROM cf_targets;
  INSERT INTO latency_probe_results(probe_id,ip,success,delay_ms,checked_at)
  SELECT p.id,ip::inet,p.name='other' OR ip='1.1.1.1',65,now()-make_interval(secs=>age)
  FROM latency_probes p CROSS JOIN unnest(ARRAY['103.26.8.38','1.1.1.1']) ip CROSS JOIN generate_series(1,601,20) age`)
@@ -122,6 +124,7 @@ func TestDNSSelectedProbeOutage(t *testing.T) {
 	}
 	c := dnsTestConfig()
 	c.ProbeID = selected
+	c.WebsiteURL = "https://site.example/"
 	check := func(want string, outage bool) {
 		t.Helper()
 		items, uncertain, err := a.dnsPoolCandidates(ctx, c, true)
@@ -129,8 +132,7 @@ func TestDNSSelectedProbeOutage(t *testing.T) {
 			t.Fatalf("items=%+v uncertain=%v err=%v", items, uncertain, err)
 		}
 	}
-	// Other probes' successes must not override the selected probe's failures.
-	check("failed", false)
+	check("healthy", false)
 	for _, change := range []string{
 		"UPDATE latency_probes SET last_seen=now()-interval '1 hour' WHERE id=$1",
 		"UPDATE latency_probes SET last_seen=now(),enabled=false WHERE id=$1",
@@ -140,7 +142,7 @@ func TestDNSSelectedProbeOutage(t *testing.T) {
 		if _, err = a.db.Exec(ctx, change, selected); err != nil {
 			t.Fatal(err)
 		}
-		check("unknown", true)
+		check("healthy", false)
 	}
 	if _, err = a.db.Exec(ctx, `INSERT INTO latency_probe_results(probe_id,ip,success,delay_ms,checked_at)
  SELECT $1::uuid,'103.26.8.38',true,65,now()-make_interval(secs=>age) FROM generate_series(1,601,20) age`, selected); err != nil {
@@ -153,7 +155,9 @@ func TestDNSLatestControlEvidence(t *testing.T) {
 	a := paginationApp(t)
 	ctx := context.Background()
 	_, err := a.db.Exec(ctx, `
- INSERT INTO cf_ip_pool(ip,available,delay_ms,http_status,checked_at) VALUES('103.26.8.38',true,65,200,now());
+ INSERT INTO cf_targets(name,url) VALUES('site','https://site.example/');
+ INSERT INTO cf_results(target_id,ip,available,delay_ms,http_status,checked_at)
+ SELECT id,'103.26.8.38',true,65,200,now() FROM cf_targets;
  INSERT INTO latency_probes(name,token_hash,last_seen,heartbeat_at) VALUES('control','control',now(),now());
  INSERT INTO latency_probe_results(probe_id,ip,success,delay_ms,checked_at)
  SELECT id,'103.26.8.38',false,0,now()-make_interval(secs=>age)
@@ -169,21 +173,22 @@ func TestDNSLatestControlEvidence(t *testing.T) {
 	}
 	check := func(want string) {
 		t.Helper()
-		items, uncertain, err := a.dnsPoolCandidates(ctx, dnsTestConfig(), true)
+		c := dnsTestConfig()
+		c.WebsiteURL = "https://site.example/"
+		items, uncertain, err := a.dnsPoolCandidates(ctx, c, true)
 		if err != nil || uncertain || len(items) != 1 || items[0].State != want {
 			t.Fatalf("items=%+v uncertain=%v err=%v", items, uncertain, err)
 		}
 	}
-	check("unknown")
-	// A fresh success outside the publication pool is still valid control evidence.
+	check("healthy")
 	_, err = a.db.Exec(ctx, `INSERT INTO latency_probe_results(probe_id,ip,success,delay_ms,checked_at) SELECT id,'9.9.9.9',true,20,now() FROM latency_probes`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	check("failed")
+	check("healthy")
 	_, err = a.db.Exec(ctx, `UPDATE latency_probe_results SET checked_at=now()-interval '1 hour' WHERE ip='9.9.9.9'`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	check("unknown")
+	check("healthy")
 }

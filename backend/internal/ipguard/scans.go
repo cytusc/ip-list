@@ -361,7 +361,9 @@ func (a *app) runScanTargets(parent context.Context, job scanJob, input scanInpu
 				var err error
 				var certificate *certificateCheck
 				if job.TargetID != "" {
+					started := time.Now()
 					code, err = probeCF(probeCtx, ip, input.URL, nil)
+					delay = max(1, int(time.Since(started).Milliseconds()))
 				} else {
 					delay, err = probeIP(probeCtx, template, ip, input.URL)
 					if err == nil {
