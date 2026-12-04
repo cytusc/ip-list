@@ -10,7 +10,6 @@ import (
 	"net/netip"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -498,9 +497,7 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	if err != nil {
 		return fmt.Errorf("读取地区缓存失败: %w", err)
 	}
-	geoCtx, stopGeo := context.WithTimeout(ctx, 10*time.Second)
-	defer stopGeo()
-	jobs := make(chan string, len(byIP))
+	locationIncomplete := false
 	for ip := range byIP {
 		if country := countries[ip]; country != "" {
 			for _, index := range byIP[ip] {
@@ -508,36 +505,12 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 			}
 			continue
 		}
-		jobs <- ip
+		locationIncomplete = true
+		for _, index := range byIP[ip] {
+			candidates[index].State = "unknown"
+			candidates[index].Reason = "等待后台补齐可靠归属地：保留该 IP 已有解析，暂停新增分组"
+		}
 	}
-	close(jobs)
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	locationIncomplete := false
-	for w := 0; w < 4; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for ip := range jobs {
-				country, err := a.dnsLocation(geoCtx, ip)
-				for _, i := range byIP[ip] {
-					if errors.Is(err, errLocationConflict) {
-						candidates[i].State = "unknown"
-						candidates[i].Reason = errLocationConflict.Error()
-					} else if err != nil {
-						mu.Lock()
-						locationIncomplete = true
-						mu.Unlock()
-						candidates[i].State = "unknown"
-						candidates[i].Reason = "归属地查询失败：保留该 IP 已有解析，暂停新增分组"
-					} else {
-						candidates[i].Country = country
-					}
-				}
-			}
-		}()
-	}
-	wg.Wait()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

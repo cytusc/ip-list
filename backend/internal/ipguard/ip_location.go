@@ -265,7 +265,7 @@ func (a *app) cacheListCountry(ctx context.Context, ip string, location ipLocati
 	if a.db == nil {
 		return
 	}
-	if dnsCountry(location.Country) == "" && location.Status != "conflict" && location.Status != "insufficient" {
+	if dnsCountry(location.Country) == "" && location.Status != "conflict" && location.Status != "insufficient" && location.Status != "unavailable" {
 		return
 	}
 	cacheCtx, cancel := context.WithTimeout(ctx, time.Second)

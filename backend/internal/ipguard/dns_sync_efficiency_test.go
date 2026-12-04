@@ -2,6 +2,9 @@ package ipguard
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -138,6 +141,67 @@ func TestDNSCachedCountriesPreserveLocationPolicy(t *testing.T) {
 	countries, err := a.dnsCachedCountries(ctx, []string{"1.1.1.1", "8.8.8.8", "9.9.9.9", "9.9.9.10", "9.9.9.11", "9.9.9.12", "9.9.9.13"})
 	if err != nil || len(countries) != 3 || countries["1.1.1.1"] != "US" || countries["8.8.8.8"] != "DE" || countries["9.9.9.9"] != "HK" {
 		t.Fatalf("countries=%v err=%v", countries, err)
+	}
+}
+
+func TestDNSLocationBackfillPrioritizesUnseenAndWebsite(t *testing.T) {
+	a := dnsEfficiencyApp(t)
+	ctx := context.Background()
+	if _, err := a.db.Exec(ctx, `
+ DELETE FROM ip_location_overrides;
+ INSERT INTO cf_targets(name,url) VALUES('site','https://site.example/');
+ INSERT INTO cf_results(target_id,ip,available,delay_ms,http_status,checked_at)
+ SELECT id,'9.9.9.9',true,20,200,now() FROM cf_targets;
+ INSERT INTO dns_ip_locations(ip,country,policy_version,location,checked_at)
+ VALUES('1.1.1.1','',$1,'{"status":"unavailable"}',now()-interval '6 minutes')`, ipLocationPolicyVersion); err != nil {
+		t.Fatal(err)
+	}
+	c := dnsTestConfig()
+	c.WebsiteEnabled, c.WebsiteURL = true, "https://site.example/"
+	ips, err := a.pendingDNSLocations(ctx, c)
+	if err != nil || !slices.Equal(ips, []string{"9.9.9.9", "8.8.8.8", "1.1.1.1"}) {
+		t.Fatalf("ips=%v err=%v", ips, err)
+	}
+	a.cacheListCountry(ctx, "9.9.9.9", ipLocation{Status: "conflict"})
+	a.cacheListCountry(ctx, "8.8.8.8", ipLocation{Status: "unavailable"})
+	a.cacheListCountry(ctx, "1.1.1.1", ipLocation{Country: "HK", Status: "consensus"})
+	ips, err = a.pendingDNSLocations(ctx, c)
+	if err != nil || len(ips) != 0 {
+		t.Fatalf("fresh positive/negative cache retried: ips=%v err=%v", ips, err)
+	}
+}
+
+func TestDNSMissingLocationDoesNotBlockCachedReplacement(t *testing.T) {
+	a := dnsEfficiencyApp(t)
+	ctx := context.Background()
+	previousClient := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: locationRoundTrip(func(*http.Request) (*http.Response, error) {
+		t.Error("DNS sync requested an external location lookup")
+		return nil, fmt.Errorf("external location lookup forbidden during sync")
+	})}
+	t.Cleanup(func() { http.DefaultClient = previousClient })
+	if _, err := a.db.Exec(ctx, "DELETE FROM ip_location_overrides WHERE ip='8.8.8.8'"); err != nil {
+		t.Fatal(err)
+	}
+	fake := &dnsFakeProvider{records: []dnsRemoteRecord{
+		{ID: "de", Name: "de.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", Values: []string{"8.8.8.8"}},
+	}}
+	report := dnsReport{Mode: "sync"}
+	if err := a.executeDNS(ctx, dnsTestConfig(), &report, fake); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.writes) != 1 || fake.writes[0].Name != "us.reiiv.com" {
+		t.Fatalf("cached replacement blocked: %+v", report)
+	}
+	for _, candidate := range report.Candidates {
+		if candidate.IP == "8.8.8.8" && (candidate.State != "unknown" || candidate.Country != "") {
+			t.Fatalf("missing location admitted: %+v", candidate)
+		}
+	}
+	for _, record := range report.Records {
+		if record.Name == "de.reiiv.com" && !slices.Equal(record.Desired, []string{"8.8.8.8"}) {
+			t.Fatalf("published unknown address lost: %+v", record)
+		}
 	}
 }
 
