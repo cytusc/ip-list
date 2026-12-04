@@ -151,8 +151,10 @@ func TestDNSLocationBackfillPrioritizesUnseenAndWebsite(t *testing.T) {
  DELETE FROM ip_location_overrides;
  INSERT INTO cf_targets(name,url) VALUES('site','https://site.example/');
  INSERT INTO cf_results(target_id,ip,available,delay_ms,http_status,checked_at)
- SELECT id,'9.9.9.9',true,20,200,now() FROM cf_targets;
- INSERT INTO dns_ip_locations(ip,country,policy_version,location,checked_at)
+ SELECT id,'9.9.9.9',true,20,200,now() FROM cf_targets;`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(ctx, `INSERT INTO dns_ip_locations(ip,country,policy_version,location,checked_at)
  VALUES('1.1.1.1','',$1,'{"status":"unavailable"}',now()-interval '6 minutes')`, ipLocationPolicyVersion); err != nil {
 		t.Fatal(err)
 	}
