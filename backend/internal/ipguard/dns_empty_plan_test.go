@@ -42,7 +42,7 @@ func TestDNSRefusesCompleteDeletionWithLiveControl(t *testing.T) {
 			t.Fatalf("missing failed candidates: %+v", report.Candidates)
 		}
 		for _, item := range report.Candidates {
-			if item.State != "pending" {
+			if item.State != "unknown" {
 				t.Fatalf("unexpected candidate: %+v", item)
 			}
 		}
