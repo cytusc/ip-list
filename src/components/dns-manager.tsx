@@ -164,11 +164,11 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
         </div>
       </fieldset>
       <fieldset disabled={pending || busy} className="space-y-4 rounded-lg border bg-slate-50/50 p-4">
-        <div className="flex items-center justify-between gap-4"><div><Label htmlFor="dns-website-enabled">SaaS 网站优选</Label><p className="mt-1 text-xs text-muted-foreground">向 url.{config.domain || "托管域名"} 发布符合地区与延迟要求的 HTTPS 可用 IP。</p></div><Switch id="dns-website-enabled" checked={!!config.website_enabled} onCheckedChange={v => update("website_enabled", v)} /></div>
+        <div className="flex items-center justify-between gap-4"><div><Label htmlFor="dns-website-enabled">SaaS 网站优选</Label><p className="mt-1 text-xs text-muted-foreground">向 url.{config.domain || "托管域名"} 发布符合地区要求的 HTTPS 可用 IP。</p></div><Switch id="dns-website-enabled" checked={!!config.website_enabled} onCheckedChange={v => update("website_enabled", v)} /></div>
         {config.website_enabled && <div className="space-y-2"><Label htmlFor="dns-website-url">实际业务 HTTPS 检测地址</Label><Input id="dns-website-url" type="url" required value={config.website_url || ""} placeholder="https://status.icu.im/" onChange={e => update("website_url", e.target.value)} /><p className="text-xs leading-5 text-muted-foreground">复用该地址的 CF HTTPS 扫描结果，保留业务域名的 Host/SNI 并验证证书及 HTTP 200–399 响应。同步时不重复检测；更换地址后需先完成该地址的扫描。</p></div>}
-        <p className="text-xs leading-5 text-muted-foreground">仅使用香港、日本、新加坡的 IP，按扫描延迟筛选；没有合格替代 IP 时保留已有解析。</p>
+        <p className="text-xs leading-5 text-muted-foreground">使用香港、日本、新加坡已通过该地址检测的 IP，按每组数量上限同步；没有合格替代 IP 时保留已有解析。</p>
       </fieldset>
-      <p className="text-xs leading-6 text-muted-foreground">普通地区子域名复用已通过证书验证的连通性结果，要求最近一次下载测速成功且不低于 5 MiB/s。各地区按扫描延迟筛选：亚太允许本地区最低延迟 +10 ms，其他地区 +20 ms。节点池与 CF 池分别筛选，同步不等待探针采样、重复连通性检测或恢复观察。</p>
+      <p className="text-xs leading-6 text-muted-foreground">普通地区子域名复用已通过证书验证的连通性结果，直接按可用 IP 列表地区归组，并按每组数量上限同步。同步不再按测速和延迟门槛二次筛选，不等待探针采样、重复连通性检测或恢复观察。</p>
       <p className="text-xs leading-6 text-muted-foreground">接管对应国家或地区的默认解析，保留其他线路和其他子域名。没有合格替代 IP 时保留已有解析。关闭定时同步会保留当前解析。</p>
       <div className="flex flex-wrap items-center justify-between gap-3"><span className="text-xs text-muted-foreground">{dirty ? "配置有修改，请先保存再预览或同步。" : config.enabled ? `下次同步：${timeText(status.next_run_at)}` : "定时同步已关闭，可手动预览或同步。"}</span>
         <Button type="submit" disabled={pending || busy || !dirty}>{pending && <Loader2 className="animate-spin" />}保存策略</Button>
