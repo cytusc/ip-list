@@ -11,6 +11,28 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 
+const ipSort = (a: string, b: string) => a.localeCompare(b, "en", { numeric: true });
+
+export function DNSIPList({ record }: { record: DNSRecord }) {
+  const current = [...new Set(record.current ?? [])].sort(ipSort);
+  const desired = [...new Set(record.desired ?? [])].sort(ipSort);
+  const changed = current.length !== desired.length || current.some(ip => !desired.includes(ip));
+  const chip = "rounded-md px-1.5 py-0.5 font-mono text-[11px] leading-5";
+  return <div className="space-y-1.5">
+    <div className="flex flex-wrap gap-1">
+      {current.length
+        ? current.map(ip => <span key={ip} className={cn(chip, "bg-slate-100 text-slate-700")}>{ip}</span>)
+        : <span className="text-xs text-slate-400">云端无记录</span>}
+    </div>
+    {changed && <div className="flex flex-wrap items-center gap-1">
+      <span className="text-[11px] font-medium text-blue-700">计划</span>
+      {desired.length
+        ? desired.map(ip => <span key={ip} className={cn(chip, current.includes(ip) ? "bg-slate-100 text-slate-600" : "bg-emerald-50 text-emerald-800")}>{ip}</span>)
+        : <span className="text-[11px] text-rose-700">移除全部</span>}
+    </div>}
+  </div>;
+}
+
 export function DNSIPDiff({ record, preview, timestamp }: { record: DNSRecord; preview: boolean; timestamp?: string }) {
   const [snapshot, setSnapshot] = useState({ record, preview, timestamp });
   const [changesOnly, setChangesOnly] = useState(false);
