@@ -82,8 +82,8 @@ func TestDNSPoolsShareProbeReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	items, _, err = a.dnsCandidates(ctx, c)
-	if err != nil || len(items) != 1 || items[0].State != "pending" {
-		t.Fatalf("missing URL latency accepted: %+v err=%v", items, err)
+	if err != nil || len(items) != 1 || items[0].State != "healthy" {
+		t.Fatalf("available URL scan rejected for missing latency: %+v err=%v", items, err)
 	}
 }
 
@@ -120,8 +120,13 @@ func TestDNSWebsiteSyncReusesScan(t *testing.T) {
 	if err := a.executeDNS(ctx, c, &report, fake); err != nil {
 		t.Fatal(err)
 	}
-	if len(fake.writes) != 1 || fake.writes[0].Name != "url.reiiv.com" || !sameSet(fake.writes[0].Desired, []string{"1.1.1.1"}) {
-		t.Fatalf("website sync did not use URL scan delay: %+v", report)
+	for _, record := range report.Records {
+		if !sameSet(record.Desired, []string{"1.1.1.1", "8.8.8.8"}) || !record.Applied {
+			t.Fatalf("sync filtered already available IPs: %+v", report)
+		}
+	}
+	if len(fake.writes) != 3 {
+		t.Fatalf("missing Hong Kong, Singapore fallback or URL record: %+v", report)
 	}
 }
 
@@ -245,10 +250,13 @@ func TestDNSSkipsUnchangedRecordRechecks(t *testing.T) {
 	}
 }
 
-func TestDNSSpeedRejectionSkipsLocationAndPreservesRecords(t *testing.T) {
+func TestDNSUsesListCountryWithoutSpeedOrLatencyFiltering(t *testing.T) {
 	a := dnsEfficiencyApp(t)
 	ctx := context.Background()
-	if _, err := a.db.Exec(ctx, `UPDATE available_ip_speed_tests SET success=false`); err != nil {
+	if _, err := a.db.Exec(ctx, `UPDATE available_ip_speed_tests SET success=false;
+ INSERT INTO available_ip_snapshot(ip,country) VALUES('1.1.1.1','HK'),('8.8.8.8','HK');
+ UPDATE node_ip_pool SET delay_ms=2000 WHERE ip='8.8.8.8';
+ INSERT INTO dns_ip_locations(ip,country,location) VALUES('1.1.1.1','','{"status":"unavailable"}');`); err != nil {
 		t.Fatal(err)
 	}
 	fake := &dnsFakeProvider{records: []dnsRemoteRecord{
@@ -259,11 +267,16 @@ func TestDNSSpeedRejectionSkipsLocationAndPreservesRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, item := range report.Candidates {
-		if item.State != "pending" || item.Country != "" {
-			t.Fatalf("rejected candidate was located: %+v", item)
+		if item.State != "healthy" || item.Country != "HK" {
+			t.Fatalf("list country was not reused: %+v", item)
 		}
 	}
-	if len(fake.writes) != 0 || len(report.Records) != 1 || report.Records[0].Action != "hold" || report.Records[0].Desired[0] != "1.1.1.1" {
-		t.Fatalf("speed failure removed existing DNS: %+v", report)
+	if len(fake.writes) != 2 {
+		t.Fatalf("missing regional DNS writes: %+v", report)
+	}
+	for _, record := range fake.writes {
+		if !sameSet(record.Desired, []string{"1.1.1.1", "8.8.8.8"}) {
+			t.Fatalf("list IPs were filtered: %+v", record)
+		}
 	}
 }

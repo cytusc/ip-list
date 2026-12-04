@@ -400,9 +400,6 @@ func (a *app) dnsCandidatesForPools(ctx context.Context, c dnsConfig, node, webs
 		if item.Pool == "cf" {
 			item.HTTPSState, item.HTTPSURL = "healthy", c.WebsiteURL
 			item.HTTPSReason = "复用该业务 URL 的 CF HTTPS 扫描结果"
-			if item.Delay <= 0 {
-				item.State, item.Reason = "pending", "该 URL 缺少扫描延迟，等待 CF 扫描更新"
-			}
 		}
 		items = append(items, item)
 	}
@@ -433,8 +430,9 @@ func (a *app) dnsLocation(ctx context.Context, ip string) (string, error) {
 }
 
 func (a *app) dnsCachedCountries(ctx context.Context, ips []string) (map[string]string, error) {
-	rows, err := a.db.Query(ctx, `SELECT s.ip,COALESCE(o.country,l.country,'')
+	rows, err := a.db.Query(ctx, `SELECT s.ip,COALESCE(NULLIF(a.country,''),o.country,l.country,'')
  FROM unnest($1::text[]) s(ip)
+ LEFT JOIN available_ip_snapshot a ON a.ip=s.ip::inet
  LEFT JOIN ip_location_overrides o ON o.ip=s.ip::inet
  LEFT JOIN dns_ip_locations l ON l.ip=s.ip::inet AND l.policy_version=$2
  AND l.checked_at>now()-interval '24 hours'
@@ -478,11 +476,6 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 		return fmt.Errorf("读取连通性检测结果失败: %w", err)
 	}
 	report.Candidates = candidates
-	if err := a.filterDNSSlowIPs(ctx, candidates); err != nil {
-		return fmt.Errorf("读取下载测速结果失败: %w", err)
-	}
-	// Resolve each IP once even when it belongs to both pools. A lookup failure
-	// affects this IP only: retain it if published, and block new grouping.
 	byIP := map[string][]int{}
 	for i := range candidates {
 		if candidates[i].State != "failed" && candidates[i].State != "pending" {
@@ -514,7 +507,6 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	dnsSelectLatency(candidates)
 	report.Candidates = candidates
 	report.Records = dnsBuildPlan(c, candidates, remote, nil, uncertain)
 	for _, r := range report.Records {

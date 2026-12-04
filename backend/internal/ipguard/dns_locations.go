@@ -14,9 +14,6 @@ func (a *app) pendingDNSLocations(ctx context.Context, config dnsConfig) ([]stri
 	if err != nil {
 		return nil, err
 	}
-	if err := a.filterDNSSlowIPs(ctx, candidates); err != nil {
-		return nil, err
-	}
 	ips, websiteIPs := []string{}, []string{}
 	for _, candidate := range candidates {
 		if candidate.State != "healthy" {
@@ -29,8 +26,9 @@ func (a *app) pendingDNSLocations(ctx context.Context, config dnsConfig) ([]stri
 	}
 	rows, err := a.db.Query(ctx, `SELECT host(s.ip) FROM (SELECT DISTINCT unnest($1::text[])::inet AS ip) s
  LEFT JOIN ip_location_overrides o ON o.ip=s.ip
+ LEFT JOIN available_ip_snapshot a ON a.ip=s.ip
  LEFT JOIN dns_ip_locations l ON l.ip=s.ip
- WHERE o.ip IS NULL AND (l.ip IS NULL OR l.policy_version<>$2 OR
+ WHERE o.ip IS NULL AND COALESCE(a.country,'')='' AND (l.ip IS NULL OR l.policy_version<>$2 OR
  l.checked_at<=now()-CASE WHEN l.country='' THEN interval '5 minutes' ELSE interval '24 hours' END)
  ORDER BY (host(s.ip)=ANY($3::text[])) DESC,l.checked_at NULLS FIRST,s.ip LIMIT 64`, ips, ipLocationPolicyVersion, websiteIPs)
 	if err != nil {

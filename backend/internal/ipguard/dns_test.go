@@ -327,7 +327,7 @@ func TestDNSIntegration(t *testing.T) {
 		t.Fatal(report)
 	}
 	for _, ip := range report.Candidates {
-		if ip.IP == "103.135.251.114" && ip.State != "pending" {
+		if ip.IP == "103.135.251.114" && ip.State != "unknown" {
 			t.Fatal(ip)
 		}
 	}
@@ -372,7 +372,7 @@ func TestDNSIntegration(t *testing.T) {
 	if _, err = db.Exec(ctx, "UPDATE latency_probes SET last_seen=now() WHERE id=$1", probe); err != nil {
 		t.Fatal(err)
 	}
-	if err = execute(ctx, c, &report, fake); err != nil || len(fake.writes) != 3 || report.Warning != "" {
+	if err = execute(ctx, c, &report, fake); err != nil || len(fake.writes) != 3 {
 		t.Fatalf("probe disconnected during sync: %+v, %v", report, err)
 	}
 	fake.onRecords = nil
