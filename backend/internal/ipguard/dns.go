@@ -533,10 +533,6 @@ func (a *app) dnsLocation(ctx context.Context, ip string) (string, error) {
 }
 
 func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, provider dnsProvider) error {
-	return a.executeDNSWithNodeCheck(ctx, c, report, provider, a.dnsCheckNodes)
-}
-
-func (a *app) executeDNSWithNodeCheck(ctx context.Context, c dnsConfig, report *dnsReport, provider dnsProvider, checkNodes func(context.Context, []dnsCandidate) error) error {
 	report.Warning = ""
 	var err error
 	if provider == nil {
@@ -571,9 +567,6 @@ func (a *app) executeDNSWithNodeCheck(ctx context.Context, c dnsConfig, report *
 		if err := a.dnsCheckWebsiteHealth(ctx, c, candidates); err != nil {
 			return fmt.Errorf("DNS 发布前网站复查失败: %w", err)
 		}
-	}
-	if err := checkNodes(ctx, candidates); err != nil {
-		return fmt.Errorf("DNS 发布前节点复查失败: %w", err)
 	}
 	if err := a.filterDNSAvailableNodes(ctx, candidates); err != nil {
 		return fmt.Errorf("读取可用 IP 池失败: %w", err)
@@ -689,10 +682,9 @@ func (a *app) executeDNSWithNodeCheck(ctx context.Context, c dnsConfig, report *
 	return nil
 }
 
-// DNS may narrow the available pool, but cannot publish a new node IP outside it.
 func (a *app) filterDNSAvailableNodes(ctx context.Context, items []dnsCandidate) error {
-	rows, err := a.db.Query(ctx, `SELECT DISTINCT host(p.ip) FROM shared_node_ip_pool p
- WHERE p.available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)`)
+	rows, err := a.db.Query(ctx, `SELECT DISTINCT host(p.ip) FROM node_ip_evidence p
+ WHERE p.protocol='grpc' AND p.available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)`)
 	if err != nil {
 		return err
 	}
@@ -710,7 +702,7 @@ func (a *app) filterDNSAvailableNodes(ctx context.Context, items []dnsCandidate)
 	}
 	for i := range items {
 		if items[i].Pool != "cf" && items[i].State == "healthy" && !available[items[i].IP] {
-			items[i].State, items[i].Reason = "unknown", "尚未进入可用 IP 池，暂停 DNS 入选"
+			items[i].State, items[i].Reason = "unknown", "当前节点配置没有通过证书验证的连通性结果，暂停 DNS 入选"
 		}
 	}
 	return nil

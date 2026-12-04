@@ -209,32 +209,31 @@ func TestDNSNodePublishGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	verifyPoolFixture(t, a.db)
+	if _, err = a.db.Exec(ctx, `UPDATE node_ip_pool SET certificate='{"status":"invalid"}' WHERE ip='38.59.225.138'`); err != nil {
+		t.Fatal(err)
+	}
 	fake := &dnsFakeProvider{records: []dnsRemoteRecord{{ID: "gb", Name: "gb.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", TTL: 300, Values: []string{"38.59.225.75", "38.59.225.138"}}}}
 	for _, mode := range []string{"preview", "sync"} {
-		called := false
-		check := func(ctx context.Context, items []dnsCandidate) error {
-			called = true
-			dnsCheckNodesWith(ctx, []map[string]any{{"servername": "gb.example"}}, items, func(ctx context.Context, template map[string]any, ip netip.Addr) (*certificateCheck, error) {
-				if ip.String() == "38.59.225.138" {
-					return &certificateCheck{Status: "invalid"}, errors.New("hostname mismatch")
-				}
-				return &certificateCheck{Status: "passed"}, nil
-			})
-			return nil
-		}
 		report := dnsReport{Mode: mode}
-		if err := a.executeDNSWithNodeCheck(ctx, dnsTestConfig(), &report, fake, check); err != nil {
+		if err := a.executeDNS(ctx, dnsTestConfig(), &report, fake); err != nil {
 			t.Fatal(err)
 		}
-		if !called || len(report.Records) != 1 || report.Records[0].Action != "update" || !slices.Equal(report.Records[0].Desired, []string{"38.59.225.75"}) {
+		if len(report.Records) != 1 || report.Records[0].Action != "update" || !slices.Equal(report.Records[0].Desired, []string{"38.59.225.75"}) {
 			t.Fatalf("mode=%s report=%+v", mode, report)
 		}
 		if mode == "preview" && len(fake.writes) != 0 || mode == "sync" && len(fake.writes) != 1 {
 			t.Fatal("unexpected cloud writes", fake.writes)
 		}
 	}
-	// Invalid sample configuration aborts before any cloud write.
+}
+
+func TestDNSNodeInvalidSample(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	_, err := a.db.Exec(ctx, `INSERT INTO nodes(name,address,share_uri) VALUES('invalid','sample.invalid','vless://test@sample.invalid:443?type=grpc&security=tls')`)
+	if err != nil {
+		t.Fatal(err)
+	}
 	err = a.dnsCheckNodes(ctx, []dnsCandidate{{IP: "38.59.225.75", State: "healthy"}})
 	if err == nil {
 		t.Fatal("accepted invalid gRPC sample")

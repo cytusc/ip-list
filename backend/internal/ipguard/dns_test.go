@@ -331,10 +331,7 @@ func TestDNSIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := &app{db: db}
-	// Cloud plan tests supply node health separately from live network checks.
-	execute := func(ctx context.Context, c dnsConfig, report *dnsReport, provider dnsProvider) error {
-		return a.executeDNSWithNodeCheck(ctx, c, report, provider, func(context.Context, []dnsCandidate) error { return nil })
-	}
+	execute := a.executeDNS
 	c := dnsTestConfig()
 	c.Protocol = "vless/grpc"
 	c.ProbeID = probe

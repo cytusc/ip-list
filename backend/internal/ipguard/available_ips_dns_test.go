@@ -20,6 +20,53 @@ func TestAvailableIPRejectsInvalidDNSFilter(t *testing.T) {
 	}
 }
 
+func TestDNSAdmissionUsesConnectivityEvidence(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	_, err := a.db.Exec(ctx, `INSERT INTO nodes(name,address,share_uri) VALUES
+ ('active','sample.example','vless://test@sample.example:443?type=grpc&security=tls'),
+ ('disabled','disabled.example','vless://test@disabled.example:443?type=grpc&security=tls');
+ UPDATE nodes SET enabled=false WHERE name='disabled';
+ INSERT INTO node_ip_pool(protocol,ip,available,delay_ms,checked_at,config_hash,certificate)
+ SELECT 'grpc',('8.8.4.'||ordinal)::inet,ordinal<>4,20,now(),
+ CASE WHEN ordinal=6 THEN md5('replaced') ELSE md5(share_uri) END,
+ CASE WHEN ordinal=2 THEN '{"status":"invalid"}'::jsonb WHEN ordinal=3 THEN '{}'::jsonb ELSE '{"status":"passed"}'::jsonb END
+ FROM nodes CROSS JOIN generate_series(1,7) ordinal
+ WHERE name=CASE WHEN ordinal=7 THEN 'disabled' ELSE 'active' END;
+ INSERT INTO ip_blacklist(ip) VALUES('8.8.4.5');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, health := range []string{"missing", "failed", "recovering"} {
+		t.Run(health, func(t *testing.T) {
+			if health != "missing" {
+				_, err = a.db.Exec(ctx, `WITH health AS (INSERT INTO node_ip_health(ip,samples_hash,status,checked_at)
+ SELECT '8.8.4.1',md5(string_agg(config_hash,',' ORDER BY config_hash)),$1,now() FROM node_proxy_samples
+ ON CONFLICT(ip) DO UPDATE SET status=excluded.status,checked_at=excluded.checked_at RETURNING *)
+ INSERT INTO ip_health_recovery(pool,ip,samples_hash,checked_at,ready,state)
+ SELECT 'node',ip,samples_hash,checked_at,false,'{}' FROM health
+ ON CONFLICT(pool,ip) DO UPDATE SET ready=false,checked_at=excluded.checked_at`, map[string]string{"failed": "failed", "recovering": "passed"}[health])
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			items := []dnsCandidate{}
+			for address := 1; address <= 8; address++ {
+				items = append(items, dnsCandidate{IP: fmt.Sprintf("8.8.4.%d", address), State: "healthy"})
+			}
+			items = append(items, dnsCandidate{IP: "8.8.4.1", State: "pending"}, dnsCandidate{IP: "8.8.4.8", Pool: "cf", State: "healthy"})
+			if err := a.filterDNSAvailableNodes(ctx, items); err != nil {
+				t.Fatal(err)
+			}
+			for index, want := range []string{"healthy", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "unknown", "pending", "healthy"} {
+				if items[index].State != want {
+					t.Fatalf("candidate=%+v want=%s", items[index], want)
+				}
+			}
+		})
+	}
+}
+
 func TestAvailableIPsIndependentOfDNSSync(t *testing.T) {
 	a := paginationApp(t)
 	ctx := context.Background()
@@ -131,7 +178,7 @@ func TestAvailableIPsIndependentOfDNSSync(t *testing.T) {
 	if err := a.filterDNSAvailableNodes(ctx, items); err != nil {
 		t.Fatal(err)
 	}
-	for i, want := range []string{"healthy", "unknown", "unknown", "healthy", "failed"} {
+	for i, want := range []string{"healthy", "healthy", "unknown", "healthy", "failed"} {
 		if items[i].State != want {
 			t.Fatalf("DNS gate item %d: %+v, want %s", i, items[i], want)
 		}
