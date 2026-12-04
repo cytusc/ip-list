@@ -30,7 +30,8 @@ func TestDNSCandidateProvider(t *testing.T) {
  ('broad','192.0.0.0/16','宽网段运营商',true),
  ('specific','192.0.2.0/24','精确运营商',true),
  ('disabled','192.0.2.1/32','停用运营商',false),
- ('ipv6','2001:db8::/32','IPv6 运营商',true);`)
+ ('ipv6','2001:db8::/32','IPv6 运营商',true);
+ INSERT INTO available_ip_snapshot SELECT * FROM available_ip_snapshot_source;`)
 	if err != nil {
 		t.Fatal(err)
 	}

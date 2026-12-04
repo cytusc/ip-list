@@ -15,7 +15,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import type { DNSConfig, DNSStatus, DNSReport, DNSRecord } from "@/lib/dns";
-import { protocolLabels } from "@/lib/protocol";
 import { ListPagination } from "@/components/list-pagination";
 import { usePagedList } from "@/components/use-paged-list";
 import type { PageResult } from "@/lib/pagination";
@@ -155,13 +154,6 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
           ["interval_seconds", "更新间隔（秒）", 60, 86400], ["ttl", "TTL（秒）", 60, 86400],
           ["max_ips", "每个地区每种记录最多 IP 数", 1, 50],
         ] as const).map(([key, label, min, max]) => <div key={key} className="space-y-2"><Label htmlFor={`dns-${key}`}>{label}</Label><Input id={`dns-${key}`} type="number" required min={min} max={max} value={config[key]} onChange={e => update(key, Number(e.target.value))} /></div>)}
-        <div className="space-y-2"><Label htmlFor="dns-protocol">可用 IP 协议池</Label>
-          <Select value={config.protocol || "any"} onValueChange={v => update("protocol", v === "any" ? "" : v)} disabled={pending || busy}>
-            <SelectTrigger id="dns-protocol"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="any">任一协议可用</SelectItem>
-              {Object.entries(protocolLabels).map(([v, label]) => <SelectItem key={v} value={v}>{label}</SelectItem>)}
-            </SelectContent>
-          </Select>
-        </div>
       </fieldset>
       <fieldset disabled={pending || busy} className="space-y-4 rounded-lg border bg-slate-50/50 p-4">
         <div className="flex items-center justify-between gap-4"><div><Label htmlFor="dns-website-enabled">SaaS 网站优选</Label><p className="mt-1 text-xs text-muted-foreground">向 url.{config.domain || "托管域名"} 发布符合地区要求的 HTTPS 可用 IP。</p></div><Switch id="dns-website-enabled" checked={!!config.website_enabled} onCheckedChange={v => update("website_enabled", v)} /></div>

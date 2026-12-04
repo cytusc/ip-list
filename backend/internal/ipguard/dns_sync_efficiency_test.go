@@ -33,7 +33,8 @@ func dnsEfficiencyApp(t *testing.T) *app {
  FROM unnest(ARRAY['1.1.1.1','8.8.8.8']) ip;
  INSERT INTO ip_location_overrides(ip,country) VALUES('1.1.1.1','US'),('8.8.8.8','DE');
  INSERT INTO available_ip_speed_tests(ip,duration_ms,speed_mib_s,checked_at,success)
- SELECT ip::inet,1000,20,now(),true FROM unnest(ARRAY['1.1.1.1','8.8.8.8']) ip;`)
+ SELECT ip::inet,1000,20,now(),true FROM unnest(ARRAY['1.1.1.1','8.8.8.8']) ip;
+ INSERT INTO available_ip_snapshot SELECT * FROM available_ip_snapshot_source;`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,14 +76,14 @@ func TestDNSPoolsShareProbeReads(t *testing.T) {
 	}
 	c.Protocol = "trojan/ws"
 	items, _, err = a.dnsCandidates(ctx, c)
-	if err != nil || len(items) != 1 || items[0].Pool != "cf" {
-		t.Fatalf("node protocol filter affected website: %+v err=%v", items, err)
+	if err != nil || len(items) != 3 {
+		t.Fatalf("DNS reapplied protocol admission to list IPs: %+v err=%v", items, err)
 	}
 	if _, err := a.db.Exec(ctx, "UPDATE cf_results SET delay_ms=0"); err != nil {
 		t.Fatal(err)
 	}
 	items, _, err = a.dnsCandidates(ctx, c)
-	if err != nil || len(items) != 1 || items[0].State != "healthy" {
+	if err != nil || len(items) != 3 || items[0].State != "healthy" {
 		t.Fatalf("available URL scan rejected for missing latency: %+v err=%v", items, err)
 	}
 }
@@ -154,6 +155,7 @@ func TestDNSLocationBackfillPrioritizesUnseenAndWebsite(t *testing.T) {
 	ctx := context.Background()
 	if _, err := a.db.Exec(ctx, `
  DELETE FROM ip_location_overrides;
+ UPDATE available_ip_snapshot SET country='';
  INSERT INTO cf_targets(name,url) VALUES('site','https://site.example/');
  INSERT INTO cf_results(target_id,ip,available,delay_ms,http_status,checked_at)
  SELECT id,'9.9.9.9',true,20,200,now() FROM cf_targets;`); err != nil {
@@ -187,7 +189,7 @@ func TestDNSMissingLocationDoesNotBlockCachedReplacement(t *testing.T) {
 		return nil, fmt.Errorf("external location lookup forbidden during sync")
 	})}
 	t.Cleanup(func() { http.DefaultClient = previousClient })
-	if _, err := a.db.Exec(ctx, "DELETE FROM ip_location_overrides WHERE ip='8.8.8.8'"); err != nil {
+	if _, err := a.db.Exec(ctx, "DELETE FROM ip_location_overrides WHERE ip='8.8.8.8'; UPDATE available_ip_snapshot SET country='' WHERE ip='8.8.8.8'"); err != nil {
 		t.Fatal(err)
 	}
 	fake := &dnsFakeProvider{records: []dnsRemoteRecord{
@@ -254,7 +256,7 @@ func TestDNSUsesListCountryWithoutSpeedOrLatencyFiltering(t *testing.T) {
 	a := dnsEfficiencyApp(t)
 	ctx := context.Background()
 	if _, err := a.db.Exec(ctx, `UPDATE available_ip_speed_tests SET success=false;
- INSERT INTO available_ip_snapshot(ip,country) VALUES('1.1.1.1','HK'),('8.8.8.8','HK');
+ UPDATE available_ip_snapshot SET country='HK';
  UPDATE node_ip_pool SET delay_ms=2000 WHERE ip='8.8.8.8';
  INSERT INTO dns_ip_locations(ip,country,location) VALUES('1.1.1.1','','{"status":"unavailable"}');`); err != nil {
 		t.Fatal(err)
@@ -279,4 +281,30 @@ func TestDNSUsesListCountryWithoutSpeedOrLatencyFiltering(t *testing.T) {
 			t.Fatalf("list IPs were filtered: %+v", record)
 		}
 	}
+}
+
+func TestDNSPublishesAllHongKongListIPsWithoutEvidence(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	if _, err := a.db.Exec(ctx, `INSERT INTO available_ip_snapshot(ip,country)
+ SELECT ('1.1.2.'||address)::inet,'HK' FROM generate_series(1,43) address`); err != nil {
+		t.Fatal(err)
+	}
+	config := dnsTestConfig()
+	config.MaxIPs = 50
+	config.Protocol = "vless/grpc"
+	fake := &dnsFakeProvider{}
+	report := dnsReport{Mode: "sync"}
+	if err := a.executeDNS(ctx, config, &report, fake); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Candidates) != 43 {
+		t.Fatalf("list candidates lost: %d", len(report.Candidates))
+	}
+	for _, record := range fake.writes {
+		if record.Name == "hk.reiiv.com" && len(record.Desired) == 43 {
+			return
+		}
+	}
+	t.Fatalf("Hong Kong list was not published: %+v", report.Records)
 }

@@ -22,7 +22,8 @@ func TestDNSRefusesCompleteDeletionWithLiveControl(t *testing.T) {
  SELECT id,ip::inet,false,0,now()-make_interval(secs=>age) FROM latency_probes
  CROSS JOIN unnest(ARRAY['47.243.238.144','23.129.140.165']) ip CROSS JOIN generate_series(1,301,20) age;
  INSERT INTO dns_managed_records(domain,zone_id,name,type) VALUES
- ('reiiv.com','dns-test-zone','hk.reiiv.com','A'),('reiiv.com','dns-test-zone','jp.reiiv.com','A');`)
+ ('reiiv.com','dns-test-zone','hk.reiiv.com','A'),('reiiv.com','dns-test-zone','jp.reiiv.com','A');
+ INSERT INTO available_ip_snapshot SELECT * FROM available_ip_snapshot_source;`)
 	if err != nil {
 		t.Fatal(err)
 	}

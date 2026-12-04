@@ -209,7 +209,8 @@ func TestDNSNodePublishGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = a.db.Exec(ctx, `UPDATE node_ip_pool SET certificate='{"status":"invalid"}' WHERE ip='38.59.225.138'`); err != nil {
+	if _, err = a.db.Exec(ctx, `UPDATE node_ip_pool SET certificate='{"status":"invalid"}' WHERE ip='38.59.225.138';
+ INSERT INTO available_ip_snapshot SELECT * FROM available_ip_snapshot_source`); err != nil {
 		t.Fatal(err)
 	}
 	fake := &dnsFakeProvider{records: []dnsRemoteRecord{{ID: "gb", Name: "gb.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", TTL: 300, Values: []string{"38.59.225.75", "38.59.225.138"}}}}
