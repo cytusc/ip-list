@@ -1,0 +1,140 @@
+package ipguard
+
+import (
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type dnsQueryCounter struct{ samples int }
+
+func (counter *dnsQueryCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(data.SQL, "latency_probe_results") {
+		counter.samples++
+	}
+	return ctx
+}
+
+func (*dnsQueryCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func dnsEfficiencyApp(t *testing.T) *app {
+	t.Helper()
+	a := paginationApp(t)
+	_, err := a.db.Exec(context.Background(), `
+ INSERT INTO nodes(name,address,port,share_uri) VALUES('sample','sample.invalid',443,'vless://test@sample.invalid:443?type=grpc&security=tls');
+ INSERT INTO node_ip_pool(protocol,ip,available,delay_ms,checked_at,config_hash,certificate)
+ SELECT 'grpc',ip::inet,true,20,now(),md5('vless://test@sample.invalid:443?type=grpc&security=tls'),' {"status":"passed"}'::jsonb
+ FROM unnest(ARRAY['1.1.1.1','8.8.8.8']) ip;
+ INSERT INTO latency_probes(name,token_hash,last_seen,heartbeat_at) VALUES('probe','probe',now(),now());
+ INSERT INTO latency_probe_results(probe_id,ip,success,delay_ms,checked_at)
+ SELECT id,ip::inet,true,20,now()-make_interval(secs=>age) FROM latency_probes
+ CROSS JOIN unnest(ARRAY['1.1.1.1','8.8.8.8']) ip CROSS JOIN generate_series(1,121,20) age;
+ INSERT INTO ip_location_overrides(ip,country) VALUES('1.1.1.1','US'),('8.8.8.8','DE');
+ INSERT INTO available_ip_speed_tests(ip,duration_ms,speed_mib_s,checked_at,success)
+ SELECT ip::inet,1000,20,now(),true FROM unnest(ARRAY['1.1.1.1','8.8.8.8']) ip;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func TestDNSPoolsShareProbeReads(t *testing.T) {
+	a := dnsEfficiencyApp(t)
+	ctx := context.Background()
+	if _, err := a.db.Exec(ctx, `
+ INSERT INTO cf_targets(name,url) VALUES('site','https://site.example/');
+ INSERT INTO cf_results(target_id,ip,available,delay_ms,http_status,checked_at)
+ SELECT id,'1.1.1.1',true,20,200,now() FROM cf_targets;`); err != nil {
+		t.Fatal(err)
+	}
+	counter := &dnsQueryCounter{}
+	config := a.db.Config()
+	config.ConnConfig.Tracer = counter
+	db, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	a = &app{db: db}
+	c := dnsTestConfig()
+	c.WebsiteEnabled, c.WebsiteURL = true, "https://site.example/"
+	c.Protocol = "vless/grpc"
+	items, uncertain, err := a.dnsCandidates(ctx, c)
+	if err != nil || uncertain || len(items) != 3 || counter.samples != 2 {
+		t.Fatalf("items=%+v uncertain=%v reads=%d err=%v", items, uncertain, counter.samples, err)
+	}
+	for _, item := range items {
+		if item.State != "healthy" || item.Delay != 20 {
+			t.Fatalf("shared sample changed health: %+v", item)
+		}
+	}
+	c.Protocol = "trojan/ws"
+	items, _, err = a.dnsCandidates(ctx, c)
+	if err != nil || len(items) != 1 || items[0].Pool != "cf" {
+		t.Fatalf("node protocol filter affected website: %+v err=%v", items, err)
+	}
+}
+
+func TestDNSSkipsUnchangedRecordRechecks(t *testing.T) {
+	for _, conflict := range []bool{false, true} {
+		t.Run(map[bool]string{false: "update", true: "cloud conflict"}[conflict], func(t *testing.T) {
+			a := dnsEfficiencyApp(t)
+			fake := &dnsFakeProvider{records: []dnsRemoteRecord{
+				{ID: "us", Name: "us.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", TTL: 300, Values: []string{"1.1.1.1"}},
+				{ID: "de", Name: "de.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", TTL: 300, Values: []string{"9.9.9.9"}},
+			}}
+			reads := 0
+			fake.onRecords = func() {
+				reads++
+				if conflict && reads == 2 {
+					fake.records = append([]dnsRemoteRecord(nil), fake.records...)
+					fake.records[1].Values = []string{"8.8.4.4"}
+				}
+			}
+			report := dnsReport{Mode: "sync"}
+			if err := a.executeDNS(context.Background(), dnsTestConfig(), &report, fake); err != nil {
+				t.Fatal(err)
+			}
+			if reads != 2 || len(report.Records) != 2 {
+				t.Fatalf("reads=%d report=%+v", reads, report)
+			}
+			wantWrites := 1
+			if conflict {
+				wantWrites = 0
+			}
+			if len(fake.writes) != wantWrites || report.Records[1].Action != "unchanged" || !report.Records[1].Applied {
+				t.Fatalf("writes=%+v records=%+v", fake.writes, report.Records)
+			}
+			var managed bool
+			if err := a.db.QueryRow(context.Background(), `SELECT EXISTS(SELECT 1 FROM dns_managed_records WHERE name='us.reiiv.com')`).Scan(&managed); err != nil || !managed {
+				t.Fatalf("unchanged record not adopted: managed=%v err=%v", managed, err)
+			}
+		})
+	}
+}
+
+func TestDNSSpeedRejectionSkipsLocationAndPreservesRecords(t *testing.T) {
+	a := dnsEfficiencyApp(t)
+	ctx := context.Background()
+	if _, err := a.db.Exec(ctx, `UPDATE available_ip_speed_tests SET success=false`); err != nil {
+		t.Fatal(err)
+	}
+	fake := &dnsFakeProvider{records: []dnsRemoteRecord{
+		{ID: "us", Name: "us.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", TTL: 300, Values: []string{"1.1.1.1"}},
+	}}
+	report := dnsReport{Mode: "sync"}
+	if err := a.executeDNS(ctx, dnsTestConfig(), &report, fake); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range report.Candidates {
+		if item.State != "pending" || item.Country != "" {
+			t.Fatalf("rejected candidate was located: %+v", item)
+		}
+	}
+	if len(fake.writes) != 0 || len(report.Records) != 1 || report.Records[0].Action != "hold" || report.Records[0].Desired[0] != "1.1.1.1" {
+		t.Fatalf("speed failure removed existing DNS: %+v", report)
+	}
+}

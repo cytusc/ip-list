@@ -362,7 +362,7 @@ func (a *app) cfWebsiteTargetID(ctx context.Context, websiteURL string) (string,
 }
 
 func (a *app) dnsCandidates(ctx context.Context, c dnsConfig) ([]dnsCandidate, bool, error) {
-	return a.dnsPoolCandidates(ctx, c, false)
+	return a.dnsCandidatesForPools(ctx, c, true, c.WebsiteEnabled)
 }
 
 func (a *app) dnsMonitorReady(ctx context.Context, c dnsConfig) (bool, error) {
@@ -375,11 +375,19 @@ func (a *app) dnsMonitorReady(ctx context.Context, c dnsConfig) (bool, error) {
 }
 
 func (a *app) dnsPoolCandidates(ctx context.Context, c dnsConfig, website bool) ([]dnsCandidate, bool, error) {
+	return a.dnsCandidatesForPools(ctx, c, !website, website)
+}
+
+func (a *app) dnsCandidatesForPools(ctx context.Context, c dnsConfig, node, website bool) ([]dnsCandidate, bool, error) {
 	// Expired proofs must be rechecked, not silently treated as absent/failed.
 	poolSQL := `SELECT p.ip,n.protocol,p.available FROM node_ip_evidence p CROSS JOIN (
  SELECT DISTINCT split_part(share_uri,'://',1)||'/'||COALESCE(substring(share_uri FROM '[?&]type=([^&#]+)'),'tcp') AS protocol
  FROM nodes WHERE enabled AND share_uri ~ '^(vless|trojan)://'
  ) n WHERE p.protocol='grpc'`
+	poolSQL = `SELECT ip,''::text AS pool,available FROM (` + poolSQL + `) s WHERE ($1='' OR protocol=$1)`
+	if !node {
+		poolSQL += ` AND false`
+	}
 	if website {
 		// The url record must be published from the CF target that represents
 		// the configured business URL. Falling back to the shared pool keeps
@@ -389,11 +397,10 @@ func (a *app) dnsPoolCandidates(ctx context.Context, c dnsConfig, website bool) 
 			return nil, false, targetErr
 		}
 		if targetID != "" {
-			poolSQL = `SELECT r.ip,''::text AS protocol,r.available FROM cf_results r WHERE r.target_id='` + targetID + `'::uuid AND family(r.ip)=4`
+			poolSQL += ` UNION ALL SELECT r.ip,'cf'::text AS pool,r.available FROM cf_results r WHERE r.target_id='` + targetID + `'::uuid AND family(r.ip)=4`
 		} else {
-			poolSQL = "SELECT ip,''::text AS protocol,available FROM cf_ip_pool WHERE family(ip)=4"
+			poolSQL += ` UNION ALL SELECT ip,'cf'::text AS pool,available FROM cf_ip_pool WHERE family(ip)=4`
 		}
-		c.Protocol = ""
 	}
 
 	// An empty pool must not turn a monitoring outage into record deletions.
@@ -401,21 +408,21 @@ func (a *app) dnsPoolCandidates(ctx context.Context, c dnsConfig, website bool) 
 	if err != nil {
 		return nil, false, err
 	}
-	rows, err := a.db.Query(ctx, `SELECT DISTINCT host(s.ip),COALESCE(info.provider,'') FROM (`+poolSQL+`) s `+networkInfoJoin+` WHERE s.available
- AND ($1='' OR s.protocol=$1) AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip) ORDER BY host(s.ip)`, c.Protocol)
+	rows, err := a.db.Query(ctx, `SELECT DISTINCT host(s.ip),COALESCE(info.provider,''),s.pool FROM (`+poolSQL+`) s `+networkInfoJoin+` WHERE s.available
+ AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip) ORDER BY host(s.ip),s.pool`, c.Protocol)
 	if err != nil {
 		return nil, false, err
 	}
 	items := []dnsCandidate{}
-	index := map[string]int{}
+	index := map[string][]int{}
 	for rows.Next() {
-		var ip, provider string
-		if err = rows.Scan(&ip, &provider); err != nil {
+		var ip, provider, pool string
+		if err = rows.Scan(&ip, &provider, &pool); err != nil {
 			rows.Close()
 			return nil, false, err
 		}
-		index[ip] = len(items)
-		items = append(items, dnsCandidate{IP: ip, Provider: provider, State: "unknown", Reason: "没有在线探针的新鲜完整采样"})
+		index[ip] = append(index[ip], len(items))
+		items = append(items, dnsCandidate{IP: ip, Provider: provider, Pool: pool, State: "unknown", Reason: "没有在线探针的新鲜完整采样"})
 	}
 	err = rows.Err()
 	rows.Close()
@@ -439,7 +446,7 @@ func (a *app) dnsPoolCandidates(ctx context.Context, c dnsConfig, website bool) 
  SELECT host(t.ip),p.fresh,COALESCE(samples.data,'[]'::jsonb),
  EXISTS(SELECT 1 FROM controls ok WHERE ok.probe_id=p.id AND ok.ip<>t.ip AND ok.success)
  FROM probes p CROSS JOIN (SELECT DISTINCT ip FROM (`+poolSQL+`) s WHERE available
- AND ($1='' OR protocol=$1) AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)) t
+ AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)) t
  LEFT JOIN LATERAL (SELECT jsonb_agg(jsonb_build_object('At',checked_at,'Success',success,'Delay',delay_ms) ORDER BY checked_at,id) AS data
  FROM latency_probe_results WHERE probe_id=p.id AND ip=t.ip AND mode=p.mode AND tcp_port=CASE WHEN p.mode='tcp' THEN p.tcp_port ELSE 0 END
  AND checked_at>=now()-make_interval(mins=>$3)) samples ON true`, c.Protocol, c.ProbeID, max(c.Window, 10))
@@ -464,17 +471,15 @@ func (a *app) dnsPoolCandidates(ctx context.Context, c dnsConfig, website bool) 
 		uncorroborated := (state == "failed" || state == "pending") && !otherTargetOK
 		state = dnsCorroborateFailure(state, otherTargetOK)
 		states[ip] = append(states[ip], state)
-		i, ok := index[ip]
-		if !ok {
-			continue
-		}
-		if uncorroborated && items[i].State != "healthy" {
-			items[i].Reason = "探针近期没有其他目标成功，无法区分探针网络异常与 IP 故障"
-		}
-		if state == "healthy" && (items[i].State != "healthy" || delay < items[i].Delay) {
-			items[i].State = "healthy"
-			items[i].Delay = delay
-			items[i].Reason = "平均延迟按成功样本 P95 剔除峰值后计算"
+		for _, i := range index[ip] {
+			if uncorroborated && items[i].State != "healthy" {
+				items[i].Reason = "探针近期没有其他目标成功，无法区分探针网络异常与 IP 故障"
+			}
+			if state == "healthy" && (items[i].State != "healthy" || delay < items[i].Delay) {
+				items[i].State = "healthy"
+				items[i].Delay = delay
+				items[i].Reason = "平均延迟按成功样本 P95 剔除峰值后计算"
+			}
 		}
 	}
 	if err == nil {
@@ -485,9 +490,6 @@ func (a *app) dnsPoolCandidates(ctx context.Context, c dnsConfig, website bool) 
 		return nil, false, err
 	}
 	for i := range items {
-		if website {
-			items[i].Pool = "cf"
-		}
 		if items[i].State == "healthy" {
 			continue
 		}
@@ -555,21 +557,15 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	}
 	report.Candidates = candidates
 	if c.WebsiteEnabled {
-		website, websiteUncertain, websiteErr := a.dnsPoolCandidates(ctx, c, true)
-		if websiteErr != nil {
-			return fmt.Errorf("读取网站探针采样失败: %w", websiteErr)
-		}
-		candidates = append(candidates, website...)
-		report.Candidates = candidates
-		uncertain = uncertain || websiteUncertain
-	}
-	if c.WebsiteEnabled {
 		if err := a.dnsCheckWebsiteHealth(ctx, c, candidates); err != nil {
 			return fmt.Errorf("DNS 发布前网站复查失败: %w", err)
 		}
 	}
 	if err := a.filterDNSAvailableNodes(ctx, candidates); err != nil {
 		return fmt.Errorf("读取可用 IP 池失败: %w", err)
+	}
+	if err := a.filterDNSSlowIPs(ctx, candidates); err != nil {
+		return fmt.Errorf("读取下载测速结果失败: %w", err)
 	}
 	// Resolve each IP once even when it belongs to both pools. A lookup failure
 	// affects this IP only: retain it if published, and block new grouping.
@@ -616,9 +612,6 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	if err := a.filterDNSSlowIPs(ctx, candidates); err != nil {
-		return fmt.Errorf("读取下载测速结果失败: %w", err)
-	}
 	dnsSelectLatency(candidates)
 	report.Candidates = candidates
 	report.Records = dnsBuildPlan(c, candidates, remote, nil, uncertain)
@@ -640,29 +633,29 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 		if r.Action == "hold" {
 			continue
 		}
-		// Check the target again after potentially slow probe/geolocation work.
-		// Huawei DNS has no conditional update; this narrows concurrent-edit races.
-		latest, readErr := provider.Records(ctx, zone)
-		if readErr != nil {
-			return readErr
-		}
-		if !dnsSameRemote(remote, latest, r.Name, r.Type) {
-			r.Action = "hold"
-			r.Reason = "云端解析在检查期间发生变化，下轮重新核对"
-			continue
-		}
-		ready, readyErr := a.dnsMonitorReady(ctx, c)
-		if readyErr != nil {
-			return fmt.Errorf("复查依据探针状态失败: %w", readyErr)
-		}
-		if !ready {
-			r.Action = "hold"
-			r.Desired = append([]string{}, r.Current...)
-			r.Reason = dnsMonitorUnavailable
-			report.Warning = dnsMonitorUnavailable
-			continue
-		}
 		if r.Action != "unchanged" {
+			// Check the target again after potentially slow probe/geolocation work.
+			// Huawei DNS has no conditional update; this narrows concurrent-edit races.
+			latest, readErr := provider.Records(ctx, zone)
+			if readErr != nil {
+				return readErr
+			}
+			if !dnsSameRemote(remote, latest, r.Name, r.Type) {
+				r.Action = "hold"
+				r.Reason = "云端解析在检查期间发生变化，下轮重新核对"
+				continue
+			}
+			ready, readyErr := a.dnsMonitorReady(ctx, c)
+			if readyErr != nil {
+				return fmt.Errorf("复查依据探针状态失败: %w", readyErr)
+			}
+			if !ready {
+				r.Action = "hold"
+				r.Desired = append([]string{}, r.Current...)
+				r.Reason = dnsMonitorUnavailable
+				report.Warning = dnsMonitorUnavailable
+				continue
+			}
 			if err = provider.Apply(ctx, zone, *r, c.TTL); err != nil {
 				r.Reason = "云端写入失败"
 				return fmt.Errorf("同步 %s %s 失败：%w", r.Name, r.Type, err)
