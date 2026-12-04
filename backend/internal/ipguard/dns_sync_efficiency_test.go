@@ -122,6 +122,25 @@ func TestDNSWebsiteSyncReusesScan(t *testing.T) {
 	}
 }
 
+func TestDNSCachedCountriesPreserveLocationPolicy(t *testing.T) {
+	a := dnsEfficiencyApp(t)
+	ctx := context.Background()
+	if _, err := a.db.Exec(ctx, `
+ INSERT INTO dns_ip_locations(ip,country,policy_version,location,checked_at) VALUES
+ ('1.1.1.1','JP',$1,'{"status":"confirmed"}',now()),
+ ('9.9.9.9','HK',$1,'{"status":"confirmed"}',now()),
+ ('9.9.9.10','HK',$1,'{"status":"conflict"}',now()),
+ ('9.9.9.11','HK',$1,'{"status":"confirmed"}',now()-interval '25 hours'),
+ ('9.9.9.12','HK',$1-1,'{"status":"confirmed"}',now()),
+ ('9.9.9.13','',$1,'{"status":"insufficient"}',now())`, ipLocationPolicyVersion); err != nil {
+		t.Fatal(err)
+	}
+	countries, err := a.dnsCachedCountries(ctx, []string{"1.1.1.1", "8.8.8.8", "9.9.9.9", "9.9.9.10", "9.9.9.11", "9.9.9.12", "9.9.9.13"})
+	if err != nil || len(countries) != 3 || countries["1.1.1.1"] != "US" || countries["8.8.8.8"] != "DE" || countries["9.9.9.9"] != "HK" {
+		t.Fatalf("countries=%v err=%v", countries, err)
+	}
+}
+
 func TestDNSSkipsUnchangedRecordRechecks(t *testing.T) {
 	for _, conflict := range []bool{false, true} {
 		t.Run(map[bool]string{false: "update", true: "cloud conflict"}[conflict], func(t *testing.T) {

@@ -433,6 +433,30 @@ func (a *app) dnsLocation(ctx context.Context, ip string) (string, error) {
 	return location.Country, nil
 }
 
+func (a *app) dnsCachedCountries(ctx context.Context, ips []string) (map[string]string, error) {
+	rows, err := a.db.Query(ctx, `SELECT s.ip,COALESCE(o.country,l.country,'')
+ FROM unnest($1::text[]) s(ip)
+ LEFT JOIN ip_location_overrides o ON o.ip=s.ip::inet
+ LEFT JOIN dns_ip_locations l ON l.ip=s.ip::inet AND l.policy_version=$2
+ AND l.checked_at>now()-interval '24 hours'
+ AND COALESCE(l.location->>'status','') NOT IN ('conflict','insufficient')`, ips, ipLocationPolicyVersion)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	countries := map[string]string{}
+	for rows.Next() {
+		var ip, country string
+		if err := rows.Scan(&ip, &country); err != nil {
+			return nil, err
+		}
+		if dnsCountry(country) != "" {
+			countries[ip] = country
+		}
+	}
+	return countries, rows.Err()
+}
+
 func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, provider dnsProvider) error {
 	report.Warning = ""
 	var err error
@@ -460,16 +484,30 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	}
 	// Resolve each IP once even when it belongs to both pools. A lookup failure
 	// affects this IP only: retain it if published, and block new grouping.
-	geoCtx, stopGeo := context.WithTimeout(ctx, 10*time.Second)
-	defer stopGeo()
 	byIP := map[string][]int{}
 	for i := range candidates {
 		if candidates[i].State != "failed" && candidates[i].State != "pending" {
 			byIP[candidates[i].IP] = append(byIP[candidates[i].IP], i)
 		}
 	}
+	ips := make([]string, 0, len(byIP))
+	for ip := range byIP {
+		ips = append(ips, ip)
+	}
+	countries, err := a.dnsCachedCountries(ctx, ips)
+	if err != nil {
+		return fmt.Errorf("读取地区缓存失败: %w", err)
+	}
+	geoCtx, stopGeo := context.WithTimeout(ctx, 10*time.Second)
+	defer stopGeo()
 	jobs := make(chan string, len(byIP))
 	for ip := range byIP {
+		if country := countries[ip]; country != "" {
+			for _, index := range byIP[ip] {
+				candidates[index].Country = country
+			}
+			continue
+		}
 		jobs <- ip
 	}
 	close(jobs)
