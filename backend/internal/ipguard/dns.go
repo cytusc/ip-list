@@ -374,13 +374,7 @@ func (a *app) dnsCandidatesForPools(ctx context.Context, c dnsConfig, node, webs
 		poolSQL += ` AND false`
 	}
 	if website {
-		targetID, targetErr := a.cfWebsiteTargetID(ctx, c.WebsiteURL)
-		if targetErr != nil {
-			return nil, false, targetErr
-		}
-		if targetID != "" {
-			poolSQL += ` UNION ALL SELECT r.ip,'cf'::text AS pool,r.available,r.delay_ms FROM cf_results r WHERE r.target_id='` + targetID + `'::uuid AND family(r.ip)=4`
-		}
+		poolSQL += ` UNION ALL SELECT ip,'cf'::text,true,0::float8 FROM available_ip_snapshot WHERE family(ip)=4`
 	}
 
 	rows, err := a.db.Query(ctx, `SELECT host(s.ip),COALESCE(info.provider,''),s.pool,min(s.delay_ms) FROM (`+poolSQL+`) s `+networkInfoJoin+` WHERE s.available
@@ -394,10 +388,6 @@ func (a *app) dnsCandidatesForPools(ctx context.Context, c dnsConfig, node, webs
 		if err = rows.Scan(&item.IP, &item.Provider, &item.Pool, &item.Delay); err != nil {
 			rows.Close()
 			return nil, false, err
-		}
-		if item.Pool == "cf" {
-			item.HTTPSState, item.HTTPSURL = "healthy", c.WebsiteURL
-			item.HTTPSReason = "复用该业务 URL 的 CF HTTPS 扫描结果"
 		}
 		items = append(items, item)
 	}
@@ -509,6 +499,11 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 		return fmt.Errorf("读取可用列表 P95 延迟失败: %w", err)
 	}
 	dnsSelectLatency(candidates)
+	if c.WebsiteEnabled {
+		if err = a.checkDNSWebsite(ctx, c, candidates); err != nil {
+			return fmt.Errorf("网站可用性检测失败: %w", err)
+		}
+	}
 	if err = a.filterDNSSlowIPs(ctx, candidates); err != nil {
 		return fmt.Errorf("读取已有下载测速结果失败: %w", err)
 	}

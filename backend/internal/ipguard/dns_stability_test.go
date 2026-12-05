@@ -116,6 +116,7 @@ func TestDNSSelectedProbeOutage(t *testing.T) {
  INSERT INTO cf_targets(name,url) VALUES('site','https://site.example/');
  INSERT INTO cf_results(target_id,ip,available,delay_ms,http_status,checked_at)
  SELECT id,'103.26.8.38',true,65,200,now() FROM cf_targets;
+ INSERT INTO available_ip_snapshot(ip) VALUES('103.26.8.38');
  INSERT INTO latency_probe_results(probe_id,ip,success,delay_ms,checked_at)
  SELECT p.id,ip::inet,p.name='other' OR ip='1.1.1.1',65,now()-make_interval(secs=>age)
  FROM latency_probes p CROSS JOIN unnest(ARRAY['103.26.8.38','1.1.1.1']) ip CROSS JOIN generate_series(1,601,20) age`)
@@ -158,6 +159,7 @@ func TestDNSLatestControlEvidence(t *testing.T) {
  INSERT INTO cf_targets(name,url) VALUES('site','https://site.example/');
  INSERT INTO cf_results(target_id,ip,available,delay_ms,http_status,checked_at)
  SELECT id,'103.26.8.38',true,65,200,now() FROM cf_targets;
+ INSERT INTO available_ip_snapshot(ip) VALUES('103.26.8.38');
  INSERT INTO latency_probes(name,token_hash,last_seen,heartbeat_at) VALUES('control','control',now(),now());
  INSERT INTO latency_probe_results(probe_id,ip,success,delay_ms,checked_at)
  SELECT id,'103.26.8.38',false,0,now()-make_interval(secs=>age)

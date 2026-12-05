@@ -66,27 +66,24 @@ func TestDNSPoolsShareProbeReads(t *testing.T) {
 	c.WebsiteEnabled, c.WebsiteURL = true, "https://site.example/"
 	c.Protocol = "vless/grpc"
 	items, uncertain, err := a.dnsCandidates(ctx, c)
-	if err != nil || uncertain || len(items) != 3 || counter.samples != 0 {
+	if err != nil || uncertain || len(items) != 4 || counter.samples != 0 {
 		t.Fatalf("items=%+v uncertain=%v reads=%d err=%v", items, uncertain, counter.samples, err)
 	}
 	for _, item := range items {
-		if item.State != "healthy" || item.Delay != 20 {
+		if item.State != "healthy" || (item.Pool != "cf" && item.Delay != 20) {
 			t.Fatalf("shared sample changed health: %+v", item)
-		}
-		if item.Pool == "cf" && (item.HTTPSState != "healthy" || item.HTTPSURL != c.WebsiteURL) {
-			t.Fatalf("website scan evidence not reused: %+v", item)
 		}
 	}
 	c.Protocol = "trojan/ws"
 	items, _, err = a.dnsCandidates(ctx, c)
-	if err != nil || len(items) != 3 {
+	if err != nil || len(items) != 4 {
 		t.Fatalf("DNS reapplied protocol admission to list IPs: %+v err=%v", items, err)
 	}
 	if _, err := a.db.Exec(ctx, "UPDATE cf_results SET delay_ms=0"); err != nil {
 		t.Fatal(err)
 	}
 	items, _, err = a.dnsCandidates(ctx, c)
-	if err != nil || len(items) != 3 || items[0].State != "healthy" {
+	if err != nil || len(items) != 4 || items[0].State != "healthy" {
 		t.Fatalf("available URL scan rejected for missing latency: %+v err=%v", items, err)
 	}
 }
