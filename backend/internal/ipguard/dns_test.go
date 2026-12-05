@@ -287,9 +287,12 @@ func TestDNSIntegration(t *testing.T) {
 	a := paginationApp(t)
 	ctx := context.Background()
 	db := a.db
-	protocol := "dns/test"
-	_, err := db.Exec(ctx, `INSERT INTO node_ip_pool(protocol,ip,available,delay_ms,checked_at) VALUES
- ('dns/test','191.222.220.126',true,39,now()),('dns/test','103.135.251.114',true,39,now()),('dns/test','8.8.8.8',true,39,now());
+	protocol := "grpc"
+	_, err := db.Exec(ctx, `INSERT INTO nodes(name,address,share_uri)
+ VALUES('sample','sample.invalid','vless://test@sample.invalid:443?type=grpc&security=tls');
+ INSERT INTO node_ip_pool(protocol,ip,available,delay_ms,checked_at,config_hash,certificate)
+ SELECT 'grpc',ip::inet,true,39,now(),md5(share_uri),'{"status":"passed"}' FROM nodes
+ CROSS JOIN unnest(ARRAY['191.222.220.126','103.135.251.114','8.8.8.8']) ip;
  INSERT INTO dns_ip_locations(ip,country,policy_version) VALUES('191.222.220.126','HK',3),('8.8.8.8','US',3) ON CONFLICT(ip) DO UPDATE SET country=excluded.country,policy_version=excluded.policy_version,checked_at=now()`)
 	if err != nil {
 		t.Fatal(err)

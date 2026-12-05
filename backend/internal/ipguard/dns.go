@@ -495,6 +495,9 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if err = a.filterDNSAvailableNodes(ctx, candidates); err != nil {
+		return fmt.Errorf("读取已有节点复查结果失败: %w", err)
+	}
 	if err = a.loadDNSListLatency(ctx, candidates); err != nil {
 		return fmt.Errorf("读取可用列表 P95 延迟失败: %w", err)
 	}
@@ -564,7 +567,10 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 
 func (a *app) filterDNSAvailableNodes(ctx context.Context, items []dnsCandidate) error {
 	rows, err := a.db.Query(ctx, `SELECT DISTINCT host(p.ip) FROM node_ip_evidence p
- WHERE p.protocol='grpc' AND p.available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)`)
+ WHERE p.protocol='grpc' AND p.available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)
+ AND NOT EXISTS(SELECT 1 FROM node_ip_health h WHERE h.ip=p.ip AND h.status<>'passed'
+ AND h.checked_at>=p.checked_at
+ AND h.samples_hash=(SELECT md5(string_agg(config_hash,',' ORDER BY config_hash)) FROM node_proxy_samples))`)
 	if err != nil {
 		return err
 	}
@@ -582,7 +588,7 @@ func (a *app) filterDNSAvailableNodes(ctx context.Context, items []dnsCandidate)
 	}
 	for i := range items {
 		if items[i].Pool != "cf" && items[i].State == "healthy" && !available[items[i].IP] {
-			items[i].State, items[i].Reason = "unknown", "当前节点配置没有通过证书验证的连通性结果，暂停 DNS 入选"
+			items[i].State, items[i].Reason = "pending", "已有连通性结果失效或后台节点复查未通过，等待后台更新后再进入 DNS"
 		}
 	}
 	return nil

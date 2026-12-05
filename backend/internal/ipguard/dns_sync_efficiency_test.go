@@ -341,6 +341,9 @@ func TestDNSReusesListP95AndLatestSpeed(t *testing.T) {
  ('43.100.53.46',39.79,1.24,true),('47.86.10.14',40.55,5.53,true),
  ('47.75.104.211',40.91,5.30,false),('47.75.125.163',44.98,1.12,true),
  ('150.109.117.145',44.81,2.44,true),('1.1.1.1',44,10,true);
+ INSERT INTO nodes(name,address,share_uri) VALUES('sample','sample.invalid','vless://test@sample.invalid:443?type=grpc&security=tls');
+ INSERT INTO node_ip_pool(protocol,ip,available,delay_ms,checked_at,config_hash,certificate)
+ SELECT 'grpc',ip,true,719,now(),md5('vless://test@sample.invalid:443?type=grpc&security=tls'),'{"status":"passed"}' FROM measurements;
  INSERT INTO available_ip_snapshot(ip,country,checks)
  SELECT ip,'HK','[{"delay_ms":719}]' FROM measurements;
  INSERT INTO available_ip_speed_tests(ip,duration_ms,speed_mib_s,success,last_success_at,checked_at)
@@ -380,6 +383,92 @@ func TestDNSReusesListP95AndLatestSpeed(t *testing.T) {
 		}
 		if item.IP == "1.1.1.1" && item.State != "pending" {
 			t.Fatalf("fast download bypassed P95 threshold: %+v", item)
+		}
+	}
+}
+
+func TestDNSReusesLatestNodeHealthWithoutRechecking(t *testing.T) {
+	a := dnsEfficiencyApp(t)
+	ctx := context.Background()
+	if _, err := a.db.Exec(ctx, `UPDATE available_ip_snapshot SET country='HK';
+ UPDATE node_ip_pool SET checked_at=now()-interval '1 hour'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, status, hash, age string
+		rejected                bool
+	}{
+		{"failed after scan", "failed", "current", "1 minute", true},
+		{"incomplete after scan", "unknown", "current", "1 minute", true},
+		{"passed after scan", "passed", "current", "1 minute", false},
+		{"failure before scan", "failed", "current", "2 hours", false},
+		{"failure from old samples", "failed", "old", "1 minute", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := a.db.Exec(ctx, `INSERT INTO node_ip_health(ip,samples_hash,status,checked_at)
+ SELECT '8.8.8.8',CASE WHEN $1='current' THEN md5(string_agg(config_hash,',' ORDER BY config_hash)) ELSE 'old' END,
+ $2,now()-$3::interval FROM node_proxy_samples
+ ON CONFLICT(ip) DO UPDATE SET samples_hash=excluded.samples_hash,status=excluded.status,checked_at=excluded.checked_at`, test.hash, test.status, test.age); err != nil {
+				t.Fatal(err)
+			}
+			fake := &dnsFakeProvider{records: []dnsRemoteRecord{
+				{ID: "hk", Name: "hk.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", Values: []string{"8.8.8.8"}},
+			}}
+			report := dnsReport{Mode: "sync"}
+			if err := a.executeDNS(ctx, dnsTestConfig(), &report, fake); err != nil {
+				t.Fatal(err)
+			}
+			for _, candidate := range report.Candidates {
+				if len(candidate.HealthAttempts) != 0 {
+					t.Fatalf("DNS repeated node checks: %+v", candidate)
+				}
+			}
+			want := []string{"1.1.1.1", "8.8.8.8"}
+			if test.rejected {
+				want = []string{"1.1.1.1"}
+			}
+			for _, record := range report.Records {
+				if !sameSet(record.Desired, want) {
+					t.Fatalf("cached health not honored: %+v", report)
+				}
+			}
+			if len(report.Records) == 0 {
+				t.Fatal("missing DNS plan")
+			}
+		})
+	}
+}
+
+func TestDNSRejectsStaleSnapshotCertificateAndPreservesEmptyGroup(t *testing.T) {
+	a := dnsEfficiencyApp(t)
+	ctx := context.Background()
+	if _, err := a.db.Exec(ctx, `UPDATE available_ip_snapshot SET country='HK';
+ UPDATE node_ip_pool SET certificate='{"status":"invalid"}' WHERE ip='8.8.8.8'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, replacement := range []bool{true, false} {
+		if !replacement {
+			if _, err := a.db.Exec(ctx, `UPDATE node_ip_pool SET available=false WHERE ip='1.1.1.1'`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		fake := &dnsFakeProvider{records: []dnsRemoteRecord{
+			{ID: "hk", Name: "hk.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", Values: []string{"8.8.8.8"}},
+		}}
+		report := dnsReport{Mode: "sync"}
+		if err := a.executeDNS(ctx, dnsTestConfig(), &report, fake); err != nil {
+			t.Fatal(err)
+		}
+		for _, record := range report.Records {
+			if replacement && !sameSet(record.Desired, []string{"1.1.1.1"}) {
+				t.Fatalf("stale certificate was published: %+v", report)
+			}
+			if !replacement && (record.Action != "hold" || !sameSet(record.Desired, []string{"8.8.8.8"})) {
+				t.Fatalf("empty group lost its records: %+v", report)
+			}
+		}
+		if len(report.Records) == 0 || (!replacement && len(fake.writes) != 0) {
+			t.Fatalf("unexpected cloud writes: %+v", report)
 		}
 	}
 }
