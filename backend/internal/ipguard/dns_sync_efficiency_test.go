@@ -135,6 +135,33 @@ func TestDNSWebsiteSyncReusesScan(t *testing.T) {
 	}
 }
 
+func TestDNSWebsiteUsesListP95(t *testing.T) {
+	a := dnsEfficiencyApp(t)
+	ctx := context.Background()
+	if _, err := a.db.Exec(ctx, `
+ UPDATE latency_probe_results SET delay_ms=35 WHERE ip='8.8.8.8';
+ INSERT INTO latency_probe_results(probe_id,ip,delay_ms,success,checked_at)
+ SELECT id,'9.9.9.9',70,true,now() FROM latency_probes;`); err != nil {
+		t.Fatal(err)
+	}
+	items := []dnsCandidate{
+		{IP: "1.1.1.1", Pool: "cf", Country: "HK", State: "healthy", Delay: 1000},
+		{IP: "8.8.8.8", Pool: "cf", Country: "HK", State: "healthy", Delay: 1001},
+		{IP: "9.9.9.9", Pool: "cf", Country: "JP", State: "healthy", Delay: 2000},
+		{IP: "9.9.9.10", Pool: "cf", Country: "SG", State: "healthy", Delay: 1},
+	}
+	if err := a.loadDNSListLatency(ctx, items); err != nil {
+		t.Fatal(err)
+	}
+	dnsSelectLatency(items)
+	if items[0].Delay != 20 || items[0].State != "healthy" ||
+		items[1].Delay != 35 || items[1].State != "pending" ||
+		items[2].Delay != 70 || items[2].State != "healthy" ||
+		items[3].State != "pending" {
+		t.Fatalf("website P95 selection: %+v", items)
+	}
+}
+
 func TestDNSCachedCountriesPreserveLocationPolicy(t *testing.T) {
 	a := dnsEfficiencyApp(t)
 	ctx := context.Background()

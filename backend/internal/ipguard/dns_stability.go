@@ -13,7 +13,7 @@ import (
 func (a *app) loadDNSListLatency(ctx context.Context, items []dnsCandidate) error {
 	ips := []string{}
 	for _, item := range items {
-		if item.Pool != "cf" && item.State == "healthy" {
+		if item.State == "healthy" {
 			ips = append(ips, item.IP)
 		}
 	}
@@ -49,13 +49,13 @@ func (a *app) loadDNSListLatency(ctx context.Context, items []dnsCandidate) erro
 	}
 	for index := range items {
 		item := &items[index]
-		if item.Pool == "cf" || item.State != "healthy" {
+		if item.State != "healthy" {
 			continue
 		}
 		if delay, ok := delays[item.IP]; ok {
 			item.Delay = delay
 		} else {
-			item.State, item.Reason = "pending", "可用 IP 列表暂无 P95 平均延迟，暂不进入节点 DNS"
+			item.State, item.Reason = "pending", "可用 IP 列表暂无 P95 平均延迟，暂不进入 DNS"
 		}
 	}
 	return nil
@@ -119,11 +119,7 @@ func dnsSelectLatency(candidates []dnsCandidate) {
 		if dnsAsiaPacific(item.Country) {
 			margin = 10
 		}
-		metric := "列表 P95 平均延迟"
-		if item.Pool == "cf" {
-			metric = "CF HTTPS 扫描延迟"
-		}
-		item.Reason = fmt.Sprintf("%s %.1f ms，%s 地区最低 %.1f ms，上限 %.1f ms", metric, item.Delay, strings.ToUpper(item.Country), minimum, minimum+margin)
+		item.Reason = fmt.Sprintf("列表 P95 平均延迟 %.1f ms，%s 地区最低 %.1f ms，上限 %.1f ms", item.Delay, strings.ToUpper(item.Country), minimum, minimum+margin)
 		if item.Delay > minimum+margin {
 			item.State = "pending"
 			item.Reason = "超过地区延迟门槛：" + item.Reason
