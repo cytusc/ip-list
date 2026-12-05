@@ -567,10 +567,7 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 
 func (a *app) filterDNSAvailableNodes(ctx context.Context, items []dnsCandidate) error {
 	rows, err := a.db.Query(ctx, `SELECT DISTINCT host(p.ip) FROM node_ip_evidence p
- WHERE p.protocol='grpc' AND p.available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)
- AND NOT EXISTS(SELECT 1 FROM node_ip_health h WHERE h.ip=p.ip AND h.status<>'passed'
- AND h.checked_at>=p.checked_at
- AND h.samples_hash=(SELECT md5(string_agg(config_hash,',' ORDER BY config_hash)) FROM node_proxy_samples))`)
+ WHERE p.protocol='grpc' AND p.available AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)`)
 	if err != nil {
 		return err
 	}
@@ -588,7 +585,7 @@ func (a *app) filterDNSAvailableNodes(ctx context.Context, items []dnsCandidate)
 	}
 	for i := range items {
 		if items[i].Pool != "cf" && items[i].State == "healthy" && !available[items[i].IP] {
-			items[i].State, items[i].Reason = "pending", "已有连通性结果失效或后台节点复查未通过，等待后台更新后再进入 DNS"
+			items[i].State, items[i].Reason = "pending", "已有连通性结果失效，等待可用列表更新后再进入 DNS"
 		}
 	}
 	return nil

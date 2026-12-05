@@ -1880,7 +1880,7 @@ async fn available_ip_data(
              'success',st.success,'last_success_at',st.last_success_at) END AS speed_test,
            CASE upper(c.country)
              WHEN 'HK' THEN COALESCE(st.success AND st.speed_mib_s > 10,false)
-             WHEN 'SG' THEN COALESCE(st.success AND st.speed_mib_s >= 7,false)
+             WHEN 'SG' THEN COALESCE(st.success AND st.speed_mib_s >= 3,false)
              ELSE COALESCE(st.success AND st.speed_mib_s >= 9,false)
            END AS speed_passed,
            'unknown'::text AS node_dns_status,'unknown'::text AS url_dns_status

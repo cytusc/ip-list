@@ -18,6 +18,7 @@ type ipCheck struct {
 }
 
 type availableIP struct {
+	Country     string                `json:"-"`
 	ASN         string                `json:"asn"`
 	Provider    string                `json:"provider"`
 	IP          string                `json:"ip"`
@@ -208,7 +209,7 @@ func (a *app) availableIPs(w http.ResponseWriter, r *http.Request) {
 	rows, err := a.db.Query(r.Context(), candidatesSQL+`, selected AS MATERIALIZED (
  SELECT info.*,row_number() OVER (ORDER BY `+order+`) AS position
  FROM dns_filtered info `+ranking+` ORDER BY `+order+` LIMIT $6 OFFSET $7)
- SELECT host(s.ip),s.asn,s.provider,s.checks::text
+ SELECT host(s.ip),s.asn,s.provider,s.checks::text,s.country
  FROM selected s ORDER BY s.position`, append(args, p.Size, p.Offset())...)
 	if err != nil {
 		dbError(w, err)
@@ -217,12 +218,12 @@ func (a *app) availableIPs(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	items := []availableIP{}
 	for rows.Next() {
-		var ip, asn, provider, checksRaw string
-		if err = rows.Scan(&ip, &asn, &provider, &checksRaw); err != nil {
+		var ip, asn, provider, checksRaw, country string
+		if err = rows.Scan(&ip, &asn, &provider, &checksRaw, &country); err != nil {
 			dbError(w, err)
 			return
 		}
-		items = append(items, availableIP{IP: ip, ASN: asn, Provider: provider, Checks: decodeSnapshotChecks(checksRaw)})
+		items = append(items, availableIP{IP: ip, ASN: asn, Provider: provider, Country: country, Checks: decodeSnapshotChecks(checksRaw)})
 	}
 	if err = rows.Err(); err != nil {
 		dbError(w, err)

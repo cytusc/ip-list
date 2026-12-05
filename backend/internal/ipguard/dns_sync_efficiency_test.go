@@ -387,7 +387,7 @@ func TestDNSReusesListP95AndLatestSpeed(t *testing.T) {
 	}
 }
 
-func TestDNSReusesLatestNodeHealthWithoutRechecking(t *testing.T) {
+func TestDNSUsesAvailableListWithoutSecondHealthGate(t *testing.T) {
 	a := dnsEfficiencyApp(t)
 	ctx := context.Background()
 	if _, err := a.db.Exec(ctx, `UPDATE available_ip_snapshot SET country='HK';
@@ -396,13 +396,12 @@ func TestDNSReusesLatestNodeHealthWithoutRechecking(t *testing.T) {
 	}
 	for _, test := range []struct {
 		name, status, hash, age string
-		rejected                bool
 	}{
-		{"failed after scan", "failed", "current", "1 minute", true},
-		{"incomplete after scan", "unknown", "current", "1 minute", true},
-		{"passed after scan", "passed", "current", "1 minute", false},
-		{"failure before scan", "failed", "current", "2 hours", false},
-		{"failure from old samples", "failed", "old", "1 minute", false},
+		{"failed after scan", "failed", "current", "1 minute"},
+		{"incomplete after scan", "unknown", "current", "1 minute"},
+		{"passed after scan", "passed", "current", "1 minute"},
+		{"failure before scan", "failed", "current", "2 hours"},
+		{"failure from old samples", "failed", "old", "1 minute"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if _, err := a.db.Exec(ctx, `INSERT INTO node_ip_health(ip,samples_hash,status,checked_at)
@@ -424,12 +423,9 @@ func TestDNSReusesLatestNodeHealthWithoutRechecking(t *testing.T) {
 				}
 			}
 			want := []string{"1.1.1.1", "8.8.8.8"}
-			if test.rejected {
-				want = []string{"1.1.1.1"}
-			}
 			for _, record := range report.Records {
 				if !sameSet(record.Desired, want) {
-					t.Fatalf("cached health not honored: %+v", report)
+					t.Fatalf("available list rejected by second health gate: %+v", report)
 				}
 			}
 			if len(report.Records) == 0 {

@@ -1,11 +1,22 @@
 package ipguard
 
-import "context"
+import (
+	"context"
+	"fmt"
+	"strings"
+)
 
 const dnsMinSpeedMiBs = 5
 
-func dnsSpeedPassed(speed float64) bool {
-	return speed >= dnsMinSpeedMiBs
+func dnsSpeedThreshold(country string) float64 {
+	if strings.EqualFold(strings.TrimSpace(country), "SG") {
+		return 3
+	}
+	return dnsMinSpeedMiBs
+}
+
+func dnsSpeedPassed(country string, speed float64) bool {
+	return speed >= dnsSpeedThreshold(country)
 }
 
 func (a *app) filterDNSSlowIPs(ctx context.Context, items []dnsCandidate) error {
@@ -53,9 +64,9 @@ func (a *app) filterDNSSlowIPs(ctx context.Context, items []dnsCandidate) error 
 			item.State, item.Reason = "pending", "没有成功的下载测速结果，暂不进入节点 DNS"
 			continue
 		}
-		if !dnsSpeedPassed(result.value) {
+		if !dnsSpeedPassed(item.Country, result.value) {
 			item.State = "pending"
-			item.Reason = "下载速度未达到节点 DNS 门槛：需 ≥5 MiB/s"
+			item.Reason = fmt.Sprintf("下载速度未达到节点 DNS 门槛：需 ≥%g MiB/s", dnsSpeedThreshold(item.Country))
 		}
 	}
 	return nil
@@ -64,7 +75,7 @@ func (a *app) filterDNSSlowIPs(ctx context.Context, items []dnsCandidate) error 
 func (a *app) availableIPSpeedStatus(items []availableIP) error {
 	for i := range items {
 		result := items[i].SpeedTest
-		items[i].SpeedPassed = result != nil && result.Success && dnsSpeedPassed(result.SpeedMiBs)
+		items[i].SpeedPassed = result != nil && result.Success && dnsSpeedPassed(items[i].Country, result.SpeedMiBs)
 	}
 	return nil
 }

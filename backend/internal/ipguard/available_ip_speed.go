@@ -20,10 +20,10 @@ import (
 
 const (
 	availableIPAutomaticSpeedTestBytes = 32 << 20
-	availableIPSpeedTestURL            = "https://hkg.download.datapacket.com/100mb.bin"
+	availableIPSpeedTestURL            = "https://speed.cloudflare.com/__down?bytes=33554432"
 	// A second CDN gives slow or regionally routed exits a fair measurement
 	// instead of turning one bad route into "no successful download result".
-	availableIPSpeedTestFallbackURL = "https://speed.cloudflare.com/__down?bytes=33554432"
+	availableIPSpeedTestFallbackURL = "https://hkg.download.datapacket.com/100mb.bin"
 	availableIPSpeedTestMinBytes    = 1 << 20
 	availableIPSpeedSaveBatch       = 20
 	availableIPSpeedTestWorkers     = 4
@@ -224,12 +224,12 @@ func (a *app) maintainAvailableIPSpeedTests(ctx context.Context) {
 }
 
 func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
-	rows, err := a.db.Query(ctx, `SELECT host(s.ip) FROM available_ip_snapshot s
+	rows, err := a.db.Query(ctx, `SELECT host(s.ip),s.country FROM available_ip_snapshot s
  LEFT JOIN available_ip_speed_tests t ON t.ip=s.ip
  WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
  AND (t.ip IS NULL OR t.checked_at <= now()-CASE
    WHEN NOT t.success THEN interval '5 minutes'
-   WHEN t.speed_mib_s < 5 THEN interval '15 minutes'
+   WHEN t.speed_mib_s < CASE WHEN upper(s.country)='SG' THEN 3 ELSE 5 END THEN interval '15 minutes'
    ELSE interval '4 hours' END)
  ORDER BY (t.ip IS NULL) DESC,t.checked_at NULLS FIRST,host(s.ip)
  LIMIT $1`, availableIPSpeedTestRoundLimit)
@@ -240,9 +240,10 @@ func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
 		return
 	}
 	var ips []netip.Addr
+	countries := map[netip.Addr]string{}
 	for rows.Next() {
-		var raw string
-		if err = rows.Scan(&raw); err != nil {
+		var raw, country string
+		if err = rows.Scan(&raw, &country); err != nil {
 			break
 		}
 		var ip netip.Addr
@@ -251,6 +252,7 @@ func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
 			break
 		}
 		ips = append(ips, ip)
+		countries[ip] = country
 	}
 	if err == nil {
 		err = rows.Err()
@@ -321,7 +323,7 @@ func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
 		tested++
 		if !sample.Success {
 			failedCount++
-		} else if sample.Result.SpeedMiBs < dnsMinSpeedMiBs {
+		} else if !dnsSpeedPassed(countries[sample.IP], sample.Result.SpeedMiBs) {
 			lowCount++
 		}
 		pending = append(pending, sample)

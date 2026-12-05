@@ -59,9 +59,6 @@ func TestDNSAdmissionUsesConnectivityEvidence(t *testing.T) {
 				t.Fatal(err)
 			}
 			first := "healthy"
-			if health == "failed" {
-				first = "pending"
-			}
 			for index, want := range []string{first, "pending", "pending", "pending", "pending", "pending", "pending", "pending", "pending", "healthy"} {
 				if items[index].State != want {
 					t.Fatalf("candidate=%+v want=%s", items[index], want)
@@ -182,7 +179,7 @@ func TestAvailableIPsIndependentOfDNSSync(t *testing.T) {
 	if err := a.filterDNSAvailableNodes(ctx, items); err != nil {
 		t.Fatal(err)
 	}
-	for i, want := range []string{"healthy", "pending", "pending", "healthy", "failed"} {
+	for i, want := range []string{"healthy", "healthy", "pending", "healthy", "failed"} {
 		if items[i].State != want {
 			t.Fatalf("DNS gate item %d: %+v, want %s", i, items[i], want)
 		}
