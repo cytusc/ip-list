@@ -505,6 +505,13 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if err = a.loadDNSListLatency(ctx, candidates); err != nil {
+		return fmt.Errorf("读取可用列表 P95 延迟失败: %w", err)
+	}
+	dnsSelectLatency(candidates)
+	if err = a.filterDNSSlowIPs(ctx, candidates); err != nil {
+		return fmt.Errorf("读取已有下载测速结果失败: %w", err)
+	}
 	report.Candidates = candidates
 	report.Records = dnsBuildPlan(c, candidates, remote, nil, uncertain)
 	for _, r := range report.Records {

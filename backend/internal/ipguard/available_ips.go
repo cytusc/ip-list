@@ -322,13 +322,13 @@ LEFT JOIN LATERAL (
  ORDER BY checked_at DESC,id DESC LIMIT 1
 ) l ON true
 LEFT JOIN LATERAL (
- SELECT jsonb_agg(sample ORDER BY sample.checked_at,sample.id) AS samples FROM (
-  SELECT id,host(ip) AS ip,delay_ms,success,checked_at FROM latency_probe_results
-  WHERE probe_id=p.id AND ip=t.ip AND mode=p.mode AND tcp_port=CASE WHEN p.mode='tcp' THEN p.tcp_port ELSE 0 END AND checked_at>=date_trunc('minute',now())-interval '17 minutes'
-  ORDER BY checked_at DESC,id DESC LIMIT 256
- ) sample
+ SELECT jsonb_agg(sample ORDER BY sample.checked_at,sample.id) AS samples FROM (` + availableIPRecentProbeSamplesSQL + `) sample
 ) recent ON true
 ORDER BY t.ip,p.created_at`
+
+const availableIPRecentProbeSamplesSQL = `SELECT id,host(ip) AS ip,delay_ms,success,checked_at FROM latency_probe_results
+ WHERE probe_id=p.id AND ip=t.ip AND mode=p.mode AND tcp_port=CASE WHEN p.mode='tcp' THEN p.tcp_port ELSE 0 END AND checked_at>=date_trunc('minute',now())-interval '17 minutes'
+ ORDER BY checked_at DESC,id DESC LIMIT 256`
 
 // The candidate set is the worker's pre-aggregated snapshot, so filtering,
 // counting and paging never re-evaluate the multi-million-row connectivity

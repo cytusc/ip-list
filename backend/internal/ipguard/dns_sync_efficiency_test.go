@@ -34,6 +34,9 @@ func dnsEfficiencyApp(t *testing.T) *app {
  INSERT INTO ip_location_overrides(ip,country) VALUES('1.1.1.1','US'),('8.8.8.8','DE');
  INSERT INTO available_ip_speed_tests(ip,duration_ms,speed_mib_s,checked_at,success)
  SELECT ip::inet,1000,20,now(),true FROM unnest(ARRAY['1.1.1.1','8.8.8.8']) ip;
+ INSERT INTO latency_probes(name,token_hash) VALUES('list-latency','list-latency');
+ INSERT INTO latency_probe_results(probe_id,ip,delay_ms,success,checked_at)
+ SELECT id,ip::inet,20,true,now() FROM latency_probes CROSS JOIN unnest(ARRAY['1.1.1.1','8.8.8.8']) ip;
  INSERT INTO available_ip_snapshot SELECT * FROM available_ip_snapshot_source;`)
 	if err != nil {
 		t.Fatal(err)
@@ -109,8 +112,9 @@ func TestDNSWebsiteSyncReusesScan(t *testing.T) {
  INSERT INTO cf_targets(name,url) VALUES('site','https://status.icu.im/');
  INSERT INTO cf_results(target_id,ip,available,delay_ms,http_status,checked_at)
  SELECT id,ip::inet,true,delay,200,now() FROM cf_targets
- CROSS JOIN (VALUES('1.1.1.1',20),('8.8.8.8',40)) s(ip,delay);
+ CROSS JOIN (VALUES('1.1.1.1',20),('8.8.8.8',25)) s(ip,delay);
  UPDATE ip_location_overrides SET country='HK';
+ UPDATE available_ip_snapshot SET country='HK';
  UPDATE available_ip_speed_tests SET success=false;`); err != nil {
 		t.Fatal(err)
 	}
@@ -122,12 +126,12 @@ func TestDNSWebsiteSyncReusesScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, record := range report.Records {
-		if !sameSet(record.Desired, []string{"1.1.1.1", "8.8.8.8"}) || !record.Applied {
-			t.Fatalf("sync filtered already available IPs: %+v", report)
+		if record.Name != "url.reiiv.com" || !sameSet(record.Desired, []string{"1.1.1.1", "8.8.8.8"}) || !record.Applied {
+			t.Fatalf("URL scan reuse changed with node speed failure: %+v", report)
 		}
 	}
-	if len(fake.writes) != 3 {
-		t.Fatalf("missing Hong Kong, Singapore fallback or URL record: %+v", report)
+	if len(fake.writes) != 1 {
+		t.Fatalf("node IPs with failed speed tests were published: %+v", report)
 	}
 }
 
@@ -252,7 +256,7 @@ func TestDNSSkipsUnchangedRecordRechecks(t *testing.T) {
 	}
 }
 
-func TestDNSUsesListCountryWithoutSpeedOrLatencyFiltering(t *testing.T) {
+func TestDNSUsesListCountryAndRejectsFailedSpeed(t *testing.T) {
 	a := dnsEfficiencyApp(t)
 	ctx := context.Background()
 	if _, err := a.db.Exec(ctx, `UPDATE available_ip_speed_tests SET success=false;
@@ -269,21 +273,16 @@ func TestDNSUsesListCountryWithoutSpeedOrLatencyFiltering(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, item := range report.Candidates {
-		if item.State != "healthy" || item.Country != "HK" {
+		if item.State != "pending" || item.Country != "HK" {
 			t.Fatalf("list country was not reused: %+v", item)
 		}
 	}
-	if len(fake.writes) != 2 {
-		t.Fatalf("missing regional DNS writes: %+v", report)
-	}
-	for _, record := range fake.writes {
-		if !sameSet(record.Desired, []string{"1.1.1.1", "8.8.8.8"}) {
-			t.Fatalf("list IPs were filtered: %+v", record)
-		}
+	if len(fake.writes) != 0 {
+		t.Fatalf("failed speeds were admitted: %+v", report)
 	}
 }
 
-func TestDNSPublishesAllHongKongListIPsWithoutEvidence(t *testing.T) {
+func TestDNSDoesNotPublishListIPsWithoutMeasurements(t *testing.T) {
 	a := paginationApp(t)
 	ctx := context.Background()
 	if _, err := a.db.Exec(ctx, `INSERT INTO available_ip_snapshot(ip,country)
@@ -301,10 +300,62 @@ func TestDNSPublishesAllHongKongListIPsWithoutEvidence(t *testing.T) {
 	if len(report.Candidates) != 43 {
 		t.Fatalf("list candidates lost: %d", len(report.Candidates))
 	}
-	for _, record := range fake.writes {
-		if record.Name == "hk.reiiv.com" && len(record.Desired) == 43 {
-			return
+	if len(fake.writes) != 0 {
+		t.Fatalf("unmeasured IPs were published: %+v", report.Records)
+	}
+}
+
+func TestDNSReusesListP95AndLatestSpeed(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	_, err := a.db.Exec(ctx, `CREATE TABLE measurements(ip inet,delay float8,speed float8,success boolean);
+ INSERT INTO measurements VALUES
+ ('191.101.132.132',33,6.63,true),('152.175.7.15',33.21,5.52,true),
+ ('152.175.9.55',35.86,0.25,true),('152.175.6.228',36.22,1.44,true),
+ ('47.86.228.158',37.15,5.62,true),('47.75.104.254',38.88,6.18,true),
+ ('43.161.253.137',40.17,3.23,false),('156.59.125.64',39.68,5.22,true),
+ ('43.100.53.46',39.79,1.24,true),('47.86.10.14',40.55,5.53,true),
+ ('47.75.104.211',40.91,5.30,false),('47.75.125.163',44.98,1.12,true),
+ ('150.109.117.145',44.81,2.44,true),('1.1.1.1',44,10,true);
+ INSERT INTO available_ip_snapshot(ip,country,checks)
+ SELECT ip,'HK','[{"delay_ms":719}]' FROM measurements;
+ INSERT INTO available_ip_speed_tests(ip,duration_ms,speed_mib_s,success,last_success_at,checked_at)
+ SELECT ip,1000,speed,success,now(),now() FROM measurements;
+ INSERT INTO latency_probes(name,token_hash) VALUES('list','list');
+ INSERT INTO latency_probe_results(probe_id,ip,delay_ms,success,checked_at)
+ SELECT p.id,m.ip,CASE WHEN n=20 THEN 999 ELSE m.delay END,true,now()-n*interval '1 second'
+ FROM latency_probes p CROSS JOIN measurements m CROSS JOIN generate_series(1,20) n;
+ INSERT INTO latency_probe_results(probe_id,ip,mode,tcp_port,delay_ms,success,checked_at)
+ SELECT p.id,m.ip,'tcp',80,1,true,now() FROM latency_probes p CROSS JOIN measurements m;
+ INSERT INTO latency_probe_results(probe_id,ip,delay_ms,success,checked_at)
+ SELECT p.id,m.ip,1,true,now()-interval '18 minutes' FROM latency_probes p CROSS JOIN measurements m;`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := &dnsFakeProvider{records: []dnsRemoteRecord{
+		{ID: "hk", Name: "hk.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", TTL: 300, Values: []string{"152.175.9.55", "47.75.125.163"}},
+	}}
+	c := dnsTestConfig()
+	c.MaxIPs = 50
+	report := dnsReport{Mode: "sync"}
+	if err := a.executeDNS(ctx, c, &report, fake); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"191.101.132.132", "152.175.7.15", "47.86.228.158", "47.75.104.254", "156.59.125.64", "47.86.10.14"}
+	for _, record := range report.Records {
+		if !sameSet(record.Desired, want) || !record.Applied {
+			t.Fatalf("P95/speed selection mismatch: %+v", report)
 		}
 	}
-	t.Fatalf("Hong Kong list was not published: %+v", report.Records)
+	if len(fake.writes) != 2 {
+		t.Fatalf("missing HK and SG fallback: %+v", report)
+	}
+	for _, item := range report.Candidates {
+		if item.IP == "191.101.132.132" && (item.Delay != 33 || item.State != "healthy") {
+			t.Fatalf("list P95 did not replace scan delay: %+v", item)
+		}
+		if item.IP == "1.1.1.1" && item.State != "pending" {
+			t.Fatalf("fast download bypassed P95 threshold: %+v", item)
+		}
+	}
 }

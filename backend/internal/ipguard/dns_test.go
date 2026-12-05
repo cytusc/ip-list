@@ -302,7 +302,10 @@ func TestDNSIntegration(t *testing.T) {
 	}
 	defer db.Exec(ctx, "DELETE FROM available_ip_speed_tests WHERE ip IN ('191.222.220.126','8.8.8.8')")
 	defer db.Exec(ctx, "DELETE FROM dns_managed_records WHERE zone_id='dns-test-zone'")
-	attachPoolConfig(t, db, protocol)
+	if _, err = db.Exec(ctx, `INSERT INTO available_ip_snapshot(ip,country)
+ VALUES('191.222.220.126','HK'),('103.135.251.114',''),('8.8.8.8','US')`); err != nil {
+		t.Fatal(err)
+	}
 	var probe string
 	err = db.QueryRow(ctx, `INSERT INTO latency_probes(name,token_hash,last_seen,heartbeat_at) VALUES($1,$2,now(),now()) RETURNING id::text`, "dns-test-"+time.Now().Format("150405.000000"), []byte(time.Now().String())).Scan(&probe)
 	if err != nil {
@@ -339,15 +342,14 @@ func TestDNSIntegration(t *testing.T) {
 	if len(fake.writes) != 3 || !report.Records[0].Applied {
 		t.Fatal(report)
 	}
-	// DNS reuses connectivity results regardless of probe network state.
 	if _, err = db.Exec(ctx, "UPDATE latency_probe_results SET success=false WHERE probe_id=$1", probe); err != nil {
 		t.Fatal(err)
 	}
 	fake.writes = nil
-	if err = execute(ctx, c, &report, fake); err != nil || len(fake.writes) != 3 || slices.Contains(report.Records[0].Desired, "103.135.251.114") {
-		t.Fatalf("probe outage changed connectivity selection: %+v, %v", report, err)
+	if err = execute(ctx, c, &report, fake); err != nil || len(fake.writes) != 0 || report.Records[0].Action != "hold" {
+		t.Fatalf("missing P95 did not preserve existing DNS: %+v, %v", report, err)
 	}
-	if _, err = db.Exec(ctx, "UPDATE latency_probe_results SET success=true WHERE probe_id=$1 AND ip='191.222.220.126'", probe); err != nil {
+	if _, err = db.Exec(ctx, "UPDATE latency_probe_results SET success=true WHERE probe_id=$1 AND ip<>'103.135.251.114'", probe); err != nil {
 		t.Fatal(err)
 	}
 	fake.fail = true

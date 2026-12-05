@@ -1,6 +1,7 @@
 package ipguard
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"sort"
@@ -8,6 +9,57 @@ import (
 
 	"golang.org/x/text/language"
 )
+
+func (a *app) loadDNSListLatency(ctx context.Context, items []dnsCandidate) error {
+	ips := []string{}
+	for _, item := range items {
+		if item.Pool != "cf" && item.State == "healthy" {
+			ips = append(ips, item.IP)
+		}
+	}
+	if len(ips) == 0 {
+		return nil
+	}
+	rows, err := a.db.Query(ctx, `WITH samples AS (
+ SELECT t.ip,sample.delay_ms FROM unnest($1::inet[]) t(ip)
+ CROSS JOIN latency_probes p
+ CROSS JOIN LATERAL (`+availableIPRecentProbeSamplesSQL+`) sample
+ WHERE p.enabled AND sample.success AND sample.delay_ms>=0 AND sample.delay_ms<'Infinity'::float8
+ AND sample.checked_at>=date_trunc('minute',now())-interval '15 minutes' AND sample.checked_at<=now()
+), ranked AS (
+ SELECT ip,delay_ms,row_number() OVER (PARTITION BY ip ORDER BY delay_ms) AS position,
+ count(*) OVER (PARTITION BY ip) AS total FROM samples
+)
+ SELECT host(ip),avg(delay_ms) FROM ranked WHERE position<=ceil(total*0.95) GROUP BY ip`, ips)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	delays := map[string]float64{}
+	for rows.Next() {
+		var ip string
+		var delay float64
+		if err := rows.Scan(&ip, &delay); err != nil {
+			return err
+		}
+		delays[ip] = delay
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for index := range items {
+		item := &items[index]
+		if item.Pool == "cf" || item.State != "healthy" {
+			continue
+		}
+		if delay, ok := delays[item.IP]; ok {
+			item.Delay = delay
+		} else {
+			item.State, item.Reason = "pending", "可用 IP 列表暂无 P95 平均延迟，暂不进入节点 DNS"
+		}
+	}
+	return nil
+}
 
 // dnsP95Mean removes successful samples above the interpolated 95th percentile.
 func dnsP95Mean(samples []dnsSample) (float64, bool) {
@@ -67,7 +119,11 @@ func dnsSelectLatency(candidates []dnsCandidate) {
 		if dnsAsiaPacific(item.Country) {
 			margin = 10
 		}
-		item.Reason = fmt.Sprintf("扫描延迟 %.1f ms，%s 地区最低 %.1f ms，上限 %.1f ms", item.Delay, strings.ToUpper(item.Country), minimum, minimum+margin)
+		metric := "列表 P95 平均延迟"
+		if item.Pool == "cf" {
+			metric = "CF HTTPS 扫描延迟"
+		}
+		item.Reason = fmt.Sprintf("%s %.1f ms，%s 地区最低 %.1f ms，上限 %.1f ms", metric, item.Delay, strings.ToUpper(item.Country), minimum, minimum+margin)
 		if item.Delay > minimum+margin {
 			item.State = "pending"
 			item.Reason = "超过地区延迟门槛：" + item.Reason
