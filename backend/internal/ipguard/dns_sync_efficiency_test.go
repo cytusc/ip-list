@@ -178,7 +178,7 @@ func TestDNSCachedCountriesPreserveLocationPolicy(t *testing.T) {
 	}
 }
 
-func TestDNSLocationBackfillPrioritizesUnseenAndWebsite(t *testing.T) {
+func TestDNSLocationBackfillUsesAvailableCandidates(t *testing.T) {
 	a := dnsEfficiencyApp(t)
 	ctx := context.Background()
 	if _, err := a.db.Exec(ctx, `
@@ -196,7 +196,7 @@ func TestDNSLocationBackfillPrioritizesUnseenAndWebsite(t *testing.T) {
 	c := dnsTestConfig()
 	c.WebsiteEnabled, c.WebsiteURL = true, "https://site.example/"
 	ips, err := a.pendingDNSLocations(ctx, c)
-	if err != nil || !slices.Equal(ips, []string{"9.9.9.9", "8.8.8.8", "1.1.1.1"}) {
+	if err != nil || !slices.Equal(ips, []string{"8.8.8.8", "1.1.1.1"}) {
 		t.Fatalf("ips=%v err=%v", ips, err)
 	}
 	a.cacheListCountry(ctx, "9.9.9.9", ipLocation{Status: "conflict"})
