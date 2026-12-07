@@ -37,7 +37,7 @@ func TestDNSSingaporeFallback(t *testing.T) {
 		t.Fatalf("fallback: %+v", desired[key])
 	}
 	c.MaxIPs = 1
-	if got := dnsDesired(c, hk)[key].Desired; !sameSet(got, want[:3]) {
+	if got := dnsDesired(c, hk)[key].Desired; !sameSet(got, want[:1]) {
 		t.Fatalf("configured cap: %v", got)
 	}
 	c.MaxIPs = 10
@@ -71,6 +71,34 @@ func TestDNSSingaporeFallback(t *testing.T) {
 	for _, r := range dnsBuildPlan(c, recovered, []dnsRemoteRecord{{ID: "sg", Name: "sg.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", TTL: 300, Values: want}}, nil, false) {
 		if r.Name == "sg.reiiv.com" && (r.Action != "update" || !slices.Equal(r.Desired, []string{"103.26.8.38"})) {
 			t.Fatalf("recover plan: %+v", r)
+		}
+	}
+}
+
+func TestDNSCountryT1Fallbacks(t *testing.T) {
+	c := dnsTestConfig()
+	var remote []dnsRemoteRecord
+	for _, country := range []string{"my", "sg", "us", "ca", "de", "jp"} {
+		remote = append(remote, dnsRemoteRecord{Name: country + "." + c.Domain, Type: "A", Line: "default_view", Status: "ACTIVE", Values: []string{"9.9.9.9"}})
+	}
+	items := []dnsCandidate{
+		{IP: "1.1.1.1", Country: "HK", State: "healthy"},
+		{IP: "8.8.8.8", Country: "JP", State: "healthy"},
+		{IP: "8.8.4.4", Country: "MY", State: "healthy"},
+	}
+	want := map[string]string{"HK": "1.1.1.1", "SG": "1.1.1.1", "DE": "1.1.1.1", "US": "8.8.8.8", "CA": "8.8.8.8", "JP": "8.8.8.8", "MY": "8.8.4.4"}
+	for _, record := range dnsBuildPlan(c, items, remote, nil, false) {
+		if !sameSet(record.Desired, []string{want[record.Country]}) || record.Action == "hold" {
+			t.Fatalf("unexpected fallback: %+v", record)
+		}
+		delete(want, record.Country)
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing country records: %v", want)
+	}
+	for _, record := range dnsBuildPlan(c, items[:1], remote, nil, false) {
+		if record.Country == "US" && (record.Action != "hold" || !sameSet(record.Desired, []string{"9.9.9.9"})) {
+			t.Fatalf("fallback must not chain through Japan's own HK fallback: %+v", record)
 		}
 	}
 }

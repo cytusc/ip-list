@@ -284,6 +284,7 @@ func (f *dnsFakeProvider) Apply(_ context.Context, _ string, r dnsPlanRecord, _ 
 }
 
 func TestDNSIntegration(t *testing.T) {
+	mockDNSTiers(t, nil)
 	a := paginationApp(t)
 	ctx := context.Background()
 	db := a.db

@@ -184,7 +184,7 @@ func dnsDesired(c dnsConfig, candidates []dnsCandidate) map[string]dnsPlanRecord
 	for _, item := range candidates {
 		ip, err := netip.ParseAddr(item.IP)
 		country := dnsCountry(item.Country)
-		if err != nil || !publicMetadataPrefix(netip.PrefixFrom(ip, ip.BitLen())) || country == "" || item.State != "healthy" {
+		if err != nil || !ip.Is4() || !publicMetadataPrefix(netip.PrefixFrom(ip, ip.BitLen())) || country == "" || item.State != "healthy" || item.Delay < 0 || math.IsNaN(item.Delay) || math.IsInf(item.Delay, 0) {
 			continue
 		}
 		kind := "A"
@@ -193,29 +193,13 @@ func dnsDesired(c dnsConfig, candidates []dnsCandidate) map[string]dnsPlanRecord
 			if c.WebsiteURL != "" && (item.HTTPSState != "healthy" || item.HTTPSURL != c.WebsiteURL) {
 				continue
 			}
-			if !c.WebsiteEnabled || (country != "hk" && country != "jp" && country != "sg") || item.Delay < 0 || math.IsNaN(item.Delay) || math.IsInf(item.Delay, 0) {
+			if !c.WebsiteEnabled || (country != "hk" && country != "jp" && country != "sg") {
 				continue
 			}
 			name = "url." + c.Domain
 		}
 		key := dnsRecordKey(name, kind)
 		groups[key] = append(groups[key], item)
-	}
-	// Fall back independently for A and AAAA, using only healthy Hong Kong
-	// candidates from the ordinary protocol pool. Website candidates must not
-	// bypass their separate admission policy or enter country records.
-	fallback := map[string]bool{}
-	for _, kind := range []string{"A", "AAAA"} {
-		key := dnsRecordKey("sg."+c.Domain, kind)
-		if len(groups[key]) != 0 {
-			continue
-		}
-		for _, item := range groups[dnsRecordKey("hk."+c.Domain, kind)] {
-			if item.Delay >= 0 && !math.IsNaN(item.Delay) && !math.IsInf(item.Delay, 0) {
-				groups[key] = append(groups[key], item)
-			}
-		}
-		fallback[key] = len(groups[key]) > 0
 	}
 	result := map[string]dnsPlanRecord{}
 	for key, items := range groups {
@@ -231,12 +215,6 @@ func dnsDesired(c dnsConfig, candidates []dnsCandidate) map[string]dnsPlanRecord
 		if parts[0] == "url."+c.Domain {
 			limit = min(limit, 3)
 		}
-		if fallback[key] {
-			// The cheapest region serves the record, but it still answers with the
-			// configured number of addresses instead of an arbitrary token set.
-			limit = max(3, c.MaxIPs)
-			r.Reason = fmt.Sprintf("新加坡没有符合条件的 IP，使用香港延迟最低的最多 %d 个 IP 兜底", limit)
-		}
 		seen := map[string]bool{}
 		for _, item := range items {
 			if !seen[item.IP] && len(r.Desired) < limit {
@@ -247,5 +225,17 @@ func dnsDesired(c dnsConfig, candidates []dnsCandidate) map[string]dnsPlanRecord
 		sort.Strings(r.Desired)
 		result[key] = r
 	}
+	sg := dnsRecordKey("sg."+c.Domain, "A")
+	if hk := result[dnsRecordKey("hk."+c.Domain, "A")]; len(result[sg].Desired) == 0 && len(hk.Desired) != 0 {
+		result[sg] = dnsFallbackRecord("sg."+c.Domain, "sg", hk)
+	}
 	return result
+}
+
+func dnsFallbackRecord(name, country string, source dnsPlanRecord) dnsPlanRecord {
+	return dnsPlanRecord{
+		Name: name, Type: "A", Country: strings.ToUpper(country),
+		Desired: append([]string{}, source.Desired...), Current: []string{},
+		Reason: fmt.Sprintf("本地区暂无可用 T1 IP，使用 %s T1 IP 兜底", source.Country),
+	}
 }

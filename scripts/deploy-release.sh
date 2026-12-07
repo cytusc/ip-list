@@ -133,6 +133,7 @@ cat > /etc/systemd/system/ip-list-worker.service.d/release.conf <<'EOF'
 [Service]
 WorkingDirectory=/opt/ip-list-current
 Environment=INTERNAL_ADDR=127.0.0.1:8082
+Environment=CONTROL_ADDR=127.0.0.1:3000
 ExecStart=
 ExecStart=/opt/ip-list-current/bin/ipguard-worker
 EOF

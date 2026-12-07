@@ -191,6 +191,7 @@ func TestDNSNodesRemoveWrongCertificateFromDomain(t *testing.T) {
 }
 
 func TestDNSNodePublishGate(t *testing.T) {
+	mockDNSTiers(t, nil)
 	a := paginationApp(t)
 	ctx := context.Background()
 	_, err := a.db.Exec(ctx, `

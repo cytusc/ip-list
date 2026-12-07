@@ -26,6 +26,7 @@ func (*dnsQueryCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQuery
 func dnsEfficiencyApp(t *testing.T) *app {
 	t.Helper()
 	a := paginationApp(t)
+	mockDNSTiers(t, nil)
 	_, err := a.db.Exec(context.Background(), `
  INSERT INTO nodes(name,address,port,share_uri) VALUES('sample','sample.invalid',443,'vless://test@sample.invalid:443?type=grpc&security=tls');
  INSERT INTO node_ip_pool(protocol,ip,available,delay_ms,checked_at,config_hash,certificate)
@@ -99,6 +100,38 @@ func TestDNSChangedRecordsShareCloudSnapshot(t *testing.T) {
 	}
 	if reads != 2 || len(fake.writes) != 2 {
 		t.Fatalf("reads=%d writes=%+v", reads, fake.writes)
+	}
+}
+
+func TestDNSSyncReplacesNonT1WithRegionalFallback(t *testing.T) {
+	a := dnsEfficiencyApp(t)
+	mockDNSTiers(t, func(_ []string) []string { return []string{"1.1.1.1"} })
+	ctx := context.Background()
+	if _, err := a.db.Exec(ctx, `UPDATE available_ip_snapshot SET country=CASE WHEN ip='1.1.1.1' THEN 'HK' ELSE 'MY' END`); err != nil {
+		t.Fatal(err)
+	}
+	remote := dnsRemoteRecord{ID: "my", Name: "my.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", Values: []string{"8.8.8.8"}}
+	fake := &dnsFakeProvider{records: []dnsRemoteRecord{remote}}
+	report := dnsReport{Mode: "sync"}
+	if err := a.executeDNS(ctx, dnsTestConfig(), &report, fake); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.writes) != 3 || fake.writes[1].Name != remote.Name || fake.writes[1].Action != "update" {
+		t.Fatalf("missing country replacement: %+v", fake.writes)
+	}
+	for _, record := range fake.writes {
+		if !sameSet(record.Desired, []string{"1.1.1.1"}) {
+			t.Fatalf("non-T1 proposed for publication: %+v", record)
+		}
+	}
+	outage := &dnsFakeProvider{records: []dnsRemoteRecord{remote}}
+	t.Setenv("CONTROL_INTERNAL_TOKEN", "wrong-token")
+	report = dnsReport{Mode: "sync"}
+	if err := a.executeDNS(ctx, dnsTestConfig(), &report, outage); err != nil {
+		t.Fatal(err)
+	}
+	if len(outage.writes) != 0 || len(report.Records) != 1 || report.Records[0].Action != "hold" || !sameSet(report.Records[0].Desired, remote.Values) {
+		t.Fatalf("failed qualification should preserve existing DNS: %+v", report)
 	}
 }
 
@@ -338,6 +371,7 @@ func TestDNSDoesNotPublishListIPsWithoutMeasurements(t *testing.T) {
 
 func TestDNSReusesListP95AndLatestSpeed(t *testing.T) {
 	a := paginationApp(t)
+	mockDNSTiers(t, nil)
 	ctx := context.Background()
 	_, err := a.db.Exec(ctx, `CREATE TABLE measurements(ip inet,delay float8,speed float8,success boolean);
  INSERT INTO measurements VALUES

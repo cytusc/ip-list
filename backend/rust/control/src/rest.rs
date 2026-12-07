@@ -2047,32 +2047,12 @@ async fn available_ip_data_for_pair(
     let ready = roles.as_array().is_some_and(|roles| roles.iter().all(|role| role["status"] == "online"));
     let mut counts = json!({"t1": 0, "t2": 0, "unreachable": 0, "slow": 0, "unknown": total});
     if ready && total > 0 {
-        let tier_sql = format!(r#"{filtered_sql}, probes AS MATERIALIZED (
-            SELECT r.position,p.id,{PROBE_ONLINE} AS online,{PROBE_WINDOW} AS sample_window
-            FROM (VALUES (1,$6::text),(2,$7::text)) r(position,id)
-            LEFT JOIN latency_probes p ON p.id::text=r.id AND p.mode='icmp'
-          ) SELECT host(c.ip),COALESCE(o.country,NULLIF(g.country,''),c.country),
-            COALESCE(o.region,g.location->>'region',''),COALESCE(o.city,g.location->>'city',''),p.online,
-            COALESCE(l.checked_at > now()-make_interval(secs=>p.sample_window*2),false),l.success,l.delay_ms
-          FROM dns_filtered c LEFT JOIN ip_location_overrides o ON o.ip=c.ip
-          LEFT JOIN dns_ip_locations g ON g.ip=c.ip CROSS JOIN probes p LEFT JOIN LATERAL (
-            SELECT success,delay_ms,checked_at FROM latency_probe_results
-            WHERE probe_id=p.id AND ip=c.ip AND mode='icmp' AND tcp_port=0
-              AND checked_at > now()-interval '30 days'
-            ORDER BY checked_at DESC,id DESC LIMIT 1
-          ) l ON true ORDER BY c.ip,p.position"#);
-        let rows = client.query(&tier_sql, &[&search, &protocol, &region, &provider, &dns_csv, &primary, &secondary]).await.map_err(db_failure)?;
-        let mut tiers = HashMap::new();
-        for pair in rows.as_chunks::<2>().0 {
-            let ip: String = pair[0].get(0);
-            let threshold = ping_green_threshold(pair[0].get(1), pair[0].get(2), pair[0].get(3));
-            let observations = pair.each_ref().map(|row| (row.get(4), row.get(5), row.get(6), row.get(7)));
-            let tier = ping_tier(&observations, threshold);
+        let tiers = paired_ip_tiers(client, &filtered_sql, &[&search, &protocol, &region, &provider, &dns_csv], &primary, &secondary).await?;
+        for &tier in tiers.values() {
             if tier != "unknown" {
                 counts[tier] = json!(counts[tier].as_i64().unwrap_or(0) + 1);
                 counts["unknown"] = json!(counts["unknown"].as_i64().unwrap_or(0) - 1);
             }
-            tiers.insert(ip, tier);
         }
         if let Value::Array(rows) = &mut items {
             for row in rows {
@@ -2086,6 +2066,68 @@ async fn available_ip_data_for_pair(
     meta["tierProbes"] = roles;
     meta["tierCounts"] = counts;
     Ok((items, total, page, size, meta))
+}
+
+async fn paired_ip_tiers(
+    client: &tokio_postgres::Client,
+    targets_sql: &str,
+    params: &[&(dyn ToSql + Sync)],
+    primary: &str,
+    secondary: &str,
+) -> Result<HashMap<String, &'static str>, Response> {
+    if primary.is_empty() || secondary.is_empty() || primary == secondary {
+        return Ok(HashMap::new());
+    }
+    let primary_param = params.len() + 1;
+    let secondary_param = primary_param + 1;
+    let tier_sql = format!(r#"{targets_sql}, probes AS MATERIALIZED (
+            SELECT r.position,p.id,{PROBE_ONLINE} AS online,{PROBE_WINDOW} AS sample_window
+            FROM (VALUES (1,${primary_param}::text),(2,${secondary_param}::text)) r(position,id)
+            LEFT JOIN latency_probes p ON p.id::text=r.id AND p.mode='icmp'
+          ) SELECT host(c.ip),COALESCE(o.country,NULLIF(g.country,''),c.country),
+            COALESCE(o.region,g.location->>'region',''),COALESCE(o.city,g.location->>'city',''),p.online,
+            COALESCE(l.checked_at > now()-make_interval(secs=>p.sample_window*2),false),l.success,l.delay_ms
+          FROM dns_filtered c LEFT JOIN ip_location_overrides o ON o.ip=c.ip
+          LEFT JOIN dns_ip_locations g ON g.ip=c.ip CROSS JOIN probes p LEFT JOIN LATERAL (
+            SELECT success,delay_ms,checked_at FROM latency_probe_results
+            WHERE probe_id=p.id AND ip=c.ip AND mode='icmp' AND tcp_port=0
+              AND checked_at > now()-interval '30 days'
+            ORDER BY checked_at DESC,id DESC LIMIT 1
+          ) l ON true ORDER BY c.ip,p.position"#);
+    let mut args = params.to_vec();
+    args.extend([&primary as &(dyn ToSql + Sync), &secondary]);
+    let rows = client.query(&tier_sql, &args).await.map_err(db_failure)?;
+    let mut tiers = HashMap::new();
+    for pair in rows.as_chunks::<2>().0 {
+        let ip: String = pair[0].get(0);
+        let threshold = ping_green_threshold(pair[0].get(1), pair[0].get(2), pair[0].get(3));
+        let observations = pair.each_ref().map(|row| (row.get(4), row.get(5), row.get(6), row.get(7)));
+        tiers.insert(ip, ping_tier(&observations, threshold));
+    }
+    Ok(tiers)
+}
+
+async fn dns_t1_ips(client: &tokio_postgres::Client, ips: &[String], primary: &str, secondary: &str) -> Result<Vec<String>, Response> {
+    let targets = "WITH dns_filtered AS (SELECT ip,country FROM available_ip_snapshot WHERE ip=ANY($1::text[]::inet[]))";
+    let tiers = paired_ip_tiers(client, targets, &[&ips], primary, secondary).await?;
+    Ok(tiers.into_iter().filter(|(_, tier)| *tier == "t1").map(|(ip, _)| ip).collect())
+}
+
+pub(crate) async fn dns_t1(State(state): State<AppState>, headers: HeaderMap, Json(ips): Json<Vec<std::net::Ipv4Addr>>) -> Response {
+    if state.internal.is_empty() || headers.get("X-Internal-Auth").and_then(|value| value.to_str().ok()) != Some(state.internal.as_str()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let primary = std::env::var("PING_TIER_PRIMARY_PROBE_ID").unwrap_or_default();
+    let secondary = std::env::var("PING_TIER_SECONDARY_PROBE_ID").unwrap_or_default();
+    let client = match database(&state).await {
+        Ok(client) => client,
+        Err(response) => return response,
+    };
+    let ips = ips.iter().map(ToString::to_string).collect::<Vec<_>>();
+    match dns_t1_ips(&client, &ips, &primary.trim().to_ascii_lowercase(), &secondary.trim().to_ascii_lowercase()).await {
+        Ok(ips) => Json(ips).into_response(),
+        Err(response) => response,
+    }
 }
 
 fn ping_green_threshold(country: &str, region: &str, city: &str) -> f64 {
@@ -2122,7 +2164,7 @@ fn ping_tier(probes: &[(bool, bool, Option<bool>, Option<f64>)], threshold: f64)
 
 #[cfg(test)]
 mod ping_tier_tests {
-    use super::{available_ip_data_for_pair, ping_green_threshold, ping_tier};
+    use super::{available_ip_data_for_pair, dns_t1_ips, ping_green_threshold, ping_tier};
     use serde_json::json;
 
     #[test]
@@ -2173,7 +2215,11 @@ mod ping_tier_tests {
         assert_eq!(items[0]["probe_tier"], "t2");
         assert_eq!(items[1]["probe_tier"], "unreachable");
         assert_eq!(items[2]["probe_tier"], "unknown");
+        let targets = ["198.19.70.20", "198.19.70.21", "198.19.70.22", "198.19.70.23"].map(str::to_string);
+        assert_eq!(dns_t1_ips(&client, &targets, primary, secondary).await.unwrap(), ["198.19.70.20"]);
+        assert!(dns_t1_ips(&client, &targets, primary, primary).await.unwrap().is_empty());
         client.execute("UPDATE latency_probes SET enabled=false WHERE name='PC'", &[]).await.unwrap();
+        assert!(dns_t1_ips(&client, &targets, primary, secondary).await.unwrap().is_empty());
         let (_, _, _, _, meta) = available_ip_data_for_pair(&client, "region=HK", primary, secondary).await.unwrap();
         assert_eq!(meta["tierProbes"][1]["status"], "disabled");
         assert_eq!(meta["tierCounts"]["unknown"], 23);

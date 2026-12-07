@@ -150,6 +150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = Router::new()
         .route("/health", get(health))
+        .route("/internal/dns-t1", post(rest::dns_t1))
         .route("/probe-downloads/:file", get(probe_download))
         .nest("/api", api)
         .fallback_service(ServeDir::new(&state.web).append_index_html_on_directories(true))

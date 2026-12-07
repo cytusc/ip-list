@@ -14,6 +14,7 @@ import (
 	dns "github.com/huaweicloud/huaweicloud-sdk-go-v3/services/dns/v2"
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/services/dns/v2/model"
 	"github.com/huaweicloud/huaweicloud-sdk-go-v3/services/dns/v2/region"
+	"golang.org/x/text/language"
 )
 
 type dnsRemoteRecord struct {
@@ -136,6 +137,8 @@ const dnsNoReplacement = "本记录暂无健康替代 IP，保留全部原解析
 // Existing country records are adopted; weighted duplicates or CNAME conflicts are blocked.
 func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, _ map[string]bool, uncertain bool) []dnsPlanRecord {
 	desired := dnsDesired(c, candidates)
+	hongKong := desired[dnsRecordKey("hk."+c.Domain, "A")]
+	japan := desired[dnsRecordKey("jp."+c.Domain, "A")]
 	byKey := map[string][]dnsRemoteRecord{}
 	cnames := map[string]bool{}
 	for _, r := range remote {
@@ -152,6 +155,16 @@ func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteReco
 		key := dnsRecordKey(r.Name, r.Type)
 		byKey[key] = append(byKey[key], r)
 		if _, ok := desired[key]; !ok {
+			if region, err := language.ParseRegion(strings.ToUpper(prefix)); err == nil && r.Type == "A" && dnsCountry(prefix) != "" {
+				source := hongKong
+				if language.MustParseRegion("019").Contains(region) {
+					source = japan
+				}
+				if len(source.Desired) > 0 {
+					desired[key] = dnsFallbackRecord(r.Name, prefix, source)
+					continue
+				}
+			}
 			desired[key] = dnsPlanRecord{Name: r.Name, Type: r.Type, Country: strings.ToUpper(prefix), Desired: []string{}, Current: []string{}}
 		}
 	}

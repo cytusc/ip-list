@@ -525,6 +525,10 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 			return fmt.Errorf("网站可用性检测失败: %w", err)
 		}
 	}
+	tierUnavailable := dnsAdmitT1(ctx, candidates) != nil
+	if tierUnavailable {
+		report.Warning = "双探针 T1 查询不可用，暂停国家域名写入"
+	}
 	dnsSelectLatency(candidates)
 	if err = a.filterDNSSlowIPs(ctx, candidates); err != nil {
 		return fmt.Errorf("读取已有下载测速结果失败: %w", err)
@@ -532,13 +536,13 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	report.Candidates = candidates
 	report.Records = dnsBuildPlan(c, candidates, remote, nil, uncertain)
 	for _, r := range report.Records {
-		if r.Action == "hold" && len(r.Current) > 0 && r.Reason == dnsNoReplacement {
+		if report.Warning == "" && r.Action == "hold" && len(r.Current) > 0 && r.Reason == dnsNoReplacement {
 			report.Warning = "部分解析暂无健康替代 IP，已保留原解析，等待恢复或人工核查"
 		}
 	}
 	if uncertain {
 		report.Warning = dnsMonitorUnavailable
-	} else if locationIncomplete {
+	} else if locationIncomplete && !tierUnavailable {
 		report.Warning = "部分 IP 定位查询不完整：仅保留这些 IP 的已有解析，无健康替代 IP 的记录保留原解析"
 	}
 	if report.Mode == "preview" {
