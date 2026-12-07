@@ -76,3 +76,24 @@ func TestWebsiteDNSSelectsFewHTTPSVerifiedIPs(t *testing.T) {
 		t.Fatalf("no healthy replacement must retain DNS: %+v", plan)
 	}
 }
+
+func TestWebsiteProbeLongMeasurementCycle(t *testing.T) {
+	now := time.Now().UTC()
+	samples := []websiteSample{
+		{dnsSample: dnsSample{At: now.Add(-240 * time.Second), Success: true, Delay: 20}},
+		{dnsSample: dnsSample{At: now.Add(-100 * time.Second), Success: true, Delay: 20}},
+	}
+	probes := []websiteProbe{
+		{Region: "guangzhou", Online: true, Freshness: 300 * time.Second, Samples: samples},
+		{Region: "hangzhou", Online: true, Freshness: 300 * time.Second, Samples: samples},
+	}
+	state, _ := dnsWebsiteProbeHealth(probes, now, dnsTestConfig())
+	if state != "healthy" {
+		t.Fatalf("completed measurement cycles rejected: %s", state)
+	}
+	probes[1].Online = false
+	state, _ = dnsWebsiteProbeHealth(probes, now, dnsTestConfig())
+	if state != "unknown" {
+		t.Fatalf("offline probe must remain unknown: %s", state)
+	}
+}

@@ -46,7 +46,7 @@ func TestWebsiteProbeTaskResultsAndDNSAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	_, err = db.Exec(ctx, `CREATE TEMP TABLE latency_probes(id uuid PRIMARY KEY,region text,enabled boolean,last_seen timestamptz,heartbeat_at timestamptz,interval_seconds int);
+	_, err = db.Exec(ctx, `CREATE TEMP TABLE latency_probes(id uuid PRIMARY KEY,region text,enabled boolean,last_seen timestamptz,heartbeat_at timestamptz,interval_seconds int,concurrency int DEFAULT 32);
 CREATE TEMP TABLE website_probe_results(probe_id uuid,ip inet,target_url text,success boolean,delay_ms float8,http_status int,error_kind text,checked_at timestamptz,PRIMARY KEY(probe_id,target_url,ip,checked_at));
 CREATE TEMP TABLE ip_blacklist(ip inet);
 CREATE TEMP TABLE available_ip_snapshot(ip inet);
@@ -55,7 +55,7 @@ INSERT INTO dns_settings VALUES(true,'{"website_enabled":true,"website_url":"htt
 '{"records":[{"name":"url.reiiv.com","type":"A","current":["1.0.0.1"],"desired":[]}]}');
 INSERT INTO available_ip_snapshot VALUES('1.1.1.1'),('8.8.8.8');
 INSERT INTO ip_blacklist VALUES('8.8.8.8');
-INSERT INTO latency_probes VALUES('00000000-0000-0000-0000-000000000001','guangzhou',true,now(),now(),20),
+INSERT INTO latency_probes(id,region,enabled,last_seen,heartbeat_at,interval_seconds) VALUES('00000000-0000-0000-0000-000000000001','guangzhou',true,now(),now(),20),
 ('00000000-0000-0000-0000-000000000002','shanghai',true,now(),now(),20);
 INSERT INTO website_probe_results SELECT id,'1.1.1.1','https://status.icu.im/',true,20,200,'',now()-make_interval(secs=>offset_seconds)
 FROM latency_probes CROSS JOIN generate_series(0,120,30) offset_seconds;`)

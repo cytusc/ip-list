@@ -14,6 +14,7 @@ type websiteProbe struct {
 	Region    string
 	Online    bool
 	ControlOK bool
+	Freshness time.Duration
 	Samples   []websiteSample
 }
 
@@ -26,7 +27,8 @@ func dnsWebsiteProbeHealth(probes []websiteProbe, now time.Time, c dnsConfig) (s
 			continue
 		}
 		latest := probe.Samples[len(probe.Samples)-1]
-		if now.Sub(latest.At) > 90*time.Second {
+		freshness := max(90*time.Second, probe.Freshness)
+		if now.Sub(latest.At) > freshness {
 			continue
 		}
 		if latest.ErrorKind == "certificate" {
@@ -36,7 +38,7 @@ func dnsWebsiteProbeHealth(probes []websiteProbe, now time.Time, c dnsConfig) (s
 		for _, sample := range probe.Samples {
 			samples = append(samples, sample.dnsSample)
 		}
-		state, delay := dnsProbeHealth(samples, now, 90*time.Second, c)
+		state, delay := dnsProbeHealth(samples, now, freshness, c)
 		state = dnsCorroborateFailure(state, probe.ControlOK)
 		if state == "failed" {
 			return "failed", 0
@@ -74,7 +76,11 @@ func (a *app) checkDNSWebsite(ctx context.Context, c dnsConfig, candidates []dns
 	if err != nil {
 		return err
 	}
-	rows, err := a.db.Query(ctx, `SELECT p.id::text,p.region,`+probeOnlineSQL+`,
+	var targetCount int
+	if err := a.db.QueryRow(ctx, `SELECT count(*) FROM (`+websiteProbeIPsSQL+`) targets`).Scan(&targetCount); err != nil {
+		return err
+	}
+	rows, err := a.db.Query(ctx, `SELECT p.id::text,p.region,p.concurrency,`+probeOnlineSQL+`,
  EXISTS(SELECT 1 FROM website_probe_results control WHERE control.probe_id=p.id AND control.target_url=$1
  AND control.success AND control.checked_at>=now()-interval '90 seconds'),
  COALESCE(host(s.ip),''),s.success,s.delay_ms,s.error_kind,s.checked_at
@@ -89,15 +95,18 @@ func (a *app) checkDNSWebsite(ctx context.Context, c dnsConfig, candidates []dns
 	samples := map[string]map[string][]websiteSample{}
 	for rows.Next() {
 		var id, ip, region string
+		var concurrency int
 		var online, control bool
 		var success *bool
 		var delay *float64
 		var kind *string
 		var at *time.Time
-		if err := rows.Scan(&id, &region, &online, &control, &ip, &success, &delay, &kind, &at); err != nil {
+		if err := rows.Scan(&id, &region, &concurrency, &online, &control, &ip, &success, &delay, &kind, &at); err != nil {
 			return err
 		}
-		probes[id] = websiteProbe{Region: region, Online: online, ControlOK: control}
+		concurrency = min(max(concurrency, 1), 32)
+		freshness := time.Duration(30+9*((targetCount+concurrency-1)/concurrency)) * time.Second
+		probes[id] = websiteProbe{Region: region, Online: online, ControlOK: control, Freshness: freshness}
 		if at == nil {
 			continue
 		}
