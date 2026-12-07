@@ -1,0 +1,5 @@
+[
+  {"name":"美国西部","green":160,"yellow":200,"place":"\\b(california|oregon|nevada|arizona|los angeles|san jose|san francisco|seattle|portland|fremont|las vegas|phoenix|san diego|sacramento)\\b|加利福尼亚|加州|俄勒冈|内华达|亚利桑那|洛杉矶|圣何塞|旧金山|西雅图","region":"^(ca|wa|or|nv|az|washington|华盛顿州)$"},
+  {"name":"美国东部","green":200,"yellow":240,"place":"\\b(new york|new jersey|virginia|florida|georgia|massachusetts|pennsylvania|maryland|carolina|boston|miami|atlanta|ashburn|secaucus|newark)\\b|纽约|新泽西|弗吉尼亚|佛罗里达|佐治亚|马萨诸塞|宾夕法尼亚|马里兰|卡罗来纳|波士顿|迈阿密","region":"^(ny|nj|va|wv|fl|ga|ma|pa|md|nc|sc|dc|ct|ri|de|me|nh|vt)$"},
+  {"name":"美国中部","green":180,"yellow":220,"place":"\\b(texas|illinois|colorado|dallas|houston|chicago|denver)\\b|得克萨斯|德克萨斯|伊利诺伊|科罗拉多|达拉斯|芝加哥|丹佛","region":"^(tx|il|co|ks|mo|ne|ia|ok|mn|wi|in|mi|oh|tn|ky|ar|la|ms|al|sd|nd)$"}
+]

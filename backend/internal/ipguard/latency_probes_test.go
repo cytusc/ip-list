@@ -124,6 +124,10 @@ func TestProbeMonitoringStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	attachPoolConfig(t, db, "latency/monitoring-test")
+	if _, err = db.Exec(ctx, "INSERT INTO available_ip_snapshot(ip) VALUES('198.18.98.1')"); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Exec(ctx, "DELETE FROM available_ip_snapshot WHERE ip='198.18.98.1'")
 	a := &app{db: db}
 	getStatus := func() latencyProbe {
 		t.Helper()
@@ -277,6 +281,10 @@ func TestTCPProbeModeAndHistoryIsolation(t *testing.T) {
 	}
 	defer db.Exec(ctx, "DELETE FROM node_ip_pool WHERE protocol='latency/tcp-test'")
 	attachPoolConfig(t, db, "latency/tcp-test")
+	if _, err = db.Exec(ctx, "INSERT INTO available_ip_snapshot(ip) VALUES('198.18.98.1')"); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Exec(ctx, "DELETE FROM available_ip_snapshot WHERE ip='198.18.98.1'")
 	app := &app{db: db}
 	request := func(method, path, body string, handler http.HandlerFunc, capability bool) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -301,8 +309,13 @@ func TestTCPProbeModeAndHistoryIsolation(t *testing.T) {
 			t.Fatalf("mismatched report: %d %s", w.Code, w.Body.String())
 		}
 	}
-	if w := request("POST", "/results", `{"mode":"tcp","tcp_port":443,`+samples+`}`, app.reportProbeResults, true); w.Code != 200 || !strings.Contains(w.Body.String(), `"saved":1`) {
+	checkedAt := time.Now().UTC().Add(-time.Minute).Truncate(time.Microsecond)
+	batch := `{"mode":"tcp","tcp_port":443,"batch_id":"TESTID01234567890123456789",` + strings.Replace(samples, `"success":true`, `"success":true,"checked_at":"`+checkedAt.Format(time.RFC3339Nano)+`"`, 1) + `}`
+	if w := request("POST", "/results", batch, app.reportProbeResults, true); w.Code != 200 || !strings.Contains(w.Body.String(), `"saved":1`) {
 		t.Fatalf("report: %d %s", w.Code, w.Body.String())
+	}
+	if w := request("POST", "/results", batch, app.reportProbeResults, true); w.Code != 200 || !strings.Contains(w.Body.String(), `"saved":0`) {
+		t.Fatalf("replay: %d %s", w.Code, w.Body.String())
 	}
 	_, err = db.Exec(ctx, `INSERT INTO latency_probe_results(probe_id,ip,mode,tcp_port,delay_ms,success,checked_at) VALUES($1,'198.18.98.1','icmp',0,1,true,now()),($1,'198.18.98.1','tcp',80,2,true,now())`, id)
 	if err != nil {
@@ -314,7 +327,7 @@ func TestTCPProbeModeAndHistoryIsolation(t *testing.T) {
 		t.Fatalf("history: %d %s", w.Code, w.Body.String())
 	}
 	json.Unmarshal(w.Body.Bytes(), &history)
-	if len(history) != 1 || history[0].DelayMS != 58.5 {
+	if len(history) != 1 || history[0].DelayMS != 58.5 || !history[0].CheckedAt.Equal(checkedAt) {
 		t.Fatalf("mixed history: %+v", history)
 	}
 	w = request("GET", "/available-ips", "", app.availableIPs, false)

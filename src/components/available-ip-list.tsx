@@ -243,6 +243,22 @@ export function AvailableIPList({
           {error}
         </div>
       )}
+      <div className="space-y-3 rounded-xl border bg-white p-4">
+        <h2 className="font-semibold">双探针 Ping 分级</h2>
+        <div className="flex flex-wrap gap-3">
+          {(data.tierProbes || []).map(probe => (
+            <span key={probe.role} className="text-sm">
+              {probe.role === "primary" ? "主探针：家里云（联通）" : "备用探针：当前电脑（电信）"}
+              {probe.name ? ` · ${probe.name}` : ""}
+              {` · ${({ online: "在线", offline: "离线", unconfigured: "未配置", missing: "探针不存在", disabled: "已停用", duplicate: "探针重复", not_icmp: "非 ICMP" } as const)[probe.status]}`}
+            </span>
+          ))}
+        </div>
+        <p className="text-sm text-muted-foreground">
+          {data.tierCounts ? `当前筛选：T1 ${data.tierCounts.t1} · T2 ${data.tierCounts.t2} · 双端无响应 ${data.tierCounts.unreachable} · 超标 ${data.tierCounts.slow} · 未知 ${data.tierCounts.unknown}` : "暂未获取双探针分级。"}
+        </p>
+        <p className="text-xs text-muted-foreground">两端绿色为 T1，一端绿色为 T2；离线或过期为未知。双端 Ping 无响应不等于网站不可访问；分级不影响 DNS。</p>
+      </div>
       <div className="overflow-hidden rounded-xl border bg-white">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b p-4 sm:p-5">
           <div>
@@ -339,6 +355,7 @@ export function AvailableIPList({
               <TableHead className="pl-5">IP 地址</TableHead>
               <TableHead>归属地</TableHead>
               <TableHead>ASN / 服务商</TableHead>
+              <TableHead>Ping 分级</TableHead>
               <TableHead aria-sort={sort === "probe_delay" ? (direction === "asc" ? "ascending" : "descending") : "none"}>
                 <Button variant="ghost" size="sm" onClick={() => toggleSort("probe_delay")} title="按在线探针最新有效延迟的平均值排序，无有效数据置后">
                   探针延迟{sort === "probe_delay" ? <SortIcon /> : <ArrowUpDown />}
@@ -393,11 +410,12 @@ export function AvailableIPList({
                       {item.provider || "未填写"}
                     </p>
                   </TableCell>
+                  <TableCell className="align-top text-sm">{({ t1: "T1", t2: "T2", unreachable: "双端无响应", slow: "超标", unknown: "未知" } as const)[item.probe_tier || "unknown"]}</TableCell>
                   <TableCell className="min-w-36 align-top">
                     {item.probe_delays?.length ? (
                       <div className="flex flex-wrap gap-1.5">
                         {item.probe_delays.map((probe) => (
-                          <ProbeLatencyStrip key={probe.probe_id} probe={probe} ip={item.ip} location={locations[item.ip]} />
+                          <ProbeLatencyStrip key={probe.probe_id} probe={probe} ip={item.ip} location={locations[item.ip] ?? { country: item.country ?? "", region: "", city: "" }} />
                         ))}
                       </div>
                     ) : (
@@ -463,7 +481,7 @@ export function AvailableIPList({
             })}
             {!visible.length && (
               <TableRow>
-                <TableCell colSpan={10} className="h-44 text-center">
+                <TableCell colSpan={11} className="h-44 text-center">
                   <p className="font-medium">
                     {data.allTotal ? "没有匹配的 IP" : "暂无可用 IP"}
                   </p>

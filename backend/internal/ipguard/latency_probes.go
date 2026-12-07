@@ -404,7 +404,7 @@ GROUP BY p.ip ORDER BY p.ip`)
 			return
 		}
 	}
-	respond(w, http.StatusOK, map[string]any{"ips": ips, "interval_seconds": interval,
+	respond(w, http.StatusOK, map[string]any{"probe_id": id, "ips": ips, "interval_seconds": interval,
 		"timeout_ms": timeout, "concurrency": concurrency, "interface_name": interfaceName,
 		"mode": mode, "tcp_port": port, "website": website, "retention_days": 1, "raw_retention_hours": 2, "history_bucket_seconds": 900})
 }
@@ -421,6 +421,7 @@ func (a *app) reportProbeResults(w http.ResponseWriter, r *http.Request) {
 		Results        []latencyProbeReport  `json:"results"`
 		Mode           string                `json:"mode"`
 		TCPPort        int                   `json:"tcp_port"`
+		BatchID        string                `json:"batch_id"`
 	}
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
@@ -440,6 +441,10 @@ func (a *app) reportProbeResults(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusUnprocessableEntity, "每批需包含 1–10000 条检测结果", nil)
 		return
 	}
+	if input.BatchID != "" && (len(input.BatchID) < 26 || len(input.BatchID) > 32 || strings.Trim(input.BatchID, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != "") {
+		apiError(w, 422, "批次 ID 无效", nil)
+		return
+	}
 	seen := map[string]struct{}{}
 	for i := range input.Results {
 		item := &input.Results[i]
@@ -457,7 +462,11 @@ func (a *app) reportProbeResults(w http.ResponseWriter, r *http.Request) {
 		if item.Success && item.DelayMS == 0 {
 			item.DelayMS = 0.01
 		}
-		if item.CheckedAt.IsZero() || item.CheckedAt.After(time.Now().Add(2*time.Minute)) || item.CheckedAt.Before(time.Now().Add(-24*time.Hour)) {
+		if input.BatchID != "" && (item.CheckedAt.IsZero() || item.CheckedAt.After(time.Now().Add(2*time.Minute))) {
+			apiError(w, 422, "批量上报时间无效", nil)
+			return
+		}
+		if input.BatchID == "" && (item.CheckedAt.IsZero() || item.CheckedAt.After(time.Now().Add(2*time.Minute)) || item.CheckedAt.Before(time.Now().Add(-24*time.Hour))) {
 			item.CheckedAt = time.Now().UTC()
 		}
 	}
@@ -481,7 +490,7 @@ func (a *app) reportProbeResults(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(r.Context())
 	var mode string
 	var port int
-	err = tx.QueryRow(r.Context(), "SELECT mode,CASE WHEN mode='tcp' THEN tcp_port ELSE 0 END FROM latency_probes WHERE id=$1 AND enabled FOR SHARE", id).Scan(&mode, &port)
+	err = tx.QueryRow(r.Context(), "SELECT mode,CASE WHEN mode='tcp' THEN tcp_port ELSE 0 END FROM latency_probes WHERE id=$1 AND enabled FOR NO KEY UPDATE", id).Scan(&mode, &port)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -496,16 +505,20 @@ SELECT ip FROM (`+probeTargetPoolSQL+`) pool
 ), received AS (
 SELECT r.ip::inet AS ip,r.delay_ms,r.success,r.checked_at
 FROM jsonb_to_recordset($2::jsonb) AS r(ip text,delay_ms double precision,success boolean,checked_at timestamptz)
+), claimed AS (
+INSERT INTO latency_probe_batches(probe_id,batch_id) SELECT $1,$5::text WHERE $5<>''
+ON CONFLICT DO NOTHING RETURNING 1
 ), inserted AS (
 INSERT INTO latency_probe_results(probe_id,ip,delay_ms,success,checked_at,mode,tcp_port)
 SELECT $1,p.ip,p.delay_ms,p.success,p.checked_at,$3,$4 FROM received p
 JOIN target_ips pool ON pool.ip=p.ip
 AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)
+WHERE $5='' OR (p.checked_at>=now()-interval '24 hours' AND EXISTS(SELECT 1 FROM claimed))
 RETURNING 1
 ), seen AS (
 UPDATE latency_probes SET last_seen=now() WHERE id=$1 RETURNING id
 )
-SELECT count(*) FROM inserted`, id, string(body), input.Mode, input.TCPPort).Scan(&saved)
+SELECT count(*) FROM inserted`, id, string(body), input.Mode, input.TCPPort, input.BatchID).Scan(&saved)
 	if err != nil {
 		dbError(w, err)
 		return

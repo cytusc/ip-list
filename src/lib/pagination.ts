@@ -7,6 +7,8 @@ export type PageResult<T> = {
   enabledCount?: number;
   countries?: string[];
   providers?: string[];
+  tierProbes?: { role: "primary" | "secondary"; name: string | null; status: "online" | "offline" | "unconfigured" | "missing" | "disabled" | "duplicate" | "not_icmp" }[];
+  tierCounts?: Record<"t1" | "t2" | "unreachable" | "slow" | "unknown", number> | null;
 };
 
 export function pageHeaders(response: Response) {

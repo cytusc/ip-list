@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
@@ -17,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -35,6 +37,7 @@ type config struct {
 }
 
 type settings struct {
+	ProbeID       string             `json:"probe_id"`
 	Website       *websiteprobe.Task `json:"website,omitempty"`
 	Mode          string             `json:"mode"`
 	TCPPort       int                `json:"tcp_port"`
@@ -108,6 +111,16 @@ func main() {
 		go heartbeatLoop(client, base, *token)
 		go websiteLoop(client, base, *token)
 	}
+	var spoolDir string
+	if *configPath == "" {
+		cache, err := os.UserCacheDir()
+		if err != nil {
+			log.Fatal(err)
+		}
+		spoolDir = filepath.Join(cache, "ip-list-latency-probe")
+	} else {
+		spoolDir = filepath.Dir(*configPath)
+	}
 	for {
 		roundStarted := time.Now()
 		settings, err := loadSettings(client, base, *token)
@@ -117,6 +130,18 @@ func main() {
 			}
 			log.Printf("读取探针任务失败: %v", err)
 			time.Sleep(30 * time.Second)
+			continue
+		}
+		if !probeIDPattern.MatchString(settings.ProbeID) {
+			log.Fatal("控制端未返回有效 probe_id，请先升级控制端")
+		}
+		pending := filepath.Join(spoolDir, "pending-"+settings.ProbeID+".json")
+		if err := flushPending(pending, client, base, *token); err != nil {
+			if *once {
+				log.Fatal(err)
+			}
+			log.Printf("待补传批次保留：%v", err)
+			time.Sleep(15 * time.Second)
 			continue
 		}
 		iface, interfaceErr := measurementInterface(settings.InterfaceName)
@@ -137,14 +162,10 @@ func main() {
 		}
 		results := runPings(settings)
 		if len(results) > 0 {
-			reportErr := error(nil)
-			for start := 0; start < len(results); start += 5000 {
-				end := min(start+5000, len(results))
-				if err = report(client, base, *token, results[start:end], settings); err != nil {
-					reportErr = err
-					break
-				}
+			if err := savePending(pending, results, settings); err != nil {
+				log.Fatal(err)
 			}
+			reportErr := flushPending(pending, client, base, *token)
 			if reportErr != nil {
 				if *once {
 					log.Fatal(reportErr)
@@ -214,7 +235,16 @@ func loadSettings(client *http.Client, base, token string) (settings, error) {
 	return value, err
 }
 
-func report(client *http.Client, base, token string, results []result, cfg settings) error {
+var probeIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+type resultBatch struct {
+	ID      string   `json:"batch_id"`
+	Mode    string   `json:"mode"`
+	Port    int      `json:"tcp_port"`
+	Results []result `json:"results"`
+}
+
+func newBatch(results []result, cfg settings) resultBatch {
 	port := 0
 	if cfg.Mode == "tcp" {
 		port = cfg.TCPPort
@@ -223,7 +253,69 @@ func report(client *http.Client, base, token string, results []result, cfg setti
 	if mode == "" {
 		mode = "icmp"
 	}
-	return requestJSON(client, http.MethodPost, base+"/api/probe-agent/results", token, map[string]any{"results": results, "mode": mode, "tcp_port": port}, nil)
+	return resultBatch{rand.Text(), mode, port, results}
+}
+
+func sendBatch(client *http.Client, base, token string, batch resultBatch) error {
+	var ack struct{ Saved *int64 }
+	if err := requestJSON(client, http.MethodPost, base+"/api/probe-agent/results", token, batch, &ack); err != nil {
+		return err
+	}
+	if ack.Saved == nil || *ack.Saved < 0 || *ack.Saved > int64(len(batch.Results)) {
+		return fmt.Errorf("无效的上报确认")
+	}
+	return nil
+}
+
+func savePending(path string, results []result, cfg settings) error {
+	var batches []resultBatch
+	for start := 0; start < len(results); start += 5000 {
+		batches = append(batches, newBatch(results[start:min(start+5000, len(results))], cfg))
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), ".pending-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	err = json.NewEncoder(file).Encode(batches)
+	if err == nil {
+		err = file.Sync()
+	}
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(file.Name(), path)
+}
+
+func flushPending(path string, client *http.Client, base, token string) error {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var batches []resultBatch
+	if err := json.Unmarshal(data, &batches); err != nil {
+		return err
+	}
+	for _, batch := range batches {
+		if err := sendBatch(client, base, token, batch); err != nil {
+			if !strings.HasPrefix(err.Error(), "HTTP 409:") {
+				return err
+			}
+			log.Printf("探针配置已变更，停止补传旧模式：%v", err)
+			break
+		}
+	}
+	return os.Remove(path)
 }
 
 func requestJSON(client *http.Client, method, url, token string, body, output any) error {

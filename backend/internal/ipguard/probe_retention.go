@@ -26,6 +26,9 @@ func (a *app) compactProbeSamples(ctx context.Context, limit int) (int64, error)
 	if err != nil {
 		return 0, err
 	}
+	if _, err = tx.Exec(ctx, `DELETE FROM latency_probe_batches WHERE received_at<now()-interval '25 hours'`); err != nil {
+		return 0, err
+	}
 	var moved int64
 	err = tx.QueryRow(ctx, `WITH boundary AS MATERIALIZED (
  SELECT checked_at,id FROM latency_probe_results

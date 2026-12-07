@@ -8,8 +8,9 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -32,6 +33,8 @@ use x509_cert::Certificate;
 
 #[derive(Debug, Clone, Deserialize)]
 struct Settings {
+    #[serde(default)]
+    probe_id: String,
     #[serde(default)]
     mode: String,
     #[serde(default)]
@@ -167,6 +170,15 @@ fn main() {
         thread::spawn(move || heartbeat_loop(&heartbeat, &heartbeat_base, &heartbeat_token));
     }
 
+    let spool_dir = if args.config.is_empty() {
+        env::var_os("LOCALAPPDATA").or_else(|| env::var_os("XDG_CACHE_HOME"))
+            .map(PathBuf::from).or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+            .unwrap_or_else(|| fatal("未找到用户缓存目录，请用 -config 配置探针"))
+            .join("ip-list-latency-probe")
+    } else {
+        Path::new(&args.config).parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf()
+    };
+
     loop {
         let round_started = Instant::now();
         let mut settings = match load_settings(&client, &base, &args.token) {
@@ -180,6 +192,16 @@ fn main() {
                 continue;
             }
         };
+        if settings.probe_id.len() != 36 || !settings.probe_id.bytes().all(|value| value.is_ascii_hexdigit() || value == b'-') {
+            fatal("控制端未返回有效 probe_id，请先升级控制端");
+        }
+        let pending = spool_dir.join(format!("pending-{}.json", settings.probe_id));
+        if let Err(err) = flush_pending(&pending, &client, &base, &args.token) {
+            if args.once { fatal(&err); }
+            log(&format!("待补传批次保留：{err}"));
+            thread::sleep(Duration::from_secs(15));
+            continue;
+        }
         let iface = match measurement_interface(&settings.interface_name) {
             Ok(value) => value,
             Err(err) => {
@@ -196,14 +218,8 @@ fn main() {
 
         let results = run_measurements(&settings, &iface);
         if !results.is_empty() {
-            let mut report_error: Option<String> = None;
-            for chunk in results.chunks(5000) {
-                if let Err(err) = report(&client, &base, &args.token, chunk, &settings) {
-                    report_error = Some(err);
-                    break;
-                }
-            }
-            if let Some(err) = report_error {
+            if let Err(err) = save_pending(&pending, &results, &settings) { fatal(&err); }
+            if let Err(err) = flush_pending(&pending, &client, &base, &args.token) {
                 if args.once {
                     fatal(&format!("上报检测结果失败: {err}"));
                 }
@@ -384,35 +400,75 @@ fn load_settings(
         .map_err(|err| format!("探针任务无法解析：{err}"))
 }
 
+fn save_pending(path: &Path, results: &[ResultItem], settings: &Settings) -> Result<(), String> {
+    let mode = if settings.mode.is_empty() { "icmp" } else { settings.mode.as_str() };
+    let port = if mode == "tcp" { settings.tcp_port } else { 0 };
+    let mut batches = Vec::new();
+    for chunk in results.chunks(5000) {
+        let mut random = [0u8; 16];
+        rustls::crypto::ring::default_provider().secure_random.fill(&mut random)
+            .map_err(|_| "无法生成上报批次 ID".to_string())?;
+        let id: String = random.iter().map(|byte| format!("{byte:02X}")).collect();
+        batches.push(serde_json::json!({"batch_id": id, "mode": mode, "tcp_port": port, "results": chunk}));
+    }
+    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let encoded = serde_json::to_vec(&batches).map_err(|err| err.to_string())?;
+    let persist = || -> std::io::Result<()> {
+        fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(&encoded)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    };
+    persist().map_err(|err| {
+        let _ = fs::remove_file(&temp);
+        format!("无法保留待上报数据：{err}")
+    })
+}
+
+fn flush_pending(path: &Path, client: &reqwest::blocking::Client, base: &str, token: &str) -> Result<(), String> {
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.to_string()),
+    };
+    let batches: Vec<serde_json::Value> = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
+    for batch in batches {
+        if !report(client, base, token, &batch)? {
+            log("探针配置已变更，停止补传旧模式");
+            break;
+        }
+    }
+    fs::remove_file(path).map_err(|err| err.to_string())
+}
+
 fn report(
     client: &reqwest::blocking::Client,
     base: &str,
     token: &str,
-    results: &[ResultItem],
-    settings: &Settings,
-) -> Result<(), String> {
-    let mode = if settings.mode.is_empty() {
-        "icmp"
-    } else {
-        settings.mode.as_str()
-    };
-    let port = if mode == "tcp" { settings.tcp_port } else { 0 };
-    let body = serde_json::json!({"results": results, "mode": mode, "tcp_port": port});
+    body: &serde_json::Value,
+) -> Result<bool, String> {
     let response = client
         .post(format!("{base}/api/probe-agent/results"))
         .header("Authorization", format!("Bearer {token}"))
         .header("Accept", "application/json")
         .header("X-Probe-Features", "tcp-ping-v1")
-        .json(&body)
+        .json(body)
         .send()
         .map_err(|err| format!("上报检测结果失败：{err}"))?;
     let status = response.status();
+    if status == reqwest::StatusCode::CONFLICT { return Ok(false); }
     if !status.is_success() {
         let mut body = String::new();
         let _ = response.take(4096).read_to_string(&mut body);
         return Err(format!("HTTP {}: {}", status.as_u16(), body.trim()));
     }
-    Ok(())
+    let ack: serde_json::Value = response.json().map_err(|err| format!("读取上报确认失败：{err}"))?;
+    if !ack["saved"].as_u64().is_some_and(|saved| saved as usize <= body["results"].as_array().map_or(0, Vec::len)) {
+        return Err("无效的上报确认".into());
+    }
+    Ok(true)
 }
 
 fn heartbeat_loop(client: &reqwest::blocking::Client, base: &str, token: &str) {
@@ -632,7 +688,7 @@ mod tests {
     #[test]
     fn skips_ipv6_measurements() {
         let settings = Settings {
-            mode: "icmp".into(), tcp_port: 0,
+            probe_id: String::new(), mode: "icmp".into(), tcp_port: 0,
             ips: vec!["::1".into(), "2001:db8::1".into(), "::ffff:192.0.2.1".into()],
             interval_seconds: 20, timeout_ms: 1000, concurrency: 10, interface_name: "unused".into(),
         };

@@ -133,6 +133,8 @@ Go worker 与 Rust 控制面都会读取根目录 `.env`；Next.js 自动读取�
 - `backend/internal/ipguard`：Go 业务实现、`engine_jobs` 队列与 schema；`ipguard-worker -init` 负责数据库初始化。
 - `backend/rust/control`：Rust 控制面，负责静态页面、bcrypt 登录、Redis 会话、原生 CRUD/聚合/DNS/扫描/探针接口以及内部断言。
 - `backend/rust/latency-probe`：Rust 延迟探针（ICMP/TCP、物理网卡绑定、TLS pin）。
+
+可用 IP 页的双探针分级使用控制端 `PING_TIER_PRIMARY_PROBE_ID`（家里云/联通）和 `PING_TIER_SECONDARY_PROBE_ID`（当前电脑/电信）绑定两台不同的 ICMP 探针 UUID；缺少任一侧的新鲜结果时记为未知。分级只供观察，不影响 DNS。先升级控制端和 worker，再更新探针：发布包中的 Go 探针按轮分批上报，失败批次保留在配置文件目录（无配置文件时为用户缓存目录），重启后继续补传；原始样本超过 24 小时不再写入。
 - `src/app/api` 已移除；`/api` 由 Rust 控制面负责，手工测速转发到 Go worker。
 - deadpool-postgres：Rust 控制面复用 PostgreSQL 连接池（`CONTROL_DB_POOL_SIZE`，默认 8），避免每个请求新建连接。
 - pgx：Go worker 的 PostgreSQL 连接池和参数化查询。

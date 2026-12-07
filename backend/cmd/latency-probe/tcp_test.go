@@ -82,10 +82,10 @@ func TestTCPReportMetadata(t *testing.T) {
 		if body.Mode != "tcp" || body.Port != 8443 {
 			t.Errorf("wrong metadata: %+v", body)
 		}
-		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"saved":0}`))
 	}))
 	defer server.Close()
-	if err := report(server.Client(), server.URL, "secret", []result{}, settings{Mode: "tcp", TCPPort: 8443}); err != nil {
+	if err := sendBatch(server.Client(), server.URL, "secret", newBatch([]result{}, settings{Mode: "tcp", TCPPort: 8443})); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -169,10 +169,12 @@ export type IPCheck = {
 };
 export type AvailableIP = {
   ip: string;
+  country?: string;
   asn?: string;
   provider?: string;
   checks: IPCheck[];
   probe_delays: ProbeIPDelay[];
+  probe_tier?: "t1" | "t2" | "unreachable" | "slow" | "unknown";
   speed_test?: AvailableIPSpeedTest | null;
   speed_passed: boolean;
   node_dns_status: "synced" | "not_synced" | "disabled" | "unknown";
