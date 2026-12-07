@@ -12,9 +12,9 @@ import (
 )
 
 const websiteProbeIPsSQL = `SELECT ip FROM available_ip_snapshot WHERE family(ip)=4
- UNION SELECT value::inet FROM dns_settings,
+ UNION SELECT address.value::inet FROM dns_settings,
  jsonb_array_elements(COALESCE(report->'records','[]'::jsonb)) record,
- jsonb_array_elements_text(COALESCE(record->'current','[]'::jsonb)||COALESCE(record->'desired','[]'::jsonb)) value
+ jsonb_array_elements_text(COALESCE(record->'current','[]'::jsonb)||COALESCE(record->'desired','[]'::jsonb)) address
  WHERE record->>'name'='url.'||(config->>'domain') AND record->>'type'='A'`
 
 func (a *app) websiteProbeTask(ctx context.Context) (*websiteprobe.Task, error) {

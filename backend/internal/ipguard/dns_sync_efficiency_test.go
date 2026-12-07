@@ -102,7 +102,7 @@ func TestDNSChangedRecordsShareCloudSnapshot(t *testing.T) {
 	}
 }
 
-func TestDNSWebsiteSyncReusesScan(t *testing.T) {
+func TestDNSWebsiteSyncReusesProbeHTTPS(t *testing.T) {
 	a := dnsEfficiencyApp(t)
 	ctx := context.Background()
 	if _, err := a.db.Exec(ctx, `
@@ -112,7 +112,14 @@ func TestDNSWebsiteSyncReusesScan(t *testing.T) {
  CROSS JOIN (VALUES('1.1.1.1',20),('8.8.8.8',25)) s(ip,delay);
  UPDATE ip_location_overrides SET country='HK';
  UPDATE available_ip_snapshot SET country='HK';
- UPDATE available_ip_speed_tests SET success=false;`); err != nil {
+ UPDATE available_ip_speed_tests SET success=false;
+ UPDATE latency_probes SET region='hangzhou',last_seen=now(),heartbeat_at=now();
+ INSERT INTO latency_probes(name,token_hash,region,last_seen,heartbeat_at)
+ VALUES('website-guangzhou','website-guangzhou','guangzhou',now(),now());
+ INSERT INTO website_probe_results(probe_id,ip,target_url,success,delay_ms,http_status,error_kind,checked_at)
+ SELECT id,ip::inet,'https://status.icu.im/',true,delay,200,'',now()-make_interval(secs=>age)
+ FROM latency_probes CROSS JOIN (VALUES('1.1.1.1',20),('8.8.8.8',25)) target(ip,delay)
+ CROSS JOIN generate_series(0,120,30) age;`); err != nil {
 		t.Fatal(err)
 	}
 	c := dnsTestConfig()
@@ -124,7 +131,7 @@ func TestDNSWebsiteSyncReusesScan(t *testing.T) {
 	}
 	for _, record := range report.Records {
 		if record.Name != "url.reiiv.com" || !sameSet(record.Desired, []string{"1.1.1.1", "8.8.8.8"}) || !record.Applied {
-			t.Fatalf("URL scan reuse changed with node speed failure: %+v", report)
+			t.Fatalf("URL HTTPS probe reuse changed with node speed failure: %+v", report)
 		}
 	}
 	if len(fake.writes) != 1 {
@@ -132,7 +139,7 @@ func TestDNSWebsiteSyncReusesScan(t *testing.T) {
 	}
 }
 
-func TestDNSWebsiteUsesListP95(t *testing.T) {
+func TestDNSWebsiteKeepsHTTPSDelay(t *testing.T) {
 	a := dnsEfficiencyApp(t)
 	ctx := context.Background()
 	if _, err := a.db.Exec(ctx, `
@@ -142,20 +149,20 @@ func TestDNSWebsiteUsesListP95(t *testing.T) {
 		t.Fatal(err)
 	}
 	items := []dnsCandidate{
-		{IP: "1.1.1.1", Pool: "cf", Country: "HK", State: "healthy", Delay: 1000},
-		{IP: "8.8.8.8", Pool: "cf", Country: "HK", State: "healthy", Delay: 1001},
-		{IP: "9.9.9.9", Pool: "cf", Country: "JP", State: "healthy", Delay: 2000},
-		{IP: "9.9.9.10", Pool: "cf", Country: "SG", State: "healthy", Delay: 1},
+		{IP: "1.1.1.1", Pool: "cf", Country: "HK", State: "healthy", Delay: 100},
+		{IP: "8.8.8.8", Pool: "cf", Country: "HK", State: "healthy", Delay: 115},
+		{IP: "9.9.9.9", Pool: "cf", Country: "JP", State: "healthy", Delay: 200},
+		{IP: "9.9.9.10", Pool: "cf", Country: "SG", State: "unknown", Delay: 1},
 	}
 	if err := a.loadDNSListLatency(ctx, items); err != nil {
 		t.Fatal(err)
 	}
 	dnsSelectLatency(items)
-	if items[0].Delay != 20 || items[0].State != "healthy" ||
-		items[1].Delay != 35 || items[1].State != "pending" ||
-		items[2].Delay != 70 || items[2].State != "healthy" ||
-		items[3].State != "pending" {
-		t.Fatalf("website P95 selection: %+v", items)
+	if items[0].Delay != 100 || items[0].State != "healthy" ||
+		items[1].Delay != 115 || items[1].State != "pending" ||
+		items[2].Delay != 200 || items[2].State != "healthy" ||
+		items[3].State != "unknown" {
+		t.Fatalf("website HTTPS latency selection: %+v", items)
 	}
 }
 
