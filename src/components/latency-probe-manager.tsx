@@ -23,6 +23,7 @@ import type { PageResult } from "@/lib/pagination";
 import type { LatencyProbe } from "@/lib/types";
 
 type Config = {
+  region: string;
   name: string;
   interval_seconds: number;
   timeout_ms: number;
@@ -34,6 +35,7 @@ type Config = {
 };
 
 const blank: Config = {
+  region: "",
   name: "",
   mode: "tcp",
   tcp_port: 443,
@@ -221,6 +223,9 @@ export function LatencyProbeManager({ initial, tlsPin }: { initial: PageResult<L
             />
           </Field>
           <MeasurementFields config={draft} onChange={setDraft} />
+          <Field label="探针所在地区（网站跨地区验证）">
+            <Input value={draft.region} maxLength={80} placeholder="例如：广州；同地区请使用相同名称" onChange={event => updateDraft("region", event.target.value)} />
+          </Field>
           <Field label="检测间隔（秒）">
             <Input
               type="number"
@@ -271,12 +276,12 @@ export function LatencyProbeManager({ initial, tlsPin }: { initial: PageResult<L
           <h2 className="font-semibold">已配置的探针</h2>
           <span className="text-xs text-muted-foreground">{data.total} 个</span>
         </div>
-        <p className="text-xs text-muted-foreground">在线状态每 10 秒刷新；IP 检测超时不代表探针离线。</p>
+        <p className="text-xs text-muted-foreground">在线状态每 10 秒刷新；IP 检测超时不代表探针离线。网站优选需升级探针并填写实际地区，至少两个地区持续通过真实 HTTPS 验证；Ping 仅作辅助。</p>
         {statusError && <p role="alert" className="text-sm text-amber-700">{statusError}</p>}
         {items.length ? <div className="overflow-x-auto rounded-xl border bg-white"><table className="w-full whitespace-nowrap text-sm">
           <thead className="bg-slate-50 text-left text-muted-foreground"><tr>{["名称", "状态", "检测方式", "检测间隔", "出口网卡", "最后连接", "操作"].map((title) => <th key={title} className="px-4 py-3 font-medium">{title}</th>)}</tr></thead>
           <tbody>{items.map((item) => <tr key={item.id} className="border-t">
-            <td className="px-4 py-3 font-medium">{item.name}</td>
+            <td className="px-4 py-3 font-medium">{item.name}<span className="ml-2 text-xs text-muted-foreground">{item.region || "地区未配置"}</span></td>
             <td className="px-4 py-3"><Badge variant={item.online ? "default" : "secondary"}>{!item.enabled ? "已停用" : item.online ? "在线" : "离线"}</Badge></td>
             <td className="px-4 py-3">{item.mode === "tcp" ? `TCP :${item.tcp_port}` : "ICMP Ping"}</td>
             <td className="px-4 py-3">{item.interval_seconds} 秒</td>
@@ -320,6 +325,7 @@ function ProbeCard({
   onDelete: () => void;
 }) {
   const [config, setConfig] = useState<Config>({
+    region: item.region || "",
     name: item.name,
     mode: item.mode,
     tcp_port: item.tcp_port,
@@ -329,7 +335,7 @@ function ProbeCard({
     interface_name: item.interface_name,
     enabled: item.enabled,
   });
-  const changed = config.mode !== item.mode || config.tcp_port !== item.tcp_port || config.name !== item.name ||
+  const changed = config.region !== (item.region || "") || config.mode !== item.mode || config.tcp_port !== item.tcp_port || config.name !== item.name ||
     config.interval_seconds !== item.interval_seconds ||
     config.timeout_ms !== item.timeout_ms ||
     config.concurrency !== item.concurrency ||
@@ -357,6 +363,9 @@ function ProbeCard({
           <Input value={config.name} maxLength={80} onChange={(e) => setConfig({ ...config, name: e.target.value })} />
         </Field>
         <MeasurementFields config={config} onChange={setConfig} />
+        <Field label="探针所在地区（网站跨地区验证）">
+          <Input value={config.region} maxLength={80} placeholder="例如：广州；同地区请使用相同名称" onChange={event => setConfig({ ...config, region: event.target.value })} />
+        </Field>
         <Field label="检测间隔（秒）">
           <Input type="number" min={15} max={86400} value={config.interval_seconds} onChange={(e) => setConfig({ ...config, interval_seconds: Number(e.target.value) })} />
         </Field>

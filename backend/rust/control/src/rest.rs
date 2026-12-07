@@ -819,7 +819,7 @@ async fn latency_probes_response(client: &tokio_postgres::Client, uri: &str, pag
         Err(response) => return response,
     };
     let sql = format!(
-        "SELECT COALESCE(json_agg(t),'[]'::json)::text FROM (SELECT id::text,name,mode,tcp_port,interval_seconds,timeout_ms,concurrency,interface_name,enabled,last_seen,created_at,{PROBE_ONLINE} AS online,{PROBE_WINDOW} AS sample_window_seconds FROM latency_probes{filter} ORDER BY created_at DESC,id DESC LIMIT $4 OFFSET $5) t"
+        "SELECT COALESCE(json_agg(t),'[]'::json)::text FROM (SELECT id::text,name,region,mode,tcp_port,interval_seconds,timeout_ms,concurrency,interface_name,enabled,last_seen,created_at,{PROBE_ONLINE} AS online,{PROBE_WINDOW} AS sample_window_seconds FROM latency_probes{filter} ORDER BY created_at DESC,id DESC LIMIT $4 OFFSET $5) t"
     );
     match json_rows(client, &sql, &[&id, &ids, &search, &p.size, &p.offset]).await {
         Ok(items) => {
@@ -1038,6 +1038,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 
 struct ProbeInput {
+    region: String,
     name: String,
     mode: String,
     tcp_port: i64,
@@ -1060,6 +1061,7 @@ fn probe_input(value: &Value) -> ProbeInput {
         tcp_port = 443;
     }
     ProbeInput {
+        region: value.get("region").and_then(Value::as_str).unwrap_or("").trim().to_lowercase(),
         name: value
             .get("name")
             .and_then(Value::as_str)
@@ -1082,6 +1084,9 @@ fn probe_input(value: &Value) -> ProbeInput {
 }
 
 fn validate_probe(input: &ProbeInput, create: bool) -> Option<Response> {
+    if input.region.chars().count() > 80 {
+        return Some(error_fields(StatusCode::UNPROCESSABLE_ENTITY, "请检查探针配置", "region", "地区长度不能超过 80 个字符"));
+    }
     if input.name.is_empty() || input.name.chars().count() > 80 {
         return Some(error_fields(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1167,7 +1172,7 @@ fn probe_token_hash(token: &str) -> Vec<u8> {
 
 async fn probe_json(client: &tokio_postgres::Client, id: &str) -> Result<Option<Value>, Response> {
     let sql = format!(
-        "SELECT row_to_json(t)::text FROM (SELECT id::text,name,mode,tcp_port,interval_seconds,timeout_ms,concurrency,interface_name,enabled,last_seen,created_at,{PROBE_ONLINE} AS online FROM latency_probes WHERE id=$1::text::uuid) t"
+        "SELECT row_to_json(t)::text FROM (SELECT id::text,name,region,mode,tcp_port,interval_seconds,timeout_ms,concurrency,interface_name,enabled,last_seen,created_at,{PROBE_ONLINE} AS online FROM latency_probes WHERE id=$1::text::uuid) t"
     );
     let text: String = client
         .query_one(&sql, &[&id])
@@ -1204,7 +1209,7 @@ async fn create_probe(State(state): State<AppState>, headers: HeaderMap, body: B
     };
     let row = client
         .query_one(
-            "INSERT INTO latency_probes(name,token_hash,interval_seconds,timeout_ms,concurrency,interface_name,enabled,token_encrypted,mode,tcp_port) VALUES($1,$2,$3,$4,$5,$6,true,$7,$8,$9) RETURNING id::text",
+            "INSERT INTO latency_probes(name,token_hash,interval_seconds,timeout_ms,concurrency,interface_name,enabled,token_encrypted,mode,tcp_port,region) VALUES($1,$2,$3,$4,$5,$6,true,$7,$8,$9,$10) RETURNING id::text",
             &[
                 &input.name,
                 &token_hash.as_slice(),
@@ -1215,6 +1220,7 @@ async fn create_probe(State(state): State<AppState>, headers: HeaderMap, body: B
                 &encrypted,
                 &input.mode,
                 &(input.tcp_port as i32),
+                &input.region,
             ],
         )
         .await;
@@ -1255,7 +1261,7 @@ async fn update_probe(
     };
     let updated = client
         .query_opt(
-            "UPDATE latency_probes SET name=$2,interval_seconds=$3,timeout_ms=$4,concurrency=$5,interface_name=$6,enabled=$7,mode=$8,tcp_port=$9 WHERE id=$1::text::uuid RETURNING id::text",
+            "UPDATE latency_probes SET name=$2,interval_seconds=$3,timeout_ms=$4,concurrency=$5,interface_name=$6,enabled=$7,mode=$8,tcp_port=$9,region=$10 WHERE id=$1::text::uuid RETURNING id::text",
             &[
                 &id,
                 &input.name,
@@ -1266,6 +1272,7 @@ async fn update_probe(
                 &input.enabled,
                 &input.mode,
                 &(input.tcp_port as i32),
+                &input.region,
             ],
         )
         .await;
@@ -1479,7 +1486,10 @@ async fn authorize_probe(
     }
 }
 
-async fn agent_targets(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn agent_targets(State(state): State<AppState>, headers: HeaderMap, request: axum::extract::Request) -> Response {
+    if headers.get("x-probe-features").and_then(|value| value.to_str().ok()).is_some_and(|value| value.split(',').any(|feature| feature == "website-https-v1")) {
+        return crate::proxy_simple(&state, axum::http::Method::GET, "/probe-agent/targets", "", request, None).await;
+    }
     let (client, id) = match authorize_probe(&state, &headers).await {
         Ok(value) => value,
         Err(response) => return response,
@@ -1553,6 +1563,11 @@ struct AgentResultRow<'a> {
 }
 
 async fn agent_results(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    if serde_json::from_slice::<Value>(&body).ok().is_some_and(|value| value.get("website_results").is_some()) {
+        let mut request = axum::extract::Request::new(axum::body::Body::from(body));
+        *request.headers_mut() = headers;
+        return crate::proxy_simple(&state, axum::http::Method::POST, "/probe-agent/results", "", request, None).await;
+    }
     let received_at = Instant::now();
     let (client, id) = match authorize_probe(&state, &headers).await {
         Ok(value) => value,

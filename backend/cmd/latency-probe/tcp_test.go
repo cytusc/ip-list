@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 )
@@ -67,7 +68,7 @@ func TestTCPBoundConnection(t *testing.T) {
 
 func TestTCPReportMetadata(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Probe-Features") != "tcp-ping-v1" {
+		if !strings.Contains(r.Header.Get("X-Probe-Features"), "tcp-ping-v1") || !strings.Contains(r.Header.Get("X-Probe-Features"), "website-https-v1") {
 			t.Error("missing capability")
 		}
 		var body struct {

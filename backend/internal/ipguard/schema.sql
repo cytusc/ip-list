@@ -174,6 +174,7 @@ CREATE TABLE IF NOT EXISTS latency_probes (
  created_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE latency_probes ADD COLUMN IF NOT EXISTS heartbeat_at timestamptz;
+ALTER TABLE latency_probes ADD COLUMN IF NOT EXISTS region varchar(80) NOT NULL DEFAULT '';
 ALTER TABLE latency_probes ADD COLUMN IF NOT EXISTS token_encrypted bytea;
 ALTER TABLE latency_probes ADD COLUMN IF NOT EXISTS deployment_platform text NOT NULL DEFAULT 'darwin';
 CREATE TABLE IF NOT EXISTS latency_probe_results (
@@ -188,6 +189,18 @@ CREATE INDEX IF NOT EXISTS latency_probe_results_probe_ip_time_idx
  ON latency_probe_results(probe_id,ip,checked_at DESC);
 CREATE INDEX IF NOT EXISTS latency_probe_results_time_idx
  ON latency_probe_results(checked_at);
+CREATE TABLE IF NOT EXISTS website_probe_results (
+ probe_id uuid NOT NULL REFERENCES latency_probes(id) ON DELETE CASCADE,
+ ip inet NOT NULL,
+ target_url text NOT NULL,
+ success boolean NOT NULL,
+ delay_ms double precision NOT NULL CHECK(delay_ms BETWEEN 0 AND 60000),
+ http_status integer NOT NULL,
+ error_kind text NOT NULL,
+ checked_at timestamptz NOT NULL,
+ PRIMARY KEY(probe_id,target_url,ip,checked_at)
+);
+CREATE INDEX IF NOT EXISTS website_probe_results_time_idx ON website_probe_results(checked_at);
 DO $$
 BEGIN
  IF to_regclass('ip_results') IS NULL THEN

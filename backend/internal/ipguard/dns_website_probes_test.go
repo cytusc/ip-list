@@ -1,0 +1,78 @@
+package ipguard
+
+import (
+	"fmt"
+	"testing"
+	"time"
+)
+
+func TestWebsiteProbeAdmission(t *testing.T) {
+	now := time.Now().UTC()
+	passed := []websiteSample{}
+	for offset := 120; offset >= 0; offset -= 30 {
+		passed = append(passed, websiteSample{dnsSample: dnsSample{At: now.Add(-time.Duration(offset) * time.Second), Success: true, Delay: 20}})
+	}
+	for _, test := range []struct {
+		name   string
+		probes []websiteProbe
+		want   string
+	}{
+		{"two regions", []websiteProbe{{Region: "guangzhou", Online: true, Samples: passed}, {Region: "shanghai", Online: true, Samples: passed}}, "healthy"},
+		{"same region", []websiteProbe{{Region: "guangzhou", Online: true, Samples: passed}, {Region: "guangzhou", Online: true, Samples: passed}}, "unknown"},
+		{"one probe", []websiteProbe{{Online: true, Samples: passed}}, "unknown"},
+		{"no probes", nil, "unknown"},
+		{"stale", []websiteProbe{{Region: "guangzhou", Online: true, Samples: passed[:1]}, {Region: "shanghai", Online: true, Samples: passed}}, "unknown"},
+		{"offline", []websiteProbe{{Online: true, Samples: passed}, {Samples: passed}}, "unknown"},
+		{"certificate", []websiteProbe{{Online: true, Samples: passed}, {Online: true, Samples: []websiteSample{{dnsSample: dnsSample{At: now}, ErrorKind: "certificate"}}}}, "failed"},
+		{"transient", []websiteProbe{{Online: true, Samples: passed}, {Online: true, ControlOK: true, Samples: []websiteSample{{dnsSample: dnsSample{At: now}, ErrorKind: "timeout"}}}}, "unknown"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			state, _ := dnsWebsiteProbeHealth(test.probes, now, dnsTestConfig())
+			if state != test.want {
+				t.Fatalf("got %s, want %s", state, test.want)
+			}
+		})
+	}
+	failed := []websiteSample{}
+	for offset := 330; offset >= 0; offset -= 30 {
+		failed = append(failed, websiteSample{dnsSample: dnsSample{At: now.Add(-time.Duration(offset) * time.Second)}, ErrorKind: "timeout"})
+	}
+	for _, control := range []bool{false, true} {
+		state, _ := dnsWebsiteProbeHealth([]websiteProbe{{Online: true, Samples: passed}, {Online: true, ControlOK: control, Samples: failed}}, now, dnsTestConfig())
+		want := "unknown"
+		if control {
+			want = "failed"
+		}
+		if state != want {
+			t.Fatalf("control=%v got %s want %s", control, state, want)
+		}
+	}
+}
+
+func TestWebsiteDNSSelectsFewHTTPSVerifiedIPs(t *testing.T) {
+	c := dnsTestConfig()
+	c.WebsiteEnabled, c.WebsiteURL, c.MaxIPs = true, "https://status.icu.im/", 50
+	items := []dnsCandidate{}
+	for index := range 10 {
+		items = append(items, dnsCandidate{IP: fmt.Sprintf("1.1.1.%d", index+1), Country: "HK", Pool: "cf", State: "healthy", HTTPSState: "healthy", HTTPSURL: c.WebsiteURL, Delay: float64(index + 10)})
+	}
+	items[0].HTTPSState = "failed"
+	items[1].HTTPSState = "unknown"
+	got := dnsDesired(c, items)["url."+c.Domain+"/A"].Desired
+	if fmt.Sprint(got) != "[1.1.1.3 1.1.1.4 1.1.1.5]" {
+		t.Fatalf("unexpected website selection: %v", got)
+	}
+	items[2].State = "failed"
+	remote := []dnsRemoteRecord{{Name: "url." + c.Domain, Type: "A", Line: "default_view", Status: "ACTIVE", Values: []string{"1.1.1.3"}}}
+	plan := dnsBuildPlan(c, items, remote, nil, false)
+	if len(plan) != 1 || plan[0].Action != "update" {
+		t.Fatalf("failed current IP not replaced: %+v", plan)
+	}
+	for index := range items {
+		items[index].HTTPSState = "unknown"
+	}
+	plan = dnsBuildPlan(c, items, remote, nil, false)
+	if len(plan) != 1 || plan[0].Action != "hold" {
+		t.Fatalf("no healthy replacement must retain DNS: %+v", plan)
+	}
+}

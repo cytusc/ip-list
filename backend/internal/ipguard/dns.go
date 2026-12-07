@@ -464,6 +464,25 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 		return fmt.Errorf("读取连通性检测结果失败: %w", err)
 	}
 	report.Candidates = candidates
+	if c.WebsiteEnabled {
+		known := map[string]bool{}
+		for _, item := range candidates {
+			if item.Pool == "cf" {
+				known[item.IP] = true
+			}
+		}
+		for _, record := range remote {
+			if record.Name != "url."+c.Domain || record.Type != "A" {
+				continue
+			}
+			for _, ip := range record.Values {
+				if !known[ip] {
+					candidates = append(candidates, dnsCandidate{IP: ip, Pool: "cf", State: "healthy"})
+					known[ip] = true
+				}
+			}
+		}
+	}
 	byIP := map[string][]int{}
 	for i := range candidates {
 		if candidates[i].State != "failed" && candidates[i].State != "pending" {
@@ -501,12 +520,12 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	if err = a.loadDNSListLatency(ctx, candidates); err != nil {
 		return fmt.Errorf("读取可用列表 P95 延迟失败: %w", err)
 	}
-	dnsSelectLatency(candidates)
 	if c.WebsiteEnabled {
 		if err = a.checkDNSWebsite(ctx, c, candidates); err != nil {
 			return fmt.Errorf("网站可用性检测失败: %w", err)
 		}
 	}
+	dnsSelectLatency(candidates)
 	if err = a.filterDNSSlowIPs(ctx, candidates); err != nil {
 		return fmt.Errorf("读取已有下载测速结果失败: %w", err)
 	}

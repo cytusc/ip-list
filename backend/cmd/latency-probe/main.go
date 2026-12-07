@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"ipguard/backend/internal/websiteprobe"
 )
 
 var pingDelay = regexp.MustCompile(`(?i)(?:time|时间)[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms`)
@@ -33,13 +35,14 @@ type config struct {
 }
 
 type settings struct {
-	Mode          string   `json:"mode"`
-	TCPPort       int      `json:"tcp_port"`
-	IPs           []string `json:"ips"`
-	Interval      int      `json:"interval_seconds"`
-	TimeoutMS     int      `json:"timeout_ms"`
-	Concurrency   int      `json:"concurrency"`
-	InterfaceName string   `json:"interface_name"`
+	Website       *websiteprobe.Task `json:"website,omitempty"`
+	Mode          string             `json:"mode"`
+	TCPPort       int                `json:"tcp_port"`
+	IPs           []string           `json:"ips"`
+	Interval      int                `json:"interval_seconds"`
+	TimeoutMS     int                `json:"timeout_ms"`
+	Concurrency   int                `json:"concurrency"`
+	InterfaceName string             `json:"interface_name"`
 }
 
 type result struct {
@@ -103,6 +106,7 @@ func main() {
 	}
 	if !*once {
 		go heartbeatLoop(client, base, *token)
+		go websiteLoop(client, base, *token)
 	}
 	for {
 		roundStarted := time.Now()
@@ -126,6 +130,11 @@ func main() {
 		}
 		settings.InterfaceName = iface.Name
 		logMeasurementInterface(settings, iface)
+		if *once && settings.Website != nil {
+			if err := reportWebsite(client, base, *token, settings, iface); err != nil {
+				log.Fatal(err)
+			}
+		}
 		results := runPings(settings)
 		if len(results) > 0 {
 			reportErr := error(nil)
@@ -232,7 +241,7 @@ func requestJSON(client *http.Client, method, url, token string, body, output an
 	if err != nil {
 		return err
 	}
-	req.Header.Set("X-Probe-Features", "tcp-ping-v1")
+	req.Header.Set("X-Probe-Features", "tcp-ping-v1,website-https-v1")
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
 	if body != nil {

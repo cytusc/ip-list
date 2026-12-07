@@ -290,6 +290,7 @@ export async function startScan(
   }
 }
 export async function createLatencyProbe(input: {
+  region: string;
   name: string;
   interval_seconds: number;
   timeout_ms: number;
@@ -316,6 +317,7 @@ export async function createLatencyProbe(input: {
 export async function updateLatencyProbe(
   id: string,
   input: {
+    region: string;
     name: string;
     interval_seconds: number;
     timeout_ms: number;

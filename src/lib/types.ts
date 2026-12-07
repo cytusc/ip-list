@@ -188,6 +188,7 @@ export type AvailableIPSpeedResult = {
   speed_mib_s: number;
 };
 export type LatencyProbe = {
+  region?: string;
   id: string;
   name: string;
   interval_seconds: number;

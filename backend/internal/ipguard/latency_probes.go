@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"ipguard/backend/internal/websiteprobe"
+
 	"github.com/jackc/pgx/v5"
 )
 
@@ -28,6 +30,7 @@ const probeTargetPoolSQL = `SELECT ip FROM shared_node_ip_pool WHERE available A
 const probeSampleWindowSQL = `(interval_seconds + CEIL((SELECT count(*) FROM (` + probeTargetPoolSQL + `) targets)::numeric / concurrency)::integer * (CEIL(timeout_ms::numeric/1000)::integer+2) + 30)`
 
 type latencyProbe struct {
+	Region              string     `json:"region"`
 	Mode                string     `json:"mode"`
 	TCPPort             int        `json:"tcp_port"`
 	ID                  string     `json:"id"`
@@ -44,6 +47,7 @@ type latencyProbe struct {
 }
 
 type latencyProbeInput struct {
+	Region          string `json:"region"`
 	Mode            string `json:"mode"`
 	TCPPort         int    `json:"tcp_port"`
 	Name            string `json:"name"`
@@ -105,6 +109,10 @@ func validProbeInput(input *latencyProbeInput, create bool) map[string]string {
 		fields["tcp_port"] = "TCP 端口需为 1–65535"
 	}
 	input.Name = strings.TrimSpace(input.Name)
+	input.Region = strings.ToLower(strings.TrimSpace(input.Region))
+	if len([]rune(input.Region)) > 80 {
+		fields["region"] = "地区长度不能超过 80 个字符"
+	}
 	input.InterfaceName = strings.TrimSpace(input.InterfaceName)
 	if input.Name == "" || len([]rune(input.Name)) > 80 {
 		fields["name"] = "名称长度需为 1–80 个字符"
@@ -135,7 +143,7 @@ func (a *app) listLatencyProbes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := a.db.Query(r.Context(), `SELECT id::text,name,mode,tcp_port,interval_seconds,timeout_ms,concurrency,
-interface_name,enabled,last_seen,created_at,
+interface_name,enabled,last_seen,created_at,region,
 `+probeOnlineSQL+` AS online,`+probeSampleWindowSQL+`
 FROM latency_probes`+filter+` ORDER BY created_at DESC,id DESC LIMIT $4 OFFSET $5`, append(args, p.Size, p.Offset())...)
 	if err != nil {
@@ -148,7 +156,7 @@ FROM latency_probes`+filter+` ORDER BY created_at DESC,id DESC LIMIT $4 OFFSET $
 		var item latencyProbe
 		if err = rows.Scan(&item.ID, &item.Name, &item.Mode, &item.TCPPort, &item.IntervalSeconds, &item.TimeoutMS,
 			&item.Concurrency, &item.InterfaceName, &item.Enabled, &item.LastSeen,
-			&item.CreatedAt, &item.Online, &item.SampleWindowSeconds); err != nil {
+			&item.CreatedAt, &item.Region, &item.Online, &item.SampleWindowSeconds); err != nil {
 			dbError(w, err)
 			return
 		}
@@ -182,12 +190,12 @@ func (a *app) createLatencyProbe(w http.ResponseWriter, r *http.Request) {
 	}
 	var item latencyProbe
 	err = a.db.QueryRow(r.Context(), `INSERT INTO latency_probes
-(name,token_hash,interval_seconds,timeout_ms,concurrency,interface_name,enabled,token_encrypted,mode,tcp_port)
-VALUES($1,$2,$3,$4,$5,$6,true,$7,$8,$9)
-RETURNING id::text,name,mode,tcp_port,interval_seconds,timeout_ms,concurrency,interface_name,enabled,last_seen,created_at,false`,
-		input.Name, tokenHash, input.IntervalSeconds, input.TimeoutMS, input.Concurrency, input.InterfaceName, encrypted, input.Mode, input.TCPPort).
+(name,token_hash,interval_seconds,timeout_ms,concurrency,interface_name,enabled,token_encrypted,mode,tcp_port,region)
+VALUES($1,$2,$3,$4,$5,$6,true,$7,$8,$9,$10)
+RETURNING id::text,name,mode,tcp_port,interval_seconds,timeout_ms,concurrency,interface_name,enabled,last_seen,created_at,region,false`,
+		input.Name, tokenHash, input.IntervalSeconds, input.TimeoutMS, input.Concurrency, input.InterfaceName, encrypted, input.Mode, input.TCPPort, input.Region).
 		Scan(&item.ID, &item.Name, &item.Mode, &item.TCPPort, &item.IntervalSeconds, &item.TimeoutMS, &item.Concurrency,
-			&item.InterfaceName, &item.Enabled, &item.LastSeen, &item.CreatedAt, &item.Online)
+			&item.InterfaceName, &item.Enabled, &item.LastSeen, &item.CreatedAt, &item.Region, &item.Online)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -211,12 +219,12 @@ func (a *app) updateLatencyProbe(w http.ResponseWriter, r *http.Request) {
 	}
 	var item latencyProbe
 	err := a.db.QueryRow(r.Context(), `UPDATE latency_probes SET name=$2,interval_seconds=$3,
-timeout_ms=$4,concurrency=$5,interface_name=$6,enabled=$7,mode=$8,tcp_port=$9 WHERE id=$1
-RETURNING id::text,name,mode,tcp_port,interval_seconds,timeout_ms,concurrency,interface_name,enabled,last_seen,created_at,
+timeout_ms=$4,concurrency=$5,interface_name=$6,enabled=$7,mode=$8,tcp_port=$9,region=$10 WHERE id=$1
+RETURNING id::text,name,mode,tcp_port,interval_seconds,timeout_ms,concurrency,interface_name,enabled,last_seen,created_at,region,
 `+probeOnlineSQL, id, input.Name,
-		input.IntervalSeconds, input.TimeoutMS, input.Concurrency, input.InterfaceName, input.Enabled, input.Mode, input.TCPPort).
+		input.IntervalSeconds, input.TimeoutMS, input.Concurrency, input.InterfaceName, input.Enabled, input.Mode, input.TCPPort, input.Region).
 		Scan(&item.ID, &item.Name, &item.Mode, &item.TCPPort, &item.IntervalSeconds, &item.TimeoutMS, &item.Concurrency,
-			&item.InterfaceName, &item.Enabled, &item.LastSeen, &item.CreatedAt, &item.Online)
+			&item.InterfaceName, &item.Enabled, &item.LastSeen, &item.CreatedAt, &item.Region, &item.Online)
 	if errors.Is(err, pgx.ErrNoRows) {
 		apiError(w, http.StatusNotFound, "探针不存在", nil)
 		return
@@ -362,7 +370,7 @@ RETURNING interval_seconds,timeout_ms,concurrency,interface_name,mode,tcp_port`,
 		dbError(w, err)
 		return
 	}
-	if mode == "tcp" && r.Header.Get("X-Probe-Features") != "tcp-ping-v1" {
+	if mode == "tcp" && !strings.Contains(r.Header.Get("X-Probe-Features"), "tcp-ping-v1") {
 		apiError(w, http.StatusConflict, "当前配置为 TCP Ping，请重新执行一键部署命令升级探针", nil)
 		return
 	}
@@ -387,9 +395,18 @@ GROUP BY p.ip ORDER BY p.ip`)
 		dbError(w, err)
 		return
 	}
+	rows.Close()
+	var website *websiteprobe.Task
+	if strings.Contains(r.Header.Get("X-Probe-Features"), "website-https-v1") {
+		website, err = a.websiteProbeTask(r.Context())
+		if err != nil {
+			dbError(w, err)
+			return
+		}
+	}
 	respond(w, http.StatusOK, map[string]any{"ips": ips, "interval_seconds": interval,
 		"timeout_ms": timeout, "concurrency": concurrency, "interface_name": interfaceName,
-		"mode": mode, "tcp_port": port, "retention_days": 1, "raw_retention_hours": 2, "history_bucket_seconds": 900})
+		"mode": mode, "tcp_port": port, "website": website, "retention_days": 1, "raw_retention_hours": 2, "history_bucket_seconds": 900})
 }
 
 func (a *app) reportProbeResults(w http.ResponseWriter, r *http.Request) {
@@ -400,14 +417,23 @@ func (a *app) reportProbeResults(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 2<<20)
 	var input struct {
-		Results []latencyProbeReport `json:"results"`
-		Mode    string               `json:"mode"`
-		TCPPort int                  `json:"tcp_port"`
+		WebsiteResults []websiteprobe.Result `json:"website_results"`
+		Results        []latencyProbeReport  `json:"results"`
+		Mode           string                `json:"mode"`
+		TCPPort        int                   `json:"tcp_port"`
 	}
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&input); err != nil {
 		apiError(w, http.StatusBadRequest, "上报数据格式错误", nil)
+		return
+	}
+	if len(input.WebsiteResults) > 0 {
+		if len(input.Results) != 0 {
+			apiError(w, 422, "HTTPS 结果需单独上报", nil)
+			return
+		}
+		a.reportWebsiteProbeResults(w, r, id, input.WebsiteResults)
 		return
 	}
 	if len(input.Results) == 0 || len(input.Results) > 10000 {

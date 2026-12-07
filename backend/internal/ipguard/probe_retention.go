@@ -21,6 +21,11 @@ func (a *app) compactProbeSamples(ctx context.Context, limit int) (int64, error)
 	if err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(736429102)`).Scan(&locked); err != nil || !locked {
 		return 0, err
 	}
+	websiteExpired, err := tx.Exec(ctx, `DELETE FROM website_probe_results WHERE ctid IN (
+ SELECT ctid FROM website_probe_results WHERE checked_at<now()-interval '2 hours' ORDER BY checked_at LIMIT $1)`, limit)
+	if err != nil {
+		return 0, err
+	}
 	var moved int64
 	err = tx.QueryRow(ctx, `WITH boundary AS MATERIALIZED (
  SELECT checked_at,id FROM latency_probe_results
@@ -80,7 +85,7 @@ func (a *app) compactProbeSamples(ctx context.Context, limit int) (int64, error)
 	if err != nil {
 		return 0, err
 	}
-	return moved + expired.RowsAffected() + rebinned, tx.Commit(ctx)
+	return moved + expired.RowsAffected() + rebinned + websiteExpired.RowsAffected(), tx.Commit(ctx)
 }
 
 func (a *app) maintainProbeSamples(ctx context.Context) {

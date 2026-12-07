@@ -228,6 +228,9 @@ func dnsDesired(c dnsConfig, candidates []dnsCandidate) map[string]dnsPlanRecord
 		parts := strings.Split(key, "/")
 		r := dnsPlanRecord{Name: parts[0], Type: parts[1], Country: strings.ToUpper(strings.Split(parts[0], ".")[0]), Desired: []string{}, Current: []string{}}
 		limit := c.MaxIPs
+		if parts[0] == "url."+c.Domain {
+			limit = min(limit, 3)
+		}
 		if fallback[key] {
 			// The cheapest region serves the record, but it still answers with the
 			// configured number of addresses instead of an arbitrary token set.
