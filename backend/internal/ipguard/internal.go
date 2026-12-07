@@ -13,5 +13,7 @@ func (a *app) InternalHandler() http.Handler {
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	}))
 	mux.Handle("POST /available-ips/speed-test", a.protected(http.HandlerFunc(a.speedTestAvailableIP)))
+	mux.HandleFunc("GET /probe-agent/targets", a.probeAgentTargets)
+	mux.HandleFunc("POST /probe-agent/results", a.reportProbeResults)
 	return mux
 }

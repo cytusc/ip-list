@@ -2,6 +2,7 @@ package ipguard
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -11,6 +12,20 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"ipguard/backend/internal/websiteprobe"
 )
+
+func TestInternalWebsiteProbeRoutesRequireToken(t *testing.T) {
+	handler := (&app{}).InternalHandler()
+	for _, endpoint := range []struct{ method, path string }{
+		{http.MethodGet, "/probe-agent/targets"},
+		{http.MethodPost, "/probe-agent/results"},
+	} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(endpoint.method, endpoint.path, nil))
+		if response.Code != http.StatusUnauthorized {
+			t.Fatalf("%s %s: expected token authentication, got %d", endpoint.method, endpoint.path, response.Code)
+		}
+	}
+}
 
 func TestWebsiteProbeTaskResultsAndDNSAdmission(t *testing.T) {
 	dsn := os.Getenv("TEST_DATABASE_URL")
