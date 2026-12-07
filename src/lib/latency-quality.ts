@@ -1,4 +1,4 @@
-import usRegions from "./latency-us-regions.json";
+import usRegions from "./latency-us-regions.json" with { type: "json" };
 
 const usRules = usRegions.map(rule => ({ ...rule, place: new RegExp(rule.place), region: new RegExp(rule.region) }));
 
