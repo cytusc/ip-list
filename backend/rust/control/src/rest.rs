@@ -2327,6 +2327,13 @@ mod ping_tier_tests {
         let (_, _, _, _, meta) = available_ip_data_for_pair(&client, "region=HK", primary, secondary).await.unwrap();
         assert_eq!(meta["tierProbes"][1]["status"], "disabled");
         assert_eq!(meta["tierCounts"]["unknown"], 23);
+        client.batch_execute("CREATE TEMP TABLE dns_settings(id boolean,config jsonb,requested text,next_run_at timestamptz); INSERT INTO dns_settings VALUES(true,'{}','sync',now())").await.unwrap();
+        let raw = json!({"provider":"huawei","domain":"cdn.951106.xyz"}).to_string();
+        client.execute(super::SAVE_DNS_CONFIG_SQL, &[&raw, &300_i64]).await.unwrap();
+        let row = client.query_one("SELECT config->>'provider',requested,extract(epoch FROM next_run_at-now())::bigint FROM dns_settings WHERE id", &[]).await.unwrap();
+        assert_eq!(row.get::<_, String>(0), "huawei");
+        assert_eq!(row.get::<_, String>(1), "");
+        assert!((299..=300).contains(&row.get::<_, i64>(2)));
     }
 }
 
@@ -2673,6 +2680,8 @@ async fn get_dns(
     .into_response()
 }
 
+const SAVE_DNS_CONFIG_SQL: &str = "UPDATE dns_settings SET config=$1::text::jsonb,requested='',next_run_at=now()+make_interval(secs=>$2::bigint::double precision) WHERE id";
+
 async fn save_dns(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     if let Err(response) = authenticate(&state, &headers).await {
         return response;
@@ -2705,7 +2714,7 @@ async fn save_dns(State(state): State<AppState>, headers: HeaderMap, body: Bytes
     };
     match client
         .execute(
-            "UPDATE dns_settings SET config=$1::text::jsonb,requested='',next_run_at=now()+make_interval(secs=>$2) WHERE id",
+            SAVE_DNS_CONFIG_SQL,
             &[&raw, &interval],
         )
         .await
