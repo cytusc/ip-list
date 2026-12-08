@@ -323,6 +323,7 @@ func TestDNSIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	execute := a.executeDNS
+	seedDNSProxyHealth(t, a)
 	c := dnsTestConfig()
 	c.Protocol = "vless/grpc"
 	c.ProbeID = probe

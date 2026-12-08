@@ -154,3 +154,72 @@ func TestDNSHuaweiLineIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestDNSHuaweiUsesFreshProxyHealthAndLatency(t *testing.T) {
+	a := dnsEfficiencyApp(t)
+	ctx := context.Background()
+	for _, test := range []struct {
+		status, age, hash string
+		delay             any
+		want              string
+	}{
+		{"passed", "1 minute", "", 450.0, "healthy"},
+		{"failed", "1 minute", "", 20.0, "pending"},
+		{"unknown", "1 minute", "", 20.0, "pending"},
+		{"passed", "16 minutes", "", 20.0, "pending"},
+		{"passed", "1 minute", "old", 20.0, "pending"},
+		{"passed", "1 minute", "", nil, "pending"},
+	} {
+		_, err := a.db.Exec(ctx, `INSERT INTO node_ip_health(ip,samples_hash,status,checked_at,delay_ms)
+ VALUES('1.1.1.1',COALESCE(NULLIF($1::text,''),(SELECT md5(string_agg(config_hash,',' ORDER BY config_hash)) FROM node_proxy_samples)),$2,now()-$3::interval,$4)
+ ON CONFLICT(ip) DO UPDATE SET samples_hash=excluded.samples_hash,status=excluded.status,checked_at=excluded.checked_at,delay_ms=excluded.delay_ms`, test.hash, test.status, test.age, test.delay)
+		if err != nil {
+			t.Fatal(err)
+		}
+		items := []dnsCandidate{{IP: "1.1.1.1", State: "healthy", Delay: 1}, {IP: "8.8.8.8", State: "healthy", Pool: "cf", Delay: 12}}
+		if err := a.loadDNSHuaweiNodeHealth(ctx, items); err != nil {
+			t.Fatal(err)
+		}
+		if items[0].State != test.want || (test.want == "healthy" && items[0].Delay != 450) || items[1].State != "healthy" || items[1].Delay != 12 {
+			t.Fatalf("case=%+v candidates=%+v", test, items)
+		}
+	}
+}
+
+func TestDNSHuaweiUnavailableCarrierUsesHealthyT1(t *testing.T) {
+	c := dnsTestConfig()
+	items := []dnsCandidate{{IP: "1.1.1.1", Country: "HK", State: "healthy", Line: "default_view", Delay: 300}}
+	remote := []dnsRemoteRecord{
+		{ID: "telecom", Name: "hk." + c.Domain, Type: "A", Line: "Dianxin", Status: "ACTIVE", Values: []string{"8.8.8.8"}},
+		{ID: "unicom", Name: "hk." + c.Domain, Type: "A", Line: "Liantong", Status: "ACTIVE", Values: []string{"9.9.9.9"}},
+	}
+	for _, record := range dnsBuildHuaweiPlan(c, items, remote, false) {
+		if record.Line != "default_view" && (record.Action != "update" || !sameSet(record.Desired, []string{"1.1.1.1"})) {
+			t.Fatalf("failed carrier kept unusable IP despite healthy T1: %+v", record)
+		}
+	}
+	for _, record := range dnsBuildHuaweiPlan(c, nil, remote, false) {
+		if record.Action != "hold" || !sameSet(record.Desired, record.Current) {
+			t.Fatalf("missing all replacements cleared records: %+v", record)
+		}
+	}
+}
+
+func TestDNSHuaweiProxyLatencyKeepsThreeDefaultsAndRejectsSlowCarrier(t *testing.T) {
+	items := []dnsCandidate{
+		{IP: "1.1.1.1", Country: "HK", State: "healthy", Line: "default_view", Delay: 300},
+		{IP: "1.0.0.1", Country: "HK", State: "healthy", Line: "default_view", Delay: 350},
+		{IP: "8.8.8.8", Country: "HK", State: "healthy", Line: "default_view", Delay: 400},
+		{IP: "9.9.9.9", Country: "HK", State: "healthy", Line: "Dianxin", Delay: 2000},
+		{IP: "8.8.4.4", Country: "HK", State: "healthy", Line: "Liantong", Delay: 320},
+	}
+	dnsSelectHuaweiLatency(items)
+	if items[3].State != "pending" || items[4].State != "healthy" {
+		t.Fatalf("slow carrier admitted: %+v", items)
+	}
+	for _, record := range dnsBuildHuaweiPlan(dnsTestConfig(), items, nil, false) {
+		if record.Line == "default_view" && len(record.Desired) != 3 {
+			t.Fatalf("proxy latency discarded fallback diversity: %+v", record)
+		}
+	}
+}

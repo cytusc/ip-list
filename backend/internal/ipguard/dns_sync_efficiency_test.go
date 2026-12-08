@@ -42,7 +42,18 @@ func dnsEfficiencyApp(t *testing.T) *app {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedDNSProxyHealth(t, a)
 	return a
+}
+
+func seedDNSProxyHealth(t *testing.T, a *app) {
+	t.Helper()
+	_, err := a.db.Exec(context.Background(), `INSERT INTO node_ip_health(ip,samples_hash,status,checked_at,delay_ms)
+ SELECT DISTINCT ip,(SELECT md5(string_agg(config_hash,',' ORDER BY config_hash)) FROM node_proxy_samples),'passed',now(),20
+ FROM node_ip_pool ON CONFLICT(ip) DO UPDATE SET samples_hash=excluded.samples_hash,status='passed',checked_at=now(),delay_ms=20`)
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestDNSPoolsShareProbeReads(t *testing.T) {
@@ -404,7 +415,8 @@ func TestDNSReusesListP95AndLatestSpeed(t *testing.T) {
 		{ID: "hk", Name: "hk.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", TTL: 300, Values: []string{"152.175.9.55", "47.75.125.163"}},
 	}}
 	c := dnsTestConfig()
-	c.MaxIPs = 50
+	c.Provider = "cloudflare"
+	c.MaxIPs = 3
 	report := dnsReport{Mode: "sync"}
 	if err := a.executeDNS(ctx, c, &report, fake); err != nil {
 		t.Fatal(err)
@@ -455,7 +467,9 @@ func TestDNSUsesAvailableListWithoutSecondHealthGate(t *testing.T) {
 				{ID: "hk", Name: "hk.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", Values: []string{"8.8.8.8"}},
 			}}
 			report := dnsReport{Mode: "sync"}
-			if err := a.executeDNS(ctx, dnsTestConfig(), &report, fake); err != nil {
+			config := dnsTestConfig()
+			config.Provider = "cloudflare"
+			if err := a.executeDNS(ctx, config, &report, fake); err != nil {
 				t.Fatal(err)
 			}
 			for _, candidate := range report.Candidates {

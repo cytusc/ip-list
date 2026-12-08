@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS node_ip_health (
  checked_at timestamptz NOT NULL,
  reason text NOT NULL DEFAULT ''
 );
+ALTER TABLE node_ip_health ADD COLUMN IF NOT EXISTS delay_ms double precision;
 
 CREATE OR REPLACE VIEW node_ip_evidence AS
  SELECT p.* FROM node_ip_pool p WHERE family(p.ip)=4 AND (NOT p.available OR p.certificate->>'status' IN ('passed','not_required')) AND NOT EXISTS (

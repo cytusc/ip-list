@@ -528,6 +528,9 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	var tierErr error
 	if dnsProviderName(c.Provider) == "huawei" {
 		tierErr = dnsAdmitHuaweiRoutes(ctx, candidates)
+		if err = a.loadDNSHuaweiNodeHealth(ctx, candidates); err != nil {
+			return fmt.Errorf("读取华为云线路代理健康结果失败: %w", err)
+		}
 	} else {
 		tierErr = dnsAdmitT1(ctx, candidates)
 	}
@@ -535,7 +538,11 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	if tierUnavailable {
 		report.Warning = "DNS 探针结果查询不完整，缺少准入证据的候选暂停写入"
 	}
-	dnsSelectLatency(candidates)
+	if dnsProviderName(c.Provider) == "huawei" {
+		dnsSelectHuaweiLatency(candidates)
+	} else {
+		dnsSelectLatency(candidates)
+	}
 	if err = a.filterDNSSlowIPs(ctx, candidates); err != nil {
 		return fmt.Errorf("读取已有下载测速结果失败: %w", err)
 	}
@@ -595,6 +602,41 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 		}
 	}
 	sort.Slice(report.Candidates, func(i, j int) bool { return report.Candidates[i].IP < report.Candidates[j].IP })
+	return nil
+}
+
+func (a *app) loadDNSHuaweiNodeHealth(ctx context.Context, items []dnsCandidate) error {
+	rows, err := a.db.Query(ctx, `SELECT host(h.ip),h.delay_ms FROM node_ip_health h
+ WHERE h.status='passed' AND h.checked_at>now()-interval '15 minutes'
+ AND h.samples_hash=(SELECT md5(string_agg(config_hash,',' ORDER BY config_hash)) FROM node_proxy_samples)
+ AND h.delay_ms>0 AND h.delay_ms<'Infinity'::float8`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	delays := map[string]float64{}
+	for rows.Next() {
+		var ip string
+		var delay float64
+		if err := rows.Scan(&ip, &delay); err != nil {
+			return err
+		}
+		delays[ip] = delay
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for index := range items {
+		item := &items[index]
+		if item.Pool == "cf" || item.State != "healthy" {
+			continue
+		}
+		if delay, ok := delays[item.IP]; ok {
+			item.Delay = delay
+		} else {
+			item.State, item.Reason = "pending", "缺少近期完整代理复查或代理延迟，暂停发布并等待后台检测"
+		}
+	}
 	return nil
 }
 

@@ -136,6 +136,32 @@ func (h *huaweiDNS) Apply(ctx context.Context, zone string, r dnsPlanRecord, ttl
 
 const dnsNoReplacement = "本记录暂无健康替代 IP，保留全部原解析，等待恢复或人工核查"
 
+func dnsSelectHuaweiLatency(items []dnsCandidate) {
+	defaults := map[string]float64{}
+	var websites []dnsCandidate
+	var indexes []int
+	for index, item := range items {
+		if item.Pool == "cf" {
+			websites = append(websites, item)
+			indexes = append(indexes, index)
+		} else if item.Line == "default_view" && item.State == "healthy" {
+			if delay, ok := defaults[item.Country]; !ok || item.Delay < delay {
+				defaults[item.Country] = item.Delay
+			}
+		}
+	}
+	dnsSelectLatency(websites)
+	for index, item := range websites {
+		items[indexes[index]] = item
+	}
+	for index := range items {
+		item := &items[index]
+		if delay, ok := defaults[item.Country]; ok && item.Pool != "cf" && item.Line != "default_view" && item.State == "healthy" && item.Delay > max(delay*1.5, delay+100) {
+			item.State, item.Reason = "pending", "本运营商代理延迟明显高于健康 T1，使用 T1 兜底"
+		}
+	}
+}
+
 // Manage country names and the optional website name on the default line.
 // Existing country records are adopted; weighted duplicates or CNAME conflicts are blocked.
 func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, _ map[string]bool, uncertain bool) []dnsPlanRecord {
@@ -144,6 +170,12 @@ func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteReco
 
 func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, uncertain bool) []dnsPlanRecord {
 	result := []dnsPlanRecord{}
+	var defaults []dnsCandidate
+	for _, item := range candidates {
+		if item.Line == "default_view" && item.State == "healthy" {
+			defaults = append(defaults, item)
+		}
+	}
 	for _, line := range []string{"default_view", "Dianxin", "Liantong"} {
 		items := []dnsCandidate{}
 		for _, item := range candidates {
@@ -155,7 +187,25 @@ func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemo
 		if line == "default_view" {
 			policy.MaxIPs = 3
 		}
-		result = append(result, dnsBuildLinePlan(policy, items, remote, uncertain, line)...)
+		plan := dnsBuildLinePlan(policy, items, remote, uncertain, line)
+		if line != "default_view" {
+			fallbackConfig := policy
+			fallbackConfig.MaxIPs = 3
+			fallback := dnsBuildLinePlan(fallbackConfig, defaults, remote, uncertain, line)
+			for index := range plan {
+				record := &plan[index]
+				if record.Action == "hold" && record.Reason == dnsNoReplacement {
+					for _, replacement := range fallback {
+						if replacement.Name == record.Name && replacement.Type == record.Type && replacement.Action != "hold" {
+							replacement.Reason = "本运营商暂无合格 T2，使用已通过代理检测的 T1 兜底"
+							*record = replacement
+							break
+						}
+					}
+				}
+			}
+		}
+		result = append(result, plan...)
 	}
 	return result
 }

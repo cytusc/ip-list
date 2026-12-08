@@ -80,6 +80,27 @@ func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate
 	}
 	// Rotate unfinished IPs to the front so the phase deadline cannot starve later addresses.
 	checked := map[string]time.Time{}
+	published := map[string]bool{}
+	current, err := a.db.Query(ctx, `SELECT DISTINCT published.ip FROM dns_settings,
+ LATERAL jsonb_array_elements(COALESCE(report->'records','[]'::jsonb)) record,
+ LATERAL jsonb_array_elements_text(COALESCE(record->'current','[]'::jsonb) || COALESCE(record->'desired','[]'::jsonb)) published(ip)`)
+	if err != nil {
+		return err
+	}
+	for current.Next() {
+		var ip string
+		if err = current.Scan(&ip); err != nil {
+			break
+		}
+		published[ip] = true
+	}
+	if err == nil {
+		err = current.Err()
+	}
+	current.Close()
+	if err != nil {
+		return err
+	}
 	history, err := a.db.Query(ctx, `SELECT host(ip),checked_at FROM node_ip_health WHERE samples_hash=$1`, samplesHash)
 	if err != nil {
 		return err
@@ -99,7 +120,15 @@ func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate
 	if err != nil {
 		return err
 	}
-	sort.SliceStable(candidates, func(i, j int) bool { return checked[candidates[i].IP].Before(checked[candidates[j].IP]) })
+	priorityBefore := started.Add(-5 * time.Minute)
+	sort.SliceStable(candidates, func(i, j int) bool {
+		first := published[candidates[i].IP] && checked[candidates[i].IP].Before(priorityBefore)
+		second := published[candidates[j].IP] && checked[candidates[j].IP].Before(priorityBefore)
+		if first != second {
+			return first
+		}
+		return checked[candidates[i].IP].Before(checked[candidates[j].IP])
+	})
 	check := func(ctx context.Context, template map[string]any, ip netip.Addr) (*certificateCheck, error) {
 		certificate, err := checkCertificate(ctx, template, ip)
 		if err == nil {
@@ -166,6 +195,7 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 	deadline, _ := phase.Deadline()
 	type result struct {
 		attempted, passed int
+		delay             float64
 		invalid           bool
 		details           []nodeHealthAttempt
 	}
@@ -185,7 +215,9 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 				}
 				for attempt := 0; attempt < 2 && phase.Err() == nil && time.Now().Before(deadline); attempt++ {
 					attemptCtx, stop := context.WithTimeout(phase, 8*time.Second)
+					checkStarted := time.Now()
 					certificate, err := check(attemptCtx, templates[j.node], ip)
+					delay := float64(time.Since(checkStarted)) / float64(time.Millisecond)
 					stop()
 					network := fmt.Sprint(templates[j.node]["network"])
 					if opts, ok := templates[j.node]["ws-opts"].(map[string]any); ok && opts["v2ray-http-upgrade"] == true {
@@ -215,6 +247,7 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 					r.attempted++
 					if err == nil && certificate != nil && (certificate.Status == "passed" || certificate.Status == "not_required") {
 						r.passed++
+						r.delay = max(r.delay, delay)
 					}
 				}
 			}
@@ -256,7 +289,9 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 		attempted := false
 		failed, invalid := false, false
 		item.HealthControl = len(templates) > 0
+		item.Delay = 0
 		for node, r := range results[i] {
+			item.Delay = max(item.Delay, r.delay)
 			item.HealthControl = item.HealthControl && controls[node]
 			item.HealthAttempts = append(item.HealthAttempts, r.details...)
 			attempted = attempted || r.attempted > 0 || r.invalid

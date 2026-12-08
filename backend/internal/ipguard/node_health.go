@@ -10,14 +10,15 @@ import (
 
 func (a *app) saveNodeHealth(ctx context.Context, samplesHash string, started time.Time, candidates []dnsCandidate, states []string) error {
 	type proof struct {
-		IP     string `json:"ip"`
-		Status string `json:"status"`
-		Reason string `json:"reason"`
+		IP     string  `json:"ip"`
+		Status string  `json:"status"`
+		Reason string  `json:"reason"`
+		Delay  float64 `json:"delay_ms"`
 	}
 	proofs := []proof{}
 	for i, state := range states {
 		if state != "" {
-			proofs = append(proofs, proof{candidates[i].IP, state, candidates[i].Reason})
+			proofs = append(proofs, proof{candidates[i].IP, state, candidates[i].Reason, candidates[i].Delay})
 		}
 	}
 	if len(proofs) == 0 || samplesHash == "" {
@@ -38,11 +39,11 @@ func (a *app) saveNodeHealth(ctx context.Context, samplesHash string, started ti
 	var current bool
 	err = tx.QueryRow(ctx, `WITH sample_set AS MATERIALIZED (
  SELECT md5(string_agg(config_hash,',' ORDER BY config_hash)) AS hash FROM node_proxy_samples
- ), saved AS (INSERT INTO node_ip_health(ip,samples_hash,status,checked_at,reason)
- SELECT r.ip::inet,$2::text,r.status,$3::timestamptz,r.reason FROM jsonb_to_recordset($1::jsonb) r(ip text,status text,reason text)
+ ), saved AS (INSERT INTO node_ip_health(ip,samples_hash,status,checked_at,reason,delay_ms)
+ SELECT r.ip::inet,$2::text,r.status,$3::timestamptz,r.reason,r.delay_ms FROM jsonb_to_recordset($1::jsonb) r(ip text,status text,reason text,delay_ms float8)
  WHERE $2::text=(SELECT hash FROM sample_set)
  ON CONFLICT(ip) DO UPDATE SET samples_hash=excluded.samples_hash,status=excluded.status,
-	checked_at=excluded.checked_at,reason=excluded.reason WHERE node_ip_health.checked_at<=excluded.checked_at RETURNING ip)
+	checked_at=excluded.checked_at,reason=excluded.reason,delay_ms=excluded.delay_ms WHERE node_ip_health.checked_at<=excluded.checked_at RETURNING ip)
  SELECT COALESCE(hash=$2::text,false) AND (SELECT count(*) FROM saved)=jsonb_array_length($1::jsonb)
  FROM sample_set`, string(raw), samplesHash, started).Scan(&current)
 	if err == nil && !current {

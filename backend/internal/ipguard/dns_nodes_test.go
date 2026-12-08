@@ -13,6 +13,7 @@ import (
 
 func TestNodeRoundCounters(t *testing.T) {
 	check := func(context.Context, map[string]any, netip.Addr) (*certificateCheck, error) {
+		time.Sleep(time.Millisecond)
 		return &certificateCheck{Status: "passed"}, nil
 	}
 	for _, tc := range []struct {
@@ -29,6 +30,9 @@ func TestNodeRoundCounters(t *testing.T) {
 		cancel()
 		if completed != tc.completed || unfinished != tc.unfinished {
 			t.Fatalf("budget=%v canceled=%t: completed=%d unfinished=%d", tc.budget, tc.cancel, completed, unfinished)
+		}
+		if tc.completed == 1 && items[0].Delay <= 0 {
+			t.Fatal("complete proxy check did not retain measured latency")
 		}
 	}
 }
@@ -78,6 +82,7 @@ func TestDNSNodeRecheck(t *testing.T) {
 			var mu sync.Mutex
 			calls := map[string]int{}
 			check := func(ctx context.Context, template map[string]any, ip netip.Addr) (*certificateCheck, error) {
+				time.Sleep(time.Millisecond)
 				mu.Lock()
 				defer mu.Unlock()
 				if template["servername"] != "gb.062101.xyz" {
@@ -104,8 +109,8 @@ func TestDNSNodeRecheck(t *testing.T) {
 					t.Fatalf("%+v calls=%v", items, calls)
 				}
 			}
-			if items[0].Delay != 164 || items[2].State != "healthy" || items[3].State != "failed" || calls["1.1.1.1"] != 0 || calls["8.8.8.8"] != 0 {
-				t.Fatal("modified latency, website pool or failed candidate", items)
+			if (items[0].State == "healthy" && items[0].Delay <= 0) || items[2].State != "healthy" || items[3].State != "failed" || calls["1.1.1.1"] != 0 || calls["8.8.8.8"] != 0 {
+				t.Fatal("missing proxy latency or modified website pool or failed candidate", items)
 			}
 		})
 	}
@@ -210,6 +215,7 @@ func TestDNSNodePublishGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	seedDNSProxyHealth(t, a)
 	if _, err = a.db.Exec(ctx, `UPDATE node_ip_pool SET certificate='{"status":"invalid"}' WHERE ip='38.59.225.138';
  INSERT INTO available_ip_snapshot SELECT * FROM available_ip_snapshot_source`); err != nil {
 		t.Fatal(err)
