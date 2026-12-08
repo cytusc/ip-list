@@ -205,6 +205,38 @@ func TestDNSHuaweiUnavailableCarrierUsesHealthyT1(t *testing.T) {
 	}
 }
 
+func TestDNSHuaweiCountryFallbackOrderAndIsolation(t *testing.T) {
+	c := dnsTestConfig()
+	remote := []dnsRemoteRecord{}
+	for _, line := range []string{"default_view", "Dianxin", "Liantong"} {
+		remote = append(remote, dnsRemoteRecord{ID: line, Name: "us." + c.Domain, Type: "A", Line: line, Status: "ACTIVE", Values: []string{"8.8.8.8"}})
+	}
+	items := []dnsCandidate{
+		{IP: "1.1.1.1", Country: "HK", State: "healthy", Line: "default_view"},
+		{IP: "9.9.9.9", Country: "JP", State: "healthy", Line: "default_view"},
+		{IP: "1.0.0.1", Country: "HK", State: "healthy", Line: "Dianxin"},
+		{IP: "208.67.222.222", Country: "HK", State: "unknown", Line: "Liantong"},
+	}
+	check := func(candidates []dnsCandidate, expected map[string]string) {
+		t.Helper()
+		for _, record := range dnsBuildHuaweiPlan(c, candidates, remote, false) {
+			if record.Name != "us."+c.Domain {
+				continue
+			}
+			if want := expected[record.Line]; want == "" {
+				if record.Action != "hold" || !sameSet(record.Desired, record.Current) {
+					t.Fatalf("missing fallback must hold: %+v", record)
+				}
+			} else if record.Action != "update" || !sameSet(record.Desired, []string{want}) {
+				t.Fatalf("wrong fallback: %+v", record)
+			}
+		}
+	}
+	check(items, map[string]string{"default_view": "1.1.1.1", "Dianxin": "1.0.0.1", "Liantong": "1.1.1.1"})
+	check(items[1:2], map[string]string{"default_view": "9.9.9.9", "Dianxin": "9.9.9.9", "Liantong": "9.9.9.9"})
+	check(nil, nil)
+}
+
 func TestDNSHuaweiKeepsThreeDefaultsAndAdmittedCarrierRoutes(t *testing.T) {
 	items := []dnsCandidate{
 		{IP: "1.1.1.1", Country: "HK", State: "healthy", Line: "default_view", Delay: 300},

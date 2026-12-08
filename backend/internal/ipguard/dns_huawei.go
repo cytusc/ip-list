@@ -176,7 +176,17 @@ func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemo
 		if line == "default_view" {
 			policy.MaxIPs = 3
 		}
-		plan := dnsBuildLinePlan(policy, items, remote, uncertain, line)
+		lineDesired := dnsDesiredForLine(policy, items, line)
+		defaultDesired := dnsDesiredForLine(policy, defaults, "default_view")
+		fallbacks := map[string]dnsPlanRecord{}
+		for _, country := range []string{"hk", "jp"} {
+			key := dnsRecordKey(country+"."+c.Domain, "A")
+			fallbacks[country] = lineDesired[key]
+			if len(fallbacks[country].Desired) == 0 {
+				fallbacks[country] = defaultDesired[key]
+			}
+		}
+		plan := dnsBuildLinePlan(policy, items, remote, uncertain, line, fallbacks)
 		if line != "default_view" {
 			fallbackConfig := policy
 			fallbackConfig.MaxIPs = 3
@@ -199,7 +209,7 @@ func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemo
 	return result
 }
 
-func dnsBuildLinePlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, uncertain bool, line string) []dnsPlanRecord {
+func dnsBuildLinePlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, uncertain bool, line string, huaweiFallback ...map[string]dnsPlanRecord) []dnsPlanRecord {
 	desired := dnsDesiredForLine(c, candidates, line)
 	hongKong := desired[dnsRecordKey("hk."+c.Domain, "A")]
 	japan := desired[dnsRecordKey("jp."+c.Domain, "A")]
@@ -219,7 +229,21 @@ func dnsBuildLinePlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemote
 		key := dnsRecordKey(r.Name, r.Type)
 		byKey[key] = append(byKey[key], r)
 		if _, ok := desired[key]; !ok {
-			if region, err := language.ParseRegion(strings.ToUpper(prefix)); line == "default_view" && err == nil && r.Type == "A" && dnsCountry(prefix) != "" {
+			if len(huaweiFallback) > 0 && r.Type == "A" && dnsCountry(prefix) != "" {
+				for _, country := range []string{"hk", "jp"} {
+					if source := huaweiFallback[0][country]; len(source.Desired) > 0 {
+						desired[key] = dnsFallbackRecord(r.Name, prefix, source)
+						record := desired[key]
+						record.Reason = fmt.Sprintf("本地区暂无合格 IP，使用 %s 合格 IP 兜底", source.Country)
+						desired[key] = record
+						break
+					}
+				}
+				if _, ok := desired[key]; ok {
+					continue
+				}
+			}
+			if region, err := language.ParseRegion(strings.ToUpper(prefix)); len(huaweiFallback) == 0 && line == "default_view" && err == nil && r.Type == "A" && dnsCountry(prefix) != "" {
 				source := hongKong
 				if language.MustParseRegion("019").Contains(region) {
 					source = japan
