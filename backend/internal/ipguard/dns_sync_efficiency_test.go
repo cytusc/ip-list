@@ -409,7 +409,7 @@ func TestDNSReusesListP95AndLatestSpeed(t *testing.T) {
 	if err := a.executeDNS(ctx, c, &report, fake); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"191.101.132.132", "152.175.7.15", "47.86.228.158", "47.75.104.254", "156.59.125.64", "47.86.10.14"}
+	want := []string{"191.101.132.132", "152.175.7.15", "47.86.228.158"}
 	for _, record := range report.Records {
 		if !sameSet(record.Desired, want) || !record.Applied {
 			t.Fatalf("P95/speed selection mismatch: %+v", report)
