@@ -527,7 +527,7 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	}
 	tierUnavailable := dnsAdmitT1(ctx, candidates) != nil
 	if tierUnavailable {
-		report.Warning = "双探针 T1 查询不可用，暂停国家域名写入"
+		report.Warning = "双探针 T1 查询不可用，暂停国家域名和 URL 域名写入"
 	}
 	dnsSelectLatency(candidates)
 	if err = a.filterDNSSlowIPs(ctx, candidates); err != nil {

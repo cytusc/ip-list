@@ -15,7 +15,7 @@ import (
 func dnsAdmitT1(ctx context.Context, candidates []dnsCandidate) error {
 	var targets []string
 	for _, item := range candidates {
-		if ip, err := netip.ParseAddr(item.IP); err == nil && ip.Is4() && item.Pool != "cf" && item.State == "healthy" {
+		if ip, err := netip.ParseAddr(item.IP); err == nil && ip.Is4() && item.State == "healthy" {
 			targets = append(targets, item.IP)
 		}
 	}
@@ -26,7 +26,7 @@ func dnsAdmitT1(ctx context.Context, candidates []dnsCandidate) error {
 	}
 	for index := range candidates {
 		item := &candidates[index]
-		if item.Pool != "cf" && item.State == "healthy" && !eligible[item.IP] {
+		if item.State == "healthy" && !eligible[item.IP] {
 			item.State = "pending"
 			item.Reason = "缺少家里云联通和本机电信同时达标的近期 T1 结果"
 		}
