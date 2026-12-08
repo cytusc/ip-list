@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -24,8 +25,36 @@ func dnsAdmitT1(ctx context.Context, candidates []dnsCandidate) error {
 	if len(targets) != 0 {
 		eligible, err = dnsFetchT1(ctx, targets)
 	}
+	websiteT1 := false
+	var websites []string
+	for _, item := range candidates {
+		if dnsWebsiteTierCandidate(item) {
+			websites = append(websites, item.IP)
+			websiteT1 = websiteT1 || eligible[item.IP]
+		}
+	}
+	var fallback map[string]dnsURLLatency
+	if err == nil && !websiteT1 && len(websites) != 0 {
+		err = dnsControlQuery(ctx, "/internal/dns-url-latency", websites, &fallback)
+	}
+	useTelecom := false
+	for _, sample := range fallback {
+		useTelecom = useTelecom || dnsValidProbeDelay(sample.Telecom)
+	}
 	for index := range candidates {
 		item := &candidates[index]
+		if err == nil && !websiteT1 && dnsWebsiteTierCandidate(*item) {
+			sample := fallback[item.IP]
+			delay, source := sample.Unicom, "家里云联通"
+			if useTelecom {
+				delay, source = sample.Telecom, "本机电信"
+			}
+			if dnsValidProbeDelay(delay) {
+				item.Delay = *delay
+				item.Reason = fmt.Sprintf("网站暂无合格 T1，使用%s近期延迟 %.1f ms", source, *delay)
+				continue
+			}
+		}
 		if item.State == "healthy" && !eligible[item.IP] {
 			item.State = "pending"
 			item.Reason = "缺少家里云联通和本机电信同时达标的近期 T1 结果"
@@ -34,36 +63,23 @@ func dnsAdmitT1(ctx context.Context, candidates []dnsCandidate) error {
 	return err
 }
 
+func dnsWebsiteTierCandidate(item dnsCandidate) bool {
+	country := dnsCountry(item.Country)
+	return item.Pool == "cf" && item.State == "healthy" && item.HTTPSState == "healthy" && (country == "hk" || country == "jp" || country == "sg")
+}
+
+type dnsURLLatency struct {
+	Telecom *float64 `json:"telecom_ms"`
+	Unicom  *float64 `json:"unicom_ms"`
+}
+
+func dnsValidProbeDelay(delay *float64) bool {
+	return delay != nil && *delay >= 0 && !math.IsNaN(*delay) && !math.IsInf(*delay, 0)
+}
+
 func dnsFetchT1(ctx context.Context, ips []string) (map[string]bool, error) {
-	addr := os.Getenv("CONTROL_ADDR")
-	if addr == "" {
-		addr = "127.0.0.1:8088"
-	}
-	_, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	body, err := json.Marshal(ips)
-	if err != nil {
-		return nil, err
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:"+port+"/internal/dns-t1", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("X-Internal-Auth", os.Getenv("CONTROL_INTERNAL_TOKEN"))
-	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	response, err := client.Do(request)
-	if err != nil {
-		return nil, err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("T1 查询返回 HTTP %d", response.StatusCode)
-	}
 	var allowed []string
-	if err = json.NewDecoder(response.Body).Decode(&allowed); err != nil {
+	if err := dnsControlQuery(ctx, "/internal/dns-t1", ips, &allowed); err != nil {
 		return nil, err
 	}
 	result := make(map[string]bool, len(allowed))
@@ -71,4 +87,35 @@ func dnsFetchT1(ctx context.Context, ips []string) (map[string]bool, error) {
 		result[ip] = true
 	}
 	return result, nil
+}
+
+func dnsControlQuery(ctx context.Context, path string, ips []string, result any) error {
+	addr := os.Getenv("CONTROL_ADDR")
+	if addr == "" {
+		addr = "127.0.0.1:8088"
+	}
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	body, err := json.Marshal(ips)
+	if err != nil {
+		return err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://127.0.0.1:"+port+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-Internal-Auth", os.Getenv("CONTROL_INTERNAL_TOKEN"))
+	client := http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err := client.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("DNS 探针查询 %s 返回 HTTP %d", path, response.StatusCode)
+	}
+	return json.NewDecoder(response.Body).Decode(result)
 }
