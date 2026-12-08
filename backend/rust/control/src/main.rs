@@ -151,6 +151,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .route("/health", get(health))
         .route("/internal/dns-t1", post(rest::dns_t1))
+        .route("/internal/dns-routes", post(rest::dns_routes))
         .route("/internal/dns-url-latency", post(rest::dns_url_latency))
         .route("/probe-downloads/:file", get(probe_download))
         .nest("/api", api)

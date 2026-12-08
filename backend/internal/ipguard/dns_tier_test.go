@@ -29,7 +29,7 @@ func mockDNSTiers(t *testing.T, selectT1 func([]string) []string, fallback ...ma
 			_ = json.NewEncoder(w).Encode(fallback[0])
 			return
 		}
-		if r.URL.Path != "/internal/dns-t1" {
+		if r.URL.Path != "/internal/dns-t1" && r.URL.Path != "/internal/dns-routes" {
 			http.NotFound(w, r)
 			return
 		}
@@ -40,6 +40,14 @@ func mockDNSTiers(t *testing.T, selectT1 func([]string) []string, fallback ...ma
 		}
 		if selectT1 != nil {
 			ips = selectT1(ips)
+		}
+		if r.URL.Path == "/internal/dns-routes" {
+			routes := map[string]map[string]string{}
+			for _, ip := range ips {
+				routes[ip] = map[string]string{"tier": "t1", "line": "default_view"}
+			}
+			_ = json.NewEncoder(w).Encode(routes)
+			return
 		}
 		_ = json.NewEncoder(w).Encode(ips)
 	}))

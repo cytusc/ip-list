@@ -118,7 +118,10 @@ func (h *huaweiDNS) Apply(ctx context.Context, zone string, r dnsPlanRecord, ttl
 	}
 	switch r.Action {
 	case "create":
-		line := "default_view"
+		line := r.Line
+		if line == "" {
+			line = "default_view"
+		}
 		_, err := h.client.CreateRecordSetWithLine(&model.CreateRecordSetWithLineRequest{ZoneId: zone, Body: &model.CreateRecordSetWithLineRequestBody{Name: r.Name + ".", Type: r.Type, Ttl: &ttl, Records: &r.Desired, Line: &line}})
 		return err
 	case "update":
@@ -136,7 +139,29 @@ const dnsNoReplacement = "本记录暂无健康替代 IP，保留全部原解析
 // Manage country names and the optional website name on the default line.
 // Existing country records are adopted; weighted duplicates or CNAME conflicts are blocked.
 func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, _ map[string]bool, uncertain bool) []dnsPlanRecord {
-	desired := dnsDesired(c, candidates)
+	return dnsBuildLinePlan(c, candidates, remote, uncertain, "default_view")
+}
+
+func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, uncertain bool) []dnsPlanRecord {
+	result := []dnsPlanRecord{}
+	for _, line := range []string{"default_view", "Dianxin", "Liantong"} {
+		items := []dnsCandidate{}
+		for _, item := range candidates {
+			if item.Line == line {
+				items = append(items, item)
+			}
+		}
+		policy := c
+		if line == "default_view" {
+			policy.MaxIPs = 3
+		}
+		result = append(result, dnsBuildLinePlan(policy, items, remote, uncertain, line)...)
+	}
+	return result
+}
+
+func dnsBuildLinePlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, uncertain bool, line string) []dnsPlanRecord {
+	desired := dnsDesiredForLine(c, candidates, line)
 	hongKong := desired[dnsRecordKey("hk."+c.Domain, "A")]
 	japan := desired[dnsRecordKey("jp."+c.Domain, "A")]
 	byKey := map[string][]dnsRemoteRecord{}
@@ -145,7 +170,7 @@ func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteReco
 		if r.Type == "CNAME" {
 			cnames[r.Name] = true
 		}
-		if r.Line != "default_view" {
+		if r.Line != line {
 			continue
 		}
 		prefix, ok := strings.CutSuffix(r.Name, "."+c.Domain)
@@ -155,7 +180,7 @@ func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteReco
 		key := dnsRecordKey(r.Name, r.Type)
 		byKey[key] = append(byKey[key], r)
 		if _, ok := desired[key]; !ok {
-			if region, err := language.ParseRegion(strings.ToUpper(prefix)); err == nil && r.Type == "A" && dnsCountry(prefix) != "" {
+			if region, err := language.ParseRegion(strings.ToUpper(prefix)); line == "default_view" && err == nil && r.Type == "A" && dnsCountry(prefix) != "" {
 				source := hongKong
 				if language.MustParseRegion("019").Contains(region) {
 					source = japan
@@ -170,6 +195,7 @@ func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteReco
 	}
 	result := []dnsPlanRecord{}
 	for key, r := range desired {
+		r.Line = line
 		existing := byKey[key]
 		if len(existing) > 0 {
 			r.ID = existing[0].ID
@@ -210,11 +236,15 @@ func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteReco
 }
 
 // Compare only this name/type on the managed line, plus conflicting CNAMEs.
-func dnsSameRemote(before, after []dnsRemoteRecord, name, kind string) bool {
+func dnsSameRemote(before, after []dnsRemoteRecord, name, kind string, lines ...string) bool {
+	line := "default_view"
+	if len(lines) > 0 && lines[0] != "" {
+		line = lines[0]
+	}
 	snapshot := func(records []dnsRemoteRecord) []dnsRemoteRecord {
 		result := []dnsRemoteRecord{}
 		for _, r := range records {
-			if r.Name != name || !(r.Type == "CNAME" || (r.Type == kind && r.Line == "default_view")) {
+			if r.Name != name || !(r.Type == "CNAME" || (r.Type == kind && r.Line == line)) {
 				continue
 			}
 			r.Values = append([]string{}, r.Values...)

@@ -148,6 +148,7 @@ type nodeHealthAttempt struct {
 }
 
 type dnsCandidate struct {
+	Line           string              `json:"line,omitempty"`
 	HealthAttempts []nodeHealthAttempt `json:"health_attempts,omitempty"`
 	HealthControl  bool                `json:"-"`
 	HTTPSAttempts  []string            `json:"https_attempts,omitempty"`
@@ -164,6 +165,7 @@ type dnsCandidate struct {
 }
 
 type dnsPlanRecord struct {
+	Line    string   `json:"line,omitempty"`
 	Name    string   `json:"name"`
 	Type    string   `json:"type"`
 	Country string   `json:"country"`
@@ -180,6 +182,10 @@ func dnsRecordKey(name, kind string) string {
 }
 
 func dnsDesired(c dnsConfig, candidates []dnsCandidate) map[string]dnsPlanRecord {
+	return dnsDesiredForLine(c, candidates, "default_view")
+}
+
+func dnsDesiredForLine(c dnsConfig, candidates []dnsCandidate, line string) map[string]dnsPlanRecord {
 	groups := map[string][]dnsCandidate{}
 	for _, item := range candidates {
 		ip, err := netip.ParseAddr(item.IP)
@@ -226,7 +232,7 @@ func dnsDesired(c dnsConfig, candidates []dnsCandidate) map[string]dnsPlanRecord
 		result[key] = r
 	}
 	sg := dnsRecordKey("sg."+c.Domain, "A")
-	if hk := result[dnsRecordKey("hk."+c.Domain, "A")]; len(result[sg].Desired) == 0 && len(hk.Desired) != 0 {
+	if hk := result[dnsRecordKey("hk."+c.Domain, "A")]; line == "default_view" && len(result[sg].Desired) == 0 && len(hk.Desired) != 0 {
 		result[sg] = dnsFallbackRecord("sg."+c.Domain, "sg", hk)
 	}
 	return result

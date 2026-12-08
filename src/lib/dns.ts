@@ -13,6 +13,7 @@ export type DNSConfig = {
   protocol: string;
 };
 export type DNSRecord = {
+  line?: string;
   name: string; type: string; country: string; current: string[]; desired: string[];
   action: string; reason: string; applied: boolean;
 };

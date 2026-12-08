@@ -125,7 +125,7 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
           <div className="flex flex-wrap items-center justify-between gap-3 border-b px-5 py-5 sm:px-6"><div><h2 className="flex items-center gap-2 font-semibold">{report.mode === "preview" ? "同步预览" : "最近同步结果"}<Badge variant="outline" className="font-normal">{report.mode === "preview" ? "仅预览" : "任务快照"}</Badge></h2><p className="mt-1.5 text-xs leading-5 text-muted-foreground">{report.started_at ? `${report.domain} · ${timeText(report.started_at)}` : "点击「预览变化」，查看即将发布的解析。"}</p></div><p className="flex items-center gap-1.5 text-xs text-slate-500"><ArrowRight className="size-3.5" />点击 IP 对比查看两侧差异</p></div>
           {records.error && <p role="alert" className="px-5 py-3 text-sm text-destructive">{records.error}</p>}
           <Table><TableHeader><TableRow className="bg-slate-50/80"><TableHead className="pl-5 sm:pl-6">域名 / 地区</TableHead><TableHead>记录类型</TableHead><TableHead>解析 IP</TableHead><TableHead className="pr-5 sm:pr-6">处理结果</TableHead></TableRow></TableHeader><TableBody>
-            {records.data.items.map(r => <TableRow key={`${r.name}/${r.type}`} className="align-top"><TableCell className="py-4 pl-5 sm:pl-6"><p className="font-mono text-[13px] font-medium">{r.name}</p><p className="mt-1.5 text-xs text-muted-foreground">{countryName(r.country)}</p></TableCell><TableCell className="py-4"><Badge variant="outline" className="rounded-md border-slate-200 bg-slate-50 font-mono text-slate-600">{r.type}</Badge></TableCell>
+            {records.data.items.map(r => <TableRow key={`${r.name}/${r.type}/${r.line || "default_view"}`} className="align-top"><TableCell className="py-4 pl-5 sm:pl-6"><p className="font-mono text-[13px] font-medium">{r.name}</p><p className="mt-1.5 text-xs text-muted-foreground">{countryName(r.country)} · {r.line === "Dianxin" ? "电信" : r.line === "Liantong" ? "联通" : "默认线路"}</p></TableCell><TableCell className="py-4"><Badge variant="outline" className="rounded-md border-slate-200 bg-slate-50 font-mono text-slate-600">{r.type}</Badge></TableCell>
               <TableCell className="w-80 min-w-64 whitespace-normal py-4"><DNSIPList record={r} /><div className="mt-2"><DNSIPDiff record={r} preview={report.mode === "preview"} timestamp={report.started_at} /></div></TableCell>
               <TableCell className="max-w-72 whitespace-normal py-4 pr-5 sm:pr-6"><Badge variant="outline" className={cn("gap-1.5 border-0 font-normal", r.action === "delete" ? "bg-rose-50 text-rose-700" : ["create", "update"].includes(r.action) ? "bg-blue-50 text-blue-700" : r.action === "hold" ? "bg-amber-50 text-amber-800" : "bg-emerald-50 text-emerald-700")}>{r.action === "unchanged" && <Check className="size-3" />}{actionNames[r.action] || r.action}{r.applied && r.action !== "unchanged" ? " · 已提交" : report.mode === "preview" ? " · 预览" : !r.applied && ["create", "update", "delete"].includes(r.action) ? " · 未执行" : ""}</Badge>{r.reason && <p className="mt-2 text-xs leading-5 text-muted-foreground">{r.reason}</p>}</TableCell>
             </TableRow>)}
@@ -149,7 +149,7 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
           </Select>
           <p className="text-xs leading-5 text-muted-foreground">域名必须已在所选服务商托管；两种模式都会接管合法国家/地区子域，Cloudflare 不会改动 apex 或 cdn 等非国家子域。</p>
         </div>
-        <div className="space-y-2"><Label htmlFor="dns-domain">托管域名</Label><Input id="dns-domain" value={config.domain} required placeholder="9929.kdns.fr" onChange={e => update("domain", e.target.value)} /></div>
+        <div className="space-y-2"><Label htmlFor="dns-domain">托管域名</Label><Input id="dns-domain" value={config.domain} required placeholder="cdn.951106.xyz" onChange={e => update("domain", e.target.value)} /></div>
         {([
           ["interval_seconds", "更新间隔（秒）", 60, 86400], ["ttl", "TTL（秒）", 60, 86400],
           ["max_ips", "每个地区每种记录最多 IP 数", 1, 50],
@@ -161,7 +161,7 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
         <p className="text-xs leading-5 text-muted-foreground">使用香港、日本、新加坡已通过该地址检测的 IP，按每组数量上限同步；没有合格替代 IP 时保留已有解析。</p>
       </fieldset>
       <p className="text-xs leading-6 text-muted-foreground">普通地区子域名复用已通过证书验证的连通性结果，直接按可用 IP 列表地区归组，并按每组数量上限同步。同步不再按测速和延迟门槛二次筛选，不等待探针采样、重复连通性检测或恢复观察。</p>
-      <p className="text-xs leading-6 text-muted-foreground">接管对应国家或地区的默认解析，保留其他线路和其他子域名。没有合格替代 IP 时保留已有解析。关闭定时同步会保留当前解析。</p>
+      <p className="text-xs leading-6 text-muted-foreground">{config.provider === "huawei" ? "华为云：国家/地区和 URL 子域名的默认线路最多发布 3 个 T1 IP；T2 按达标探针分别发布到电信、联通线路，运营商线路使用每组 IP 上限，不新增移动线路。默认记录不会在专线 IP 故障时自动接替专线记录。" : "接管对应国家或地区的默认解析，保留其他线路和其他子域名。"}没有合格替代 IP 时保留已有解析。关闭定时同步会保留当前解析。</p>
       <div className="flex flex-wrap items-center justify-between gap-3"><span className="text-xs text-muted-foreground">{dirty ? "配置有修改，请先保存再预览或同步。" : config.enabled ? `下次同步：${timeText(status.next_run_at)}` : "定时同步已关闭，可手动预览或同步。"}</span>
         <Button type="submit" disabled={pending || busy || !dirty}>{pending && <Loader2 className="animate-spin" />}保存策略</Button>
       </div>

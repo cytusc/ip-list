@@ -13,6 +13,37 @@ import (
 	"time"
 )
 
+func dnsAdmitHuaweiRoutes(ctx context.Context, candidates []dnsCandidate) error {
+	var targets []string
+	for _, item := range candidates {
+		if ip, err := netip.ParseAddr(item.IP); err == nil && ip.Is4() && item.State == "healthy" {
+			targets = append(targets, item.IP)
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	var routes map[string]struct {
+		Tier string `json:"tier"`
+		Line string `json:"line"`
+	}
+	err := dnsControlQuery(ctx, "/internal/dns-routes", targets, &routes)
+	for index := range candidates {
+		item := &candidates[index]
+		item.Line = ""
+		if item.State != "healthy" {
+			continue
+		}
+		route := routes[item.IP]
+		if err == nil && (route.Tier == "t1" && route.Line == "default_view" || route.Tier == "t2" && (route.Line == "Dianxin" || route.Line == "Liantong")) {
+			item.Line = route.Line
+		} else {
+			item.State, item.Reason = "pending", "缺少近期 T1 或运营商 T2 达标结果，保留原解析"
+		}
+	}
+	return err
+}
+
 func dnsAdmitT1(ctx context.Context, candidates []dnsCandidate) error {
 	var targets []string
 	for _, item := range candidates {

@@ -525,7 +525,13 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 			return fmt.Errorf("网站可用性检测失败: %w", err)
 		}
 	}
-	tierUnavailable := dnsAdmitT1(ctx, candidates) != nil
+	var tierErr error
+	if dnsProviderName(c.Provider) == "huawei" {
+		tierErr = dnsAdmitHuaweiRoutes(ctx, candidates)
+	} else {
+		tierErr = dnsAdmitT1(ctx, candidates)
+	}
+	tierUnavailable := tierErr != nil
 	if tierUnavailable {
 		report.Warning = "DNS 探针结果查询不完整，缺少准入证据的候选暂停写入"
 	}
@@ -534,7 +540,11 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 		return fmt.Errorf("读取已有下载测速结果失败: %w", err)
 	}
 	report.Candidates = candidates
-	report.Records = dnsBuildPlan(c, candidates, remote, nil, uncertain)
+	if dnsProviderName(c.Provider) == "huawei" {
+		report.Records = dnsBuildHuaweiPlan(c, candidates, remote, uncertain)
+	} else {
+		report.Records = dnsBuildPlan(c, candidates, remote, nil, uncertain)
+	}
 	for _, r := range report.Records {
 		if report.Warning == "" && r.Action == "hold" && len(r.Current) > 0 && r.Reason == dnsNoReplacement {
 			report.Warning = "部分解析暂无健康替代 IP，已保留原解析，等待恢复或人工核查"
@@ -564,7 +574,7 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 					latest = []dnsRemoteRecord{}
 				}
 			}
-			if !dnsSameRemote(remote, latest, r.Name, r.Type) {
+			if !dnsSameRemote(remote, latest, r.Name, r.Type, r.Line) {
 				r.Action = "hold"
 				r.Reason = "云端解析在检查期间发生变化，下轮重新核对"
 				continue

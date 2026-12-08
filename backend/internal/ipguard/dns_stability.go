@@ -97,13 +97,13 @@ func dnsAsiaPacific(country string) bool {
 
 // Each country uses its fastest IP's trimmed mean, independently per pool.
 func dnsSelectLatency(candidates []dnsCandidate) {
-	type group struct{ pool, country string }
+	type group struct{ pool, country, line string }
 	baseline := map[group]float64{}
 	for _, item := range candidates {
 		if item.State != "healthy" || dnsCountry(item.Country) == "" || item.Delay < 0 || math.IsNaN(item.Delay) || math.IsInf(item.Delay, 0) {
 			continue
 		}
-		key := group{item.Pool, strings.ToUpper(item.Country)}
+		key := group{item.Pool, strings.ToUpper(item.Country), item.Line}
 		current, ok := baseline[key]
 		if !ok || item.Delay < current {
 			baseline[key] = item.Delay
@@ -111,7 +111,7 @@ func dnsSelectLatency(candidates []dnsCandidate) {
 	}
 	for i := range candidates {
 		item := &candidates[i]
-		minimum, ok := baseline[group{item.Pool, strings.ToUpper(item.Country)}]
+		minimum, ok := baseline[group{item.Pool, strings.ToUpper(item.Country), item.Line}]
 		if item.State != "healthy" || !ok {
 			continue
 		}

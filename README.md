@@ -135,6 +135,8 @@ Go worker 与 Rust 控制面都会读取根目录 `.env`；Next.js 自动读取�
 - `backend/rust/latency-probe`：Rust 延迟探针（ICMP/TCP、物理网卡绑定、TLS pin）。
 
 可用 IP 页和国家域名 DNS 同步共用双探针分级。控制端 `PING_TIER_PRIMARY_PROBE_ID`（家里云/联通）和 `PING_TIER_SECONDARY_PROBE_ID`（当前电脑/电信）必须绑定两台不同的 ICMP 探针 UUID；缺少任一侧的新鲜结果时记为未知。先升级控制端和 worker，再更新探针：发布包中的 Go 探针按轮分批上报，失败批次保留在配置文件目录（无配置文件时为用户缓存目录），重启后继续补传；原始样本超过 24 小时不再写入。
+
+华为云线路解析：策略选择 `huawei`，托管域名填 `cdn.951106.xyz`，生成 `hk.cdn.951106.xyz` 等国家/地区子域名，网站优选生成 `url.cdn.951106.xyz`。默认线路从 T1 中按现有排序最多选 3 个 IP（不足时使用实际合格数量），不受运营商线路每组 IP 上限影响；T2 仅在达标的联通（主探针）或电信（次探针）线路发布，不新增移动线路，不跨国家为 T2 补位。URL 仍需通过原有真实 HTTPS 准入，华为云不再使用缺少 T1 时放宽到单侧任意延迟的旧 URL 回退。同步分别核对每条线路的快照、状态及 CNAME 冲突，无健康替代时保留原解析。默认线路不是实时故障转移：已有电信/联通记录不会因 IP 不通自动改答默认记录。`credentials.csv` 中的 `Access Key Id`、`Secret Access Key` 分别对应 worker 环境变量 `HUAWEICLOUD_SDK_AK`、`HUAWEICLOUD_SDK_SK`；密钥不写入策略和代码。Cloudflare 原有逻辑保持不变。
 - `src/app/api` 已移除；`/api` 由 Rust 控制面负责，手工测速转发到 Go worker。
 - deadpool-postgres：Rust 控制面复用 PostgreSQL 连接池（`CONTROL_DB_POOL_SIZE`，默认 8），避免每个请求新建连接。
 - pgx：Go worker 的 PostgreSQL 连接池和参数化查询。
