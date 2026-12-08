@@ -176,7 +176,6 @@ func TestAutomaticNetworkScans(t *testing.T) {
 	if n := count(); n != 1 {
 		t.Fatalf("completed node queue not drained: %d", n)
 	}
-	// A full recheck revisits the Ping candidates and preserves prior successes.
 	cutoff := time.Now().UTC().Truncate(time.Microsecond)
 	if _, err = db.Exec(ctx, `INSERT INTO network_scan_backoff(network_id,cidr,protocol,no_output_streak,interval_days,next_scan_at,updated_at)
  VALUES($1,'127.0.0.0/30',$2,1,15,now()+interval '1 day',now())
@@ -197,7 +196,7 @@ func TestAutomaticNetworkScans(t *testing.T) {
  WHERE protocol=$1 AND node_name=$2 ORDER BY started_at DESC LIMIT 1`, protocol, "auto"+suffix).Scan(&scope, &fullTotal, &incremental); err != nil {
 		t.Fatal(err)
 	}
-	if scope != "full" || fullTotal != 2 || incremental {
+	if scope != "full" || fullTotal != 4 || incremental {
 		t.Fatalf("full recheck scope=%s total=%d incremental=%v", scope, fullTotal, incremental)
 	}
 	if worked, err := a.processAutomaticScan(ctx, protocol, "patrol-owner"); err != nil || worked {

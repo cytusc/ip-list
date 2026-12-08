@@ -450,12 +450,12 @@ func (a *app) nextASNRegionChunk(ctx context.Context) (asnSeedTarget, bool, erro
  LEFT JOIN history ON history.cidr=c.cidr::text
  WHERE c.country=ANY(a.region_countries)
   AND EXISTS(SELECT 1 FROM asn_prefixes p WHERE p.asn_id=c.asn_id AND p.country=c.country AND p.prefix >>= c.cidr)
-  AND c.ping_completed_at IS NOT NULL
-  AND c.ping_completed_at > COALESCE(GREATEST(c.last_scan_at,c.last_ping_skip_at),'-infinity')
+  AND (c.last_scan_at IS NULL OR c.last_ping_skip_at IS NOT NULL
+   OR c.last_scan_at < now()-make_interval(days=>$1))
   AND (history.attempted_at IS NULL OR history.attempted_at < now()-interval '5 minutes')
   AND NOT COALESCE(history.active,false)
- ORDER BY c.last_scan_at NULLS FIRST,GREATEST(c.last_ping_skip_at,history.attempted_at) NULLS FIRST,c.cidr,c.asn_id
- LIMIT 1`).Scan(&target.asnID, &target.asnNumber, &target.cidr, &target.country)
+ ORDER BY c.last_scan_at NULLS FIRST,history.attempted_at NULLS FIRST,c.cidr,c.asn_id
+ LIMIT 1`, int(asnRegionChunkRetry/(24*time.Hour))).Scan(&target.asnID, &target.asnNumber, &target.cidr, &target.country)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return asnSeedTarget{}, false, nil
 	}

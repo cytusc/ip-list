@@ -157,10 +157,6 @@ func TestASNRegionScanCoverageWithPing(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	checkNext("")
-	if _, err := a.db.Exec(ctx, `UPDATE asn_region_scan_chunks SET ping_completed_at=now()-interval '1 minute'`); err != nil {
-		t.Fatal(err)
-	}
 	checkNext(silent)
 	now := time.Now().UTC()
 	save(silent, scanInput{PingFirst: true, PingChecked: 256, PingSkipped: 256}, now, 0)
@@ -171,18 +167,26 @@ func TestASNRegionScanCoverageWithPing(t *testing.T) {
 	if _, err := a.db.Exec(ctx, `DELETE FROM node_scan_rounds`); err != nil {
 		t.Fatal(err)
 	}
+	checkNext(silent)
+	save(silent, scanInput{}, now.Add(time.Second), 256)
 	checkNext(responsive)
 	save(responsive, scanInput{PingChecked: 256, PingPassed: 1, PingSkipped: 255}, now, 1)
-	checkNext("")
-	if _, err := a.db.Exec(ctx, `UPDATE asn_region_scan_chunks SET ping_completed_at=now()+interval '1 minute' WHERE cidr=$1::text::cidr`, silent); err != nil {
+	if _, err := a.db.Exec(ctx, `DELETE FROM node_scan_rounds`); err != nil {
 		t.Fatal(err)
 	}
-	checkNext(silent)
-	save(silent, scanInput{}, now.Add(2*time.Minute), 256)
+	checkNext(responsive)
+	save(responsive, scanInput{}, now.Add(2*time.Second), 256)
 	checkNext("")
 	if err := a.db.QueryRow(ctx, `SELECT last_scan_at IS NOT NULL AND last_ping_skip_at IS NULL FROM asn_region_scan_chunks WHERE cidr=$1::text::cidr`, silent).Scan(&covered); err != nil || !covered {
 		t.Fatalf("direct verification did not finish coverage: %t, %v", covered, err)
 	}
+	if _, err := a.db.Exec(ctx, `DELETE FROM node_scan_rounds`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(ctx, `UPDATE asn_region_scan_chunks SET last_scan_at=now()-interval '8 days' WHERE cidr=$1::text::cidr`, silent); err != nil {
+		t.Fatal(err)
+	}
+	checkNext(silent)
 }
 
 func TestSplitScanCIDRBounded(t *testing.T) {

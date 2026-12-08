@@ -83,7 +83,7 @@ func TestPatrolRedisLifecycle(t *testing.T) {
  INSERT INTO asn_prefixes(asn_id,prefix,country) SELECT id,'127.0.0.0/29','JP' FROM asns;
  INSERT INTO asn_region_scan_chunks(asn_id,cidr,country,ping_completed_at) SELECT asn_id,prefix,country,now() FROM asn_prefixes;
  INSERT INTO asn_ping_candidates(asn_id,cidr,ip,last_ping_at)
- SELECT asn_id,cidr,ip,ping_completed_at FROM asn_region_scan_chunks CROSS JOIN (VALUES ('127.0.0.1'::inet),('127.0.0.2'::inet)) v(ip)`); err != nil {
+ SELECT asn_id,cidr,ip,ping_completed_at FROM asn_region_scan_chunks CROSS JOIN (VALUES ('127.0.0.2'::inet)) v(ip)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = a.db.Exec(ctx, `INSERT INTO nodes(name,address,port,share_uri) VALUES('patrol','original.invalid',$1,$2)`, int(address.Port()), raw); err != nil {
@@ -131,7 +131,7 @@ func TestPatrolRedisLifecycle(t *testing.T) {
 		return scanJob{}
 	}
 	first := wait(1)
-	if first.Total != 2 || first.Success != 1 || first.NextRunAt == nil || first.Input.Concurrency != 300 {
+	if first.Total != 8 || first.Success != 1 || first.NextRunAt == nil || first.Input.Concurrency != 300 {
 		t.Fatalf("first discovery: %+v", first)
 	}
 	var stored, visible int
@@ -148,8 +148,8 @@ func TestPatrolRedisLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	third := wait(3)
-	if third.Scope != "full" || third.Total != 0 || third.Completed != 0 {
-		t.Fatalf("no current Ping candidates: %+v", third)
+	if third.Scope != "full" || third.Total != 8 || third.Completed != 8 {
+		t.Fatalf("missing Ping candidates prevented discovery: %+v", third)
 	}
 	if err = a.db.QueryRow(ctx, `SELECT count(*) FROM available_node_ip_pool WHERE ip='127.0.0.1'`).Scan(&visible); err != nil || visible != 1 {
 		t.Fatalf("previous success was lost: visible=%d err=%v", visible, err)

@@ -3,7 +3,6 @@ package ipguard
 import (
 	"context"
 	"errors"
-	"maps"
 	"net/netip"
 	"slices"
 	"time"
@@ -20,36 +19,30 @@ func (a *app) runPatrol(job scanJob, template map[string]any, interval time.Dura
 	previous := map[string]scanResult{}
 	job.Input.Concurrency = defaultNodeScanConcurrency
 	for {
-		candidates, err := a.loadPingCandidates(a.scanContext, job)
-		if err != nil {
-			a.persistQueuedFinal(&job, "interrupted", "读取 Ping 候选 IP 失败，请重试")
-			return err
-		}
 		job.Input.PingFirst = false
-		job.Input.PingChecked, job.Input.PingPassed, job.Input.PingSkipped = 0, len(candidates), 0
-		if job.Input.Source == "asn_region" && len(job.CIDRs) == 1 {
-			job.Input.PingChecked = cidrAddressCount(job.CIDRs[0])
-			job.Input.PingSkipped = job.Input.PingChecked - job.Input.PingPassed
-		}
-		if job.Scope == "incremental" && len(candidates) > 0 {
-			checked, err := a.checkedScanIPs(a.scanContext, job.CIDRs, job.Protocol)
+		job.Input.PingChecked, job.Input.PingPassed, job.Input.PingSkipped = 0, 0, 0
+		var checked []string
+		if job.Scope == "incremental" {
+			var err error
+			checked, err = a.checkedScanIPs(a.scanContext, job.CIDRs, job.Protocol)
 			if err != nil {
 				a.persistQueuedFinal(&job, "interrupted", "读取已测 IP 失败，请重试")
 				return err
 			}
-			for _, raw := range checked {
-				ip, _ := netip.ParseAddr(raw)
-				delete(candidates, ip)
-			}
 		}
-		targets := slices.Collect(maps.Keys(candidates))
-		if interval > 0 {
-			targets, job.Scope = patrolTargets(targets, previous, job.Round, job.Input.FullEvery)
+		total, candidates, err := a.nodeScanTargets(a.scanContext, job, checked)
+		if err != nil {
+			a.persistQueuedFinal(&job, "interrupted", "读取节点扫描目标失败，请重试")
+			return err
 		}
-		if len(targets) > 4096 {
+		if total > 4096 {
 			message := "单次最多检测 4096 个 IP，请减少所选网段"
 			a.persistQueuedFinal(&job, "interrupted", message)
 			return errors.New(message)
+		}
+		targets := slices.Collect(candidates)
+		if interval > 0 {
+			targets, job.Scope = patrolTargets(targets, previous, job.Round, job.Input.FullEvery)
 		}
 		job.Status = "running"
 		job.Total, job.Completed, job.Success = len(targets), 0, 0

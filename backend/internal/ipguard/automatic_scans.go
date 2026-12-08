@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"iter"
 	"log"
-	"maps"
 	"net/netip"
 	"slices"
 	"time"
@@ -187,16 +186,10 @@ func (a *app) processAutomaticScan(ctx context.Context, protocol, leaseID string
 	var total int
 	var targets iter.Seq[netip.Addr]
 	if job.TargetID == "" {
-		candidates, err := a.loadPingCandidates(ctx, job)
+		total, targets, err = a.nodeScanTargets(ctx, job, checked)
 		if err != nil {
 			return false, err
 		}
-		job.Input.PingPassed = len(candidates)
-		for _, raw := range checked {
-			ip, _ := netip.ParseAddr(raw)
-			delete(candidates, ip)
-		}
-		total, targets = len(candidates), maps.Keys(candidates)
 	} else {
 		total, targets, err = scanTargetsExcluding(job.CIDRs, checked)
 		if err != nil {
