@@ -11,6 +11,24 @@ import (
 	"time"
 )
 
+func TestDNSNodeCertificateDoesNotConsumeProxyBudget(t *testing.T) {
+	items := []dnsCandidate{{IP: "1.1.1.1", State: "healthy"}}
+	states, completed, unfinished := dnsCheckNodesBudget(context.Background(), []map[string]any{{}}, items,
+		func(ctx context.Context, _ map[string]any, _ netip.Addr) (*certificateCheck, error) {
+			timer := time.NewTimer(8100 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				return &certificateCheck{Status: "passed"}, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}, 30*time.Second)
+	if states[0] != "passed" || completed != 1 || unfinished != 0 {
+		t.Fatalf("certificate plus proxy check was cut short: %v completed=%d unfinished=%d", states, completed, unfinished)
+	}
+}
+
 func TestNodeRoundCounters(t *testing.T) {
 	check := func(context.Context, map[string]any, netip.Addr) (*certificateCheck, error) {
 		time.Sleep(time.Millisecond)

@@ -130,9 +130,13 @@ func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate
 		return checked[candidates[i].IP].Before(checked[candidates[j].IP])
 	})
 	check := func(ctx context.Context, template map[string]any, ip netip.Addr) (*certificateCheck, error) {
-		certificate, err := checkCertificate(ctx, template, ip)
+		certificateCtx, stopCertificate := context.WithTimeout(ctx, 8*time.Second)
+		certificate, err := checkCertificate(certificateCtx, template, ip)
+		stopCertificate()
 		if err == nil {
-			_, err = probeMihomo(ctx, template, ip, "https://www.gstatic.com/generate_204")
+			proxyCtx, stopProxy := context.WithTimeout(ctx, 8*time.Second)
+			_, err = probeMihomo(proxyCtx, template, ip, "https://www.gstatic.com/generate_204")
+			stopProxy()
 		}
 		return certificate, err
 	}
@@ -214,7 +218,7 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 					continue
 				}
 				for attempt := 0; attempt < 2 && phase.Err() == nil && time.Now().Before(deadline); attempt++ {
-					attemptCtx, stop := context.WithTimeout(phase, 8*time.Second)
+					attemptCtx, stop := context.WithTimeout(phase, 16*time.Second)
 					checkStarted := time.Now()
 					certificate, err := check(attemptCtx, templates[j.node], ip)
 					delay := float64(time.Since(checkStarted)) / float64(time.Millisecond)

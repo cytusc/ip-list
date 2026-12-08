@@ -631,9 +631,7 @@ func (a *app) loadDNSHuaweiNodeHealth(ctx context.Context, items []dnsCandidate)
 		if item.Pool == "cf" || item.State != "healthy" {
 			continue
 		}
-		if delay, ok := delays[item.IP]; ok {
-			item.Delay = delay
-		} else {
+		if _, ok := delays[item.IP]; !ok {
 			item.State, item.Reason = "pending", "缺少近期完整代理复查或代理延迟，暂停发布并等待后台检测"
 		}
 	}
