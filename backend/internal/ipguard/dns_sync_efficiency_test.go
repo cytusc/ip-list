@@ -100,6 +100,39 @@ func TestDNSPoolsShareProbeReads(t *testing.T) {
 	}
 }
 
+func TestDNSHuaweiRoutesQueryUsesFreshNodeProof(t *testing.T) {
+	a := dnsEfficiencyApp(t)
+	ctx := context.Background()
+	if _, err := a.db.Exec(ctx, "UPDATE node_ip_health SET checked_at=now()-interval '16 minutes' WHERE ip='8.8.8.8'"); err != nil {
+		t.Fatal(err)
+	}
+	var queried []string
+	mockDNSTiers(t, func(ips []string) []string {
+		queried = slices.Clone(ips)
+		return ips
+	})
+	old := dnsRemoteRecord{ID: "de", Name: "de.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", Values: []string{"9.9.9.9"}}
+	for _, renewed := range []bool{false, true} {
+		want, action, values := []string{"1.1.1.1"}, "hold", old.Values
+		if renewed {
+			seedDNSProxyHealth(t, a)
+			want, action, values = append(want, "8.8.8.8"), "update", []string{"8.8.8.8"}
+		}
+		fake := &dnsFakeProvider{records: []dnsRemoteRecord{old}}
+		report := dnsReport{Mode: "sync"}
+		if err := a.executeDNS(ctx, dnsTestConfig(), &report, fake); err != nil {
+			t.Fatal(err)
+		}
+		if !sameSet(queried, want) {
+			t.Fatalf("renewed=%t route lookup got %v, want %v", renewed, queried, want)
+		}
+		index := slices.IndexFunc(report.Records, func(record dnsPlanRecord) bool { return record.Name == old.Name })
+		if index < 0 || report.Records[index].Action != action || !sameSet(report.Records[index].Desired, values) {
+			t.Fatalf("renewed=%t records=%+v", renewed, report.Records)
+		}
+	}
+}
+
 func TestDNSChangedRecordsShareCloudSnapshot(t *testing.T) {
 	a := dnsEfficiencyApp(t)
 	fake := &dnsFakeProvider{}
@@ -157,6 +190,7 @@ func TestDNSWebsiteSyncReusesProbeHTTPS(t *testing.T) {
  UPDATE ip_location_overrides SET country='HK';
  UPDATE available_ip_snapshot SET country='HK';
  UPDATE available_ip_speed_tests SET success=false;
+ UPDATE node_ip_health SET checked_at=now()-interval '16 minutes';
  UPDATE latency_probes SET region='hangzhou',last_seen=now(),heartbeat_at=now();
  INSERT INTO latency_probes(name,token_hash,region,last_seen,heartbeat_at)
  VALUES('website-guangzhou','website-guangzhou','guangzhou',now(),now());

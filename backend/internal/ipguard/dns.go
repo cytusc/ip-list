@@ -518,6 +518,11 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	if err = a.filterDNSAvailableNodes(ctx, candidates); err != nil {
 		return fmt.Errorf("读取已有节点复查结果失败: %w", err)
 	}
+	if dnsProviderName(c.Provider) == "huawei" {
+		if err = a.loadDNSHuaweiNodeHealth(ctx, candidates); err != nil {
+			return fmt.Errorf("读取华为云线路代理健康结果失败: %w", err)
+		}
+	}
 	if err = a.loadDNSListLatency(ctx, candidates); err != nil {
 		return fmt.Errorf("读取可用列表 P95 延迟失败: %w", err)
 	}
@@ -529,9 +534,6 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	var tierErr error
 	if dnsProviderName(c.Provider) == "huawei" {
 		tierErr = dnsAdmitHuaweiRoutes(ctx, candidates)
-		if err = a.loadDNSHuaweiNodeHealth(ctx, candidates); err != nil {
-			return fmt.Errorf("读取华为云线路代理健康结果失败: %w", err)
-		}
 	} else {
 		tierErr = dnsAdmitT1(ctx, candidates)
 	}
