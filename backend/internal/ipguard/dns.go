@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -515,7 +516,15 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 		return fmt.Errorf("读取已有节点复查结果失败: %w", err)
 	}
 	if dnsProviderName(c.Provider) == "huawei" {
-		if err = a.loadDNSHuaweiNodeHealth(ctx, candidates); err != nil {
+		published := map[string][]string{}
+		for _, record := range remote {
+			country, ok := strings.CutSuffix(record.Name, "."+c.Domain)
+			if ok && dnsCountry(country) != "" && record.Type == "A" && record.Status == "ACTIVE" &&
+				(record.Line == "default_view" || record.Line == "Dianxin" || record.Line == "Liantong") {
+				published[country] = append(published[country], record.Values...)
+			}
+		}
+		if err = a.loadDNSHuaweiNodeHealth(ctx, candidates, published); err != nil {
 			return fmt.Errorf("读取华为云线路代理健康结果失败: %w", err)
 		}
 	}
@@ -604,23 +613,34 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	return nil
 }
 
-func (a *app) loadDNSHuaweiNodeHealth(ctx context.Context, items []dnsCandidate) error {
-	rows, err := a.db.Query(ctx, `SELECT host(h.ip),h.delay_ms FROM node_ip_health h
- WHERE h.status='passed' AND h.checked_at>now()-interval '15 minutes'
+func (a *app) loadDNSHuaweiNodeHealth(ctx context.Context, items []dnsCandidate, published map[string][]string) error {
+	var ips []string
+	for _, item := range items {
+		if item.Pool != "cf" && item.State == "healthy" {
+			ips = append(ips, item.IP)
+		}
+	}
+	if len(ips) == 0 {
+		return nil
+	}
+	rows, err := a.db.Query(ctx, `SELECT host(h.ip),h.status,COALESCE(NULLIF(h.reason,''),'后台代理复查失败') FROM node_ip_health h
+ WHERE h.ip=ANY($1::inet[])
  AND h.samples_hash=(SELECT md5(string_agg(config_hash,',' ORDER BY config_hash)) FROM node_proxy_samples)
- AND h.delay_ms>0 AND h.delay_ms<'Infinity'::float8`)
+ AND (h.status='failed' OR (h.status='passed' AND h.checked_at>now()-interval '15 minutes'
+ AND h.delay_ms>0 AND h.delay_ms<'Infinity'::float8))`, ips)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	delays := map[string]float64{}
+	type proof struct{ status, reason string }
+	proofs := map[string]proof{}
 	for rows.Next() {
 		var ip string
-		var delay float64
-		if err := rows.Scan(&ip, &delay); err != nil {
+		var p proof
+		if err := rows.Scan(&ip, &p.status, &p.reason); err != nil {
 			return err
 		}
-		delays[ip] = delay
+		proofs[ip] = p
 	}
 	if err := rows.Err(); err != nil {
 		return err
@@ -630,8 +650,16 @@ func (a *app) loadDNSHuaweiNodeHealth(ctx context.Context, items []dnsCandidate)
 		if item.Pool == "cf" || item.State != "healthy" {
 			continue
 		}
-		if _, ok := delays[item.IP]; !ok {
+		switch p := proofs[item.IP]; p.status {
+		case "passed":
+			continue
+		case "failed":
+			item.State, item.Reason = "failed", p.reason
+		default:
 			item.State, item.Reason = "pending", "缺少近期完整代理复查或代理延迟，暂停发布并等待后台检测"
+			if slices.Contains(published[dnsCountry(item.Country)], item.IP) {
+				item.State, item.Reason = dnsProxyRechecking, "本地已发布 IP 等待完整代理复查，仅在仍属 T1 且测速达标时保留原线路"
+			}
 		}
 	}
 	return nil

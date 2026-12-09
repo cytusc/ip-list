@@ -164,17 +164,24 @@ type dnsCandidate struct {
 	Delay          float64             `json:"delay_ms"`
 }
 
+const dnsProxyRechecking = "rechecking"
+
+func (item dnsCandidate) needsDNSMeasurements() bool {
+	return item.State == "healthy" || item.State == dnsProxyRechecking
+}
+
 type dnsPlanRecord struct {
-	Line    string   `json:"line,omitempty"`
-	Name    string   `json:"name"`
-	Type    string   `json:"type"`
-	Country string   `json:"country"`
-	Current []string `json:"current"`
-	Desired []string `json:"desired"`
-	Action  string   `json:"action"`
-	Applied bool     `json:"applied"`
-	Reason  string   `json:"reason"`
-	ID      string   `json:"-"`
+	regionalFallback bool
+	Line             string   `json:"line,omitempty"`
+	Name             string   `json:"name"`
+	Type             string   `json:"type"`
+	Country          string   `json:"country"`
+	Current          []string `json:"current"`
+	Desired          []string `json:"desired"`
+	Action           string   `json:"action"`
+	Applied          bool     `json:"applied"`
+	Reason           string   `json:"reason"`
+	ID               string   `json:"-"`
 }
 
 func dnsRecordKey(name, kind string) string {
@@ -240,7 +247,8 @@ func dnsDesiredForLine(c dnsConfig, candidates []dnsCandidate, line string) map[
 
 func dnsFallbackRecord(name, country string, source dnsPlanRecord) dnsPlanRecord {
 	return dnsPlanRecord{
-		Name: name, Type: "A", Country: strings.ToUpper(country),
+		regionalFallback: true,
+		Name:             name, Type: "A", Country: strings.ToUpper(country),
 		Desired: append([]string{}, source.Desired...), Current: []string{},
 		Reason: fmt.Sprintf("本地区暂无可用 T1 IP，使用 %s T1 IP 兜底", source.Country),
 	}

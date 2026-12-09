@@ -22,7 +22,7 @@ func dnsSpeedPassed(country string, speed float64) bool {
 func (a *app) filterDNSSlowIPs(ctx context.Context, items []dnsCandidate) error {
 	ips := make([]string, 0, len(items))
 	for _, item := range items {
-		if item.Pool != "cf" && item.State == "healthy" {
+		if item.Pool != "cf" && item.needsDNSMeasurements() {
 			ips = append(ips, item.IP)
 		}
 	}
@@ -56,7 +56,7 @@ func (a *app) filterDNSSlowIPs(ctx context.Context, items []dnsCandidate) error 
 	rows.Close()
 	for i := range items {
 		item := &items[i]
-		if item.Pool == "cf" || item.State != "healthy" {
+		if item.Pool == "cf" || !item.needsDNSMeasurements() {
 			continue
 		}
 		result, ok := results[item.IP]

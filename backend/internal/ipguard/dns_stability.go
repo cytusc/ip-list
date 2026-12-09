@@ -13,7 +13,7 @@ import (
 func (a *app) loadDNSListLatency(ctx context.Context, items []dnsCandidate) error {
 	ips := []string{}
 	for _, item := range items {
-		if item.State == "healthy" && item.Pool != "cf" {
+		if item.needsDNSMeasurements() && item.Pool != "cf" {
 			ips = append(ips, item.IP)
 		}
 	}
@@ -49,7 +49,7 @@ func (a *app) loadDNSListLatency(ctx context.Context, items []dnsCandidate) erro
 	}
 	for index := range items {
 		item := &items[index]
-		if item.State != "healthy" || item.Pool == "cf" {
+		if !item.needsDNSMeasurements() || item.Pool == "cf" {
 			continue
 		}
 		if delay, ok := delays[item.IP]; ok {

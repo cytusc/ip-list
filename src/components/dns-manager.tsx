@@ -22,7 +22,7 @@ import type { PageResult } from "@/lib/pagination";
 const emptyList:PageResult<never>={items:[],page:1,pageSize:50,total:0};
 
 const actionNames: Record<string, string> = { create: "新增", update: "更新", delete: "移除", hold: "保留", unchanged: "一致" };
-const stateNames: Record<string, string> = { healthy: "符合条件", failed: "不可用", unknown: "待确认", pending: "未达筛选条件" };
+const stateNames: Record<string, string> = { healthy: "符合条件", failed: "不可用", unknown: "待确认", pending: "未达筛选条件", rechecking: "等待代理复查" };
 const timeText = (value?: string) => value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
 function countryName(code: string) {
   try { return new Intl.DisplayNames(["zh-CN"], { type: "region" }).of(code) || code; }

@@ -16,7 +16,7 @@ import (
 func dnsAdmitHuaweiRoutes(ctx context.Context, candidates []dnsCandidate) error {
 	var targets []string
 	for _, item := range candidates {
-		if ip, err := netip.ParseAddr(item.IP); err == nil && ip.Is4() && item.State == "healthy" {
+		if ip, err := netip.ParseAddr(item.IP); err == nil && ip.Is4() && item.needsDNSMeasurements() {
 			targets = append(targets, item.IP)
 		}
 	}
@@ -31,7 +31,7 @@ func dnsAdmitHuaweiRoutes(ctx context.Context, candidates []dnsCandidate) error 
 	for index := range candidates {
 		item := &candidates[index]
 		item.Line = ""
-		if item.State != "healthy" {
+		if !item.needsDNSMeasurements() {
 			continue
 		}
 		route := routes[item.IP]

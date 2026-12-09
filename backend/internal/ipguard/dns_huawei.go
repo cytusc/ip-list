@@ -160,9 +160,13 @@ func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteReco
 func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, uncertain bool) []dnsPlanRecord {
 	result := []dnsPlanRecord{}
 	var defaults []dnsCandidate
+	rechecking := map[string]string{}
 	for _, item := range candidates {
 		if item.Line == "default_view" && item.State == "healthy" {
 			defaults = append(defaults, item)
+		}
+		if item.Pool != "cf" && item.Line == "default_view" && item.State == dnsProxyRechecking {
+			rechecking[item.IP] = dnsCountry(item.Country) + "." + c.Domain
 		}
 	}
 	for _, line := range []string{"default_view", "Dianxin", "Liantong"} {
@@ -199,6 +203,25 @@ func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemo
 			}
 		}
 		plan := dnsBuildLinePlan(policy, lineDesired, remote, uncertain, line, fallbacks)
+		for i := range plan {
+			record := &plan[i]
+			if !record.regionalFallback || record.Action != "update" {
+				continue
+			}
+			var keep []string
+			for _, ip := range record.Current {
+				if rechecking[ip] == record.Name {
+					keep = append(keep, ip)
+				}
+			}
+			if len(keep) != 0 {
+				record.Desired = keep
+				record.Reason = "本地 T1 等待代理复查，保留此线路已发布的本地地址"
+				if len(keep) == len(record.Current) {
+					record.Action = "hold"
+				}
+			}
+		}
 		result = append(result, plan...)
 	}
 	return result

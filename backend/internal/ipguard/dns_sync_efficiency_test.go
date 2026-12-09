@@ -147,6 +147,57 @@ func TestDNSChangedRecordsShareCloudSnapshot(t *testing.T) {
 	}
 }
 
+func TestDNSSyncPublishedLocalT1DuringRecheck(t *testing.T) {
+	a := dnsEfficiencyApp(t)
+	ctx := context.Background()
+	const local, fallback = "8.8.8.8", "1.1.1.1"
+	if _, err := a.db.Exec(ctx, `UPDATE available_ip_snapshot SET country='HK' WHERE ip='1.1.1.1'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, status, state, want string
+		speed                     float64
+	}{
+		{"expired proof", "passed", dnsProxyRechecking, local, 6},
+		{"confirmed failure", "failed", "failed", fallback, 6},
+		{"below speed threshold", "passed", "pending", fallback, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := a.db.Exec(ctx, `WITH health AS (
+ UPDATE node_ip_health SET status=$1,checked_at=now()-interval '16 minutes' WHERE ip='8.8.8.8')
+ UPDATE available_ip_speed_tests SET speed_mib_s=$2 WHERE ip='8.8.8.8'`, tc.status, tc.speed); err != nil {
+				t.Fatal(err)
+			}
+			const name = "de.reiiv.com"
+			fake := &dnsFakeProvider{records: []dnsRemoteRecord{
+				{ID: "de", Name: name, Type: "A", Line: "default_view", TTL: 300, Status: "ACTIVE", Values: []string{local, "9.9.9.9"}},
+				{ID: "de-t", Name: name, Type: "A", Line: "Dianxin", TTL: 300, Status: "ACTIVE", Values: []string{local}},
+				{ID: "de-u", Name: name, Type: "A", Line: "Liantong", TTL: 300, Status: "ACTIVE", Values: []string{fallback}},
+			}}
+			report := dnsReport{Mode: "sync"}
+			if err := a.executeDNS(ctx, dnsTestConfig(), &report, fake); err != nil {
+				t.Fatal(err)
+			}
+			idx := slices.IndexFunc(report.Candidates, func(c dnsCandidate) bool { return c.IP == local })
+			if idx < 0 || report.Candidates[idx].State != tc.state {
+				t.Fatalf("want state %s: %+v", tc.state, report.Candidates)
+			}
+			writes := map[string][]string{}
+			for _, r := range fake.writes {
+				if r.Name == name {
+					writes[r.Line] = r.Desired
+				}
+			}
+			if !slices.Equal(writes["default_view"], []string{tc.want}) || writes["Liantong"] != nil {
+				t.Fatalf("unexpected default or Unicom change: %v", writes)
+			}
+			if tc.want == local && writes["Dianxin"] != nil || tc.want == fallback && !slices.Equal(writes["Dianxin"], []string{fallback}) {
+				t.Fatalf("unexpected Telecom change: %v", writes)
+			}
+		})
+	}
+}
+
 func TestDNSSyncReplacesNonT1WithRegionalFallback(t *testing.T) {
 	a := dnsEfficiencyApp(t)
 	mockDNSTiers(t, func(_ []string) []string { return []string{"1.1.1.1"} })

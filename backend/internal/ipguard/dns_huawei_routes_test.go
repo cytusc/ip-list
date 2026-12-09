@@ -164,7 +164,9 @@ func TestDNSHuaweiUsesFreshProxyHealthWithoutReplacingProbeLatency(t *testing.T)
 		want              string
 	}{
 		{"passed", "1 minute", "", 450.0, "healthy"},
-		{"failed", "1 minute", "", 20.0, "pending"},
+		{"failed", "1 minute", "", 20.0, "failed"},
+		{"failed", "16 minutes", "", nil, "failed"},
+		{"failed", "1 minute", "old", 20.0, "pending"},
 		{"unknown", "1 minute", "", 20.0, "pending"},
 		{"passed", "16 minutes", "", 20.0, "pending"},
 		{"passed", "1 minute", "old", 20.0, "pending"},
@@ -177,7 +179,7 @@ func TestDNSHuaweiUsesFreshProxyHealthWithoutReplacingProbeLatency(t *testing.T)
 			t.Fatal(err)
 		}
 		items := []dnsCandidate{{IP: "1.1.1.1", State: "healthy", Delay: 1}, {IP: "8.8.8.8", State: "healthy", Pool: "cf", Delay: 12}}
-		if err := a.loadDNSHuaweiNodeHealth(ctx, items); err != nil {
+		if err := a.loadDNSHuaweiNodeHealth(ctx, items, nil); err != nil {
 			t.Fatal(err)
 		}
 		if items[0].State != test.want || items[0].Delay != 1 || items[1].State != "healthy" || items[1].Delay != 12 {
@@ -261,6 +263,46 @@ func TestDNSHuaweiCarrierPrefersLocalT1BeforeRegionalFallback(t *testing.T) {
 	}
 	if len(want) != 0 {
 		t.Fatalf("missing local routes: %v", want)
+	}
+}
+
+func TestDNSHuaweiPublishedLocalT1DuringRecheck(t *testing.T) {
+	c := dnsTestConfig()
+	const current, local, fallback = "82.139.215.161", "1.1.1.1", "8.211.133.100"
+	for _, country := range []string{"DE", "SG"} {
+		name := strings.ToLower(country) + "." + c.Domain
+		for _, tc := range []struct {
+			status, published, replacement, want string
+		}{
+			{"rechecking", current, "", current},
+			{"failed", current, "", fallback},
+			{"rechecking", current, local, local},
+			{"rechecking", fallback, "", fallback},
+		} {
+			items := []dnsCandidate{
+				{IP: current, Country: country, State: tc.status, Line: "default_view"},
+				{IP: fallback, Country: "HK", State: "healthy", Line: "default_view"},
+			}
+			if tc.replacement != "" {
+				items = append(items, dnsCandidate{IP: tc.replacement, Country: country, State: "healthy", Line: "default_view"})
+			}
+			var remote []dnsRemoteRecord
+			for _, line := range []string{"default_view", "Dianxin", "Liantong"} {
+				remote = append(remote, dnsRemoteRecord{ID: line, Name: name, Type: "A", Line: line, TTL: c.TTL, Status: "ACTIVE", Values: []string{tc.published}})
+			}
+			seen := 0
+			for _, r := range dnsBuildHuaweiPlan(c, items, remote, false) {
+				if r.Name == name {
+					seen++
+					if !sameSet(r.Desired, []string{tc.want}) || (tc.want == tc.published && r.Action == "update") {
+						t.Errorf("%s %+v: %s got %v (%s), want %s", country, tc, r.Line, r.Desired, r.Action, tc.want)
+					}
+				}
+			}
+			if seen != 3 {
+				t.Fatalf("%s missing managed lines: got %d", country, seen)
+			}
+		}
 	}
 }
 

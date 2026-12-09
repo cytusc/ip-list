@@ -70,14 +70,14 @@ func TestDNSPublishedHealthVisibleWhileAnotherIPIsBlocked(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 	partial := []dnsCandidate{{IP: fast, State: "healthy"}}
-	if err := a.loadDNSHuaweiNodeHealth(ctx, partial); err != nil || partial[0].State != "pending" {
+	if err := a.loadDNSHuaweiNodeHealth(ctx, partial, nil); err != nil || partial[0].State != "pending" {
 		t.Fatalf("partial sample set: %+v, %v", partial, err)
 	}
 	close(secondSample)
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		read := []dnsCandidate{{IP: fast, State: "healthy"}, {IP: slow, State: "healthy"}}
-		if err := a.loadDNSHuaweiNodeHealth(ctx, read); err != nil {
+		if err := a.loadDNSHuaweiNodeHealth(ctx, read, nil); err != nil {
 			t.Fatal(err)
 		}
 		if read[1].State != "pending" {
