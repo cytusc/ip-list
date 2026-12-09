@@ -57,7 +57,14 @@ func saveHealthRecovery(ctx context.Context, tx pgx.Tx, pool, hash string, at ti
 		state healthRecovery
 	}
 	old := map[string]previous{}
-	rows, err := tx.Query(ctx, `SELECT host(ip),samples_hash,checked_at,state FROM ip_health_recovery WHERE pool=$1`, pool)
+	var ips []string
+	for i, status := range statuses {
+		if status != "" {
+			ips = append(ips, candidates[i].IP)
+		}
+	}
+	rows, err := tx.Query(ctx, `SELECT host(ip),samples_hash,checked_at,state FROM ip_health_recovery
+ WHERE pool=$1 AND ip=ANY($2::text[]::inet[])`, pool, ips)
 	if err != nil {
 		return err
 	}

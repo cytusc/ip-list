@@ -122,10 +122,24 @@ func orderNodeChecks(candidates []dnsCandidate, history map[string]nodeCheckHist
 }
 
 func (a *app) dnsCheckNodes(ctx context.Context, candidates []dnsCandidate) error {
-	return a.dnsCheckNodesWithin(ctx, candidates, nodePublishBudget, "publish", nil)
+	return a.dnsCheckNodesWithin(ctx, candidates, nodePublishBudget, "publish", nil, checkDNSNode)
 }
 
-func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate, budget time.Duration, source string, regions map[string]string) (roundErr error) {
+type dnsNodeCheck func(context.Context, map[string]any, netip.Addr) (*certificateCheck, error)
+
+func checkDNSNode(ctx context.Context, template map[string]any, ip netip.Addr) (*certificateCheck, error) {
+	certificateCtx, stopCertificate := context.WithTimeout(ctx, 8*time.Second)
+	certificate, err := checkCertificate(certificateCtx, template, ip)
+	stopCertificate()
+	if err == nil {
+		proxyCtx, stopProxy := context.WithTimeout(ctx, 8*time.Second)
+		_, err = probeMihomo(proxyCtx, template, ip, "https://www.gstatic.com/generate_204")
+		stopProxy()
+	}
+	return certificate, err
+}
+
+func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate, budget time.Duration, source string, regions map[string]string, check dnsNodeCheck) (roundErr error) {
 	roundStart := time.Now()
 	needed, completed, unfinished := 0, 0, 0
 	skipped := false
@@ -227,24 +241,36 @@ func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate
 		return err
 	}
 	orderNodeChecks(candidates, checked, published, regions, started)
-	check := func(ctx context.Context, template map[string]any, ip netip.Addr) (*certificateCheck, error) {
-		certificateCtx, stopCertificate := context.WithTimeout(ctx, 8*time.Second)
-		certificate, err := checkCertificate(certificateCtx, template, ip)
-		stopCertificate()
-		if err == nil {
-			proxyCtx, stopProxy := context.WithTimeout(ctx, 8*time.Second)
-			_, err = probeMihomo(proxyCtx, template, ip, "https://www.gstatic.com/generate_204")
-			stopProxy()
-		}
-		return certificate, err
-	}
 	eligible := map[string]bool{}
 	for _, item := range candidates {
 		if item.Pool != "cf" && item.State == "healthy" {
 			eligible[item.IP] = true
 		}
 	}
-	states, completed, unfinished := dnsCheckNodesBudget(ctx, templates, candidates, check, budget)
+	var savePassed func(int, float64)
+	var saveErr error
+	if source == "background" {
+		savePassed = func(i int, delay float64) {
+			if saveErr == nil {
+				item := candidates[i]
+				item.Delay, item.HealthControl = delay, true
+				saveErr = a.saveNodeHealth(ctx, samplesHash, started, []dnsCandidate{item}, []string{"passed"})
+			}
+		}
+	}
+	states, completed, unfinished := dnsCheckNodesBudget(ctx, templates, candidates, check, budget, savePassed)
+	if saveErr != nil {
+		return saveErr
+	}
+	if savePassed != nil {
+		// Successful evidence and its recovery observation already committed together.
+		for i, state := range states {
+			if state == "passed" {
+				states[i] = ""
+			}
+		}
+		return a.saveNodeHealth(ctx, samplesHash, started, candidates, states)
+	}
 	if err := a.saveNodeHealth(ctx, samplesHash, started, candidates, states); err != nil {
 		return err
 	}
@@ -287,11 +313,11 @@ func (a *app) reuseUnfinishedNodeHealth(ctx context.Context, hash string, items 
 // Shared DNS entrances must work for every enabled accelerated TLS sample, with its own SNI.
 // Old scan evidence and ICMP success cannot establish current TLS/proxy health.
 func dnsCheckNodesWith(ctx context.Context, templates []map[string]any, candidates []dnsCandidate, check func(context.Context, map[string]any, netip.Addr) (*certificateCheck, error)) []string {
-	states, _, _ := dnsCheckNodesBudget(ctx, templates, candidates, check, nodePublishBudget)
+	states, _, _ := dnsCheckNodesBudget(ctx, templates, candidates, check, nodePublishBudget, nil)
 	return states
 }
 
-func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candidates []dnsCandidate, check func(context.Context, map[string]any, netip.Addr) (*certificateCheck, error), budget time.Duration) ([]string, int, int) {
+func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candidates []dnsCandidate, check dnsNodeCheck, budget time.Duration, onPassed func(int, float64)) ([]string, int, int) {
 	phase, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	deadline, _ := phase.Deadline()
@@ -309,6 +335,8 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 		ipSlots[index] = make(chan struct{}, nodeIPChecks)
 	}
 	jobs := make(chan job)
+	var progressMu sync.Mutex
+	passedSamples := make([]int, len(candidates))
 	var workers sync.WaitGroup
 	for worker := 0; worker < nodeCheckWorkers; worker++ {
 		workers.Add(1)
@@ -364,6 +392,19 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 					}
 				}
 				<-ipSlots[j.candidate]
+				if onPassed != nil && r.passed == 2 {
+					progressMu.Lock()
+					passedSamples[j.candidate]++
+					if passedSamples[j.candidate] == len(templates) {
+						// All jobs for this IP have finished. Only failures need cross-IP controls.
+						var delay float64
+						for _, sample := range results[j.candidate] {
+							delay = max(delay, sample.delay)
+						}
+						onPassed(j.candidate, delay)
+					}
+					progressMu.Unlock()
+				}
 			}
 		}()
 	}

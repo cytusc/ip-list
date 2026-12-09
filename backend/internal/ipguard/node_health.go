@@ -108,7 +108,7 @@ func (a *app) recheckNodeHealth(ctx context.Context) error {
 	if err != nil {
 		log.Printf("读取 T1 地区复查优先级失败，继续常规复查: %v", err)
 	}
-	return a.dnsCheckNodesWithin(ctx, items, nodeRecoveryBudget, "background", regions)
+	return a.dnsCheckNodesWithin(ctx, items, nodeRecoveryBudget, "background", regions, checkDNSNode)
 }
 
 func (a *app) nodeRecheckRegions(ctx context.Context, items []dnsCandidate) (map[string]string, error) {

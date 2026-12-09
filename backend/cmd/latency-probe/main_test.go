@@ -8,12 +8,57 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestSystemPingResult(t *testing.T) {
+	if status := os.Getenv("IP_LIST_TEST_PING_EXIT"); status != "" {
+		code, err := strconv.Atoi(status)
+		if err != nil {
+			panic(err)
+		}
+		os.Stdout.WriteString(os.Getenv("IP_LIST_TEST_PING_STDOUT"))
+		os.Stderr.WriteString(os.Getenv("IP_LIST_TEST_PING_STDERR"))
+		os.Exit(code)
+	}
+	const linuxLoss = "1 packets transmitted, 0 received, 100% packet loss, time 0ms\n"
+	const macLoss = "1 packets transmitted, 0 packets received, 100.0% packet loss\n"
+	for _, tc := range []struct {
+		name, goos, out, stderr string
+		code                    int
+		delay                   float64
+		localErr                bool
+	}{
+		{"echo reply", "linux", "64 bytes from 127.0.0.1: icmp_seq=1 ttl=64 time=3.5 ms", "", 0, 3.5, false},
+		{"Linux no reply", "linux", linuxLoss, "", 1, 0, false},
+		{"macOS no reply", "darwin", macLoss, "", 2, 0, false},
+		{"unrecognized reply", "linux", "unexpected output", "", 0, 0, true},
+		{"interface missing", "linux", "", "ping: SO_BINDTODEVICE: No such device", 2, 0, true},
+		{"local send failure", "linux", linuxLoss, "ping: sendmsg: Network is unreachable", 1, 0, true},
+		{"macOS command error", "darwin", "", "ping: invalid option", 1, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestSystemPingResult$")
+			cmd.Env = append(os.Environ(), "IP_LIST_TEST_PING_EXIT="+strconv.Itoa(tc.code),
+				"IP_LIST_TEST_PING_STDOUT="+tc.out, "IP_LIST_TEST_PING_STDERR="+tc.stderr)
+			delay, ok, err := systemPingResult(cmd, tc.goos)
+			if delay != tc.delay || ok != (tc.delay > 0) || (err != nil) != tc.localErr {
+				t.Errorf("delay=%v ok=%v err=%v", delay, ok, err)
+			}
+		})
+	}
+	if _, _, err := systemPingResult(exec.Command(filepath.Join(t.TempDir(), "missing-ping")), "linux"); err == nil {
+		t.Error("a missing ping executable must not report the target as unreachable")
+	}
+}
 
 func TestPinnedConnectionAndAuthentication(t *testing.T) {
 	received := 0

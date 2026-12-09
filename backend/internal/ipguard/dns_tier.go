@@ -88,7 +88,7 @@ func dnsAdmitT1(ctx context.Context, candidates []dnsCandidate) error {
 		}
 		if item.State == "healthy" && !eligible[item.IP] {
 			item.State = "pending"
-			item.Reason = "当前没有可用的 T1 结果（双线达标入选，至少一线近期 Ping 成功维持）"
+			item.Reason = "当前没有可用的 T1 结果（双线达标入选，双线明确失败才移出）"
 		}
 	}
 	return err

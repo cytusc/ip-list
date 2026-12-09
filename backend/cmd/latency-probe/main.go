@@ -29,6 +29,7 @@ import (
 )
 
 var pingDelay = regexp.MustCompile(`(?i)(?:time|时间)[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms`)
+var pingNoReply = regexp.MustCompile(`(?m)^1 packets? transmitted, 0 (?:packets? )?received(?:,|$)`)
 
 type config struct {
 	Server string
@@ -363,14 +364,11 @@ func measureTarget(ip netip.Addr, cfg settings, timeout time.Duration) (float64,
 	if cfg.Mode != "tcp" && runtime.GOOS == "windows" {
 		return windowsPing(ip, timeout, cfg.InterfaceName)
 	}
-	var delay float64
-	var success bool
 	if cfg.Mode == "tcp" {
-		delay, success = tcpPing(ip, cfg.TCPPort, timeout, cfg.InterfaceName)
-	} else {
-		delay, success = ping(ip, timeout, cfg.InterfaceName)
+		delay, success := tcpPing(ip, cfg.TCPPort, timeout, cfg.InterfaceName)
+		return delay, success, nil
 	}
-	return delay, success, nil
+	return ping(ip, timeout, cfg.InterfaceName)
 }
 
 func runMeasurements(settings settings, measure func(netip.Addr, settings, time.Duration) (float64, bool, error)) []result {
@@ -438,7 +436,7 @@ func runMeasurements(settings settings, measure func(netip.Addr, settings, time.
 	return items
 }
 
-func ping(ip netip.Addr, timeout time.Duration, iface string) (float64, bool) {
+func ping(ip netip.Addr, timeout time.Duration, iface string) (float64, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+2*time.Second)
 	defer cancel()
 	args := pingArgs(ip, timeout, iface)
@@ -448,19 +446,36 @@ func ping(ip netip.Addr, timeout time.Duration, iface string) (float64, bool) {
 	}
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
-	output, err := cmd.CombinedOutput()
+	return systemPingResult(cmd, runtime.GOOS)
+}
+
+func systemPingResult(cmd *exec.Cmd, goos string) (float64, bool, error) {
+	output, err := cmd.Output()
+	if err != nil {
+		noReplyCode := 1
+		if goos == "darwin" {
+			noReplyCode = 2
+		}
+		if exit, ok := err.(*exec.ExitError); ok {
+			if exit.ExitCode() == noReplyCode && len(bytes.TrimSpace(exit.Stderr)) == 0 && pingNoReply.Match(output) {
+				return 0, false, nil
+			}
+			return 0, false, fmt.Errorf("ping: %w %s", err, bytes.TrimSpace(exit.Stderr))
+		}
+		return 0, false, err
+	}
 	match := pingDelay.FindSubmatch(output)
-	if err != nil || len(match) != 2 {
-		return 0, false
+	if len(match) != 2 {
+		return 0, false, fmt.Errorf("系统 ping 未返回可解析的回包延迟")
 	}
 	var delay float64
 	if _, err = fmt.Sscanf(string(match[1]), "%f", &delay); err != nil || math.IsNaN(delay) || math.IsInf(delay, 0) {
-		return 0, false
+		return 0, false, fmt.Errorf("系统 ping 返回无效延迟")
 	}
 	if delay == 0 {
 		delay = 0.01
 	}
-	return delay, true
+	return delay, true, nil
 }
 
 func pingArgs(ip netip.Addr, timeout time.Duration, iface string) []string {

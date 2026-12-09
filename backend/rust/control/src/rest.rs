@@ -2204,14 +2204,14 @@ fn ping_dns_route(
     telecom_green: bool,
 ) -> (&'static str, &'static str) {
     let reachable = unicom_ok == Some(true) || telecom_ok == Some(true);
-    if (member && reachable) || (unicom_green && telecom_green) {
+    if unicom_ok == Some(false) && telecom_ok == Some(false) {
+        ("unreachable", "")
+    } else if member || (unicom_green && telecom_green) {
         ("t1", "default_view")
     } else if unicom_green {
         ("t2", "Liantong")
     } else if telecom_green {
         ("t2", "Dianxin")
-    } else if unicom_ok == Some(false) && telecom_ok == Some(false) {
-        ("unreachable", "")
     } else if reachable {
         ("slow", "")
     } else {
@@ -2235,8 +2235,10 @@ mod ping_tier_tests {
         assert_eq!(ping_dns_route(true, up, None, false, false), ("t1", "default_view"));
         assert_eq!(ping_dns_route(true, down, up, false, false), ("t1", "default_view"));
         assert_eq!(ping_dns_route(true, down, down, false, false), ("unreachable", ""));
-        assert_eq!(ping_dns_route(true, down, None, false, false), ("unknown", ""));
-        assert_eq!(ping_dns_route(true, None, None, false, false), ("unknown", ""));
+        assert_eq!(ping_dns_route(true, down, None, false, false), ("t1", "default_view"));
+        assert_eq!(ping_dns_route(true, None, down, false, false), ("t1", "default_view"));
+        assert_eq!(ping_dns_route(true, None, None, false, false), ("t1", "default_view"));
+        assert_eq!(ping_dns_route(false, None, None, false, false), ("unknown", ""));
     }
 
     #[tokio::test]

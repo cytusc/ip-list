@@ -12,6 +12,107 @@ import (
 	"time"
 )
 
+func TestDNSPublishedHealthVisibleWhileAnotherIPIsBlocked(t *testing.T) {
+	a := paginationApp(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const fast, slow = "1.1.1.1", "8.8.8.8"
+	_, err := a.db.Exec(ctx, `INSERT INTO nodes(name,address,share_uri) VALUES
+ ('sample','sample.example','vless://11111111-1111-4111-8111-111111111111@sample.example:443?type=grpc&security=tls'),
+ ('second','second.example','vless://11111111-1111-4111-8111-111111111111@second.example:443?type=grpc&security=tls');
+ UPDATE dns_settings SET report='{"mode":"sync","records":[{"current":["1.1.1.1"],"desired":["1.1.1.1"]}]}' WHERE id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := []dnsCandidate{{IP: fast, State: "healthy"}, {IP: slow, State: "healthy"}}
+	release := make(chan struct{})
+	secondSample := make(chan struct{})
+	firstPassed := make(chan struct{})
+	firstAttempts := 0
+	waiting := make(chan struct{})
+	var once sync.Once
+	check := func(ctx context.Context, template map[string]any, ip netip.Addr) (*certificateCheck, error) {
+		if ip.String() == slow {
+			once.Do(func() { close(waiting) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		} else if template["server"] == "second.example" {
+			select {
+			case <-secondSample:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		} else {
+			firstAttempts++
+			if firstAttempts == 2 {
+				close(firstPassed)
+			}
+		}
+		// A real round trip has measurable duration even on a coarse system clock.
+		time.Sleep(time.Millisecond)
+		return &certificateCheck{Status: "passed"}, nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- a.dnsCheckNodesWithin(ctx, items, 8*time.Second, "background", nil, check) }()
+	select {
+	case <-waiting:
+	case err := <-done:
+		t.Fatalf("round ended before the blocked check: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case <-firstPassed:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	partial := []dnsCandidate{{IP: fast, State: "healthy"}}
+	if err := a.loadDNSHuaweiNodeHealth(ctx, partial); err != nil || partial[0].State != "pending" {
+		t.Fatalf("partial sample set: %+v, %v", partial, err)
+	}
+	close(secondSample)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		read := []dnsCandidate{{IP: fast, State: "healthy"}, {IP: slow, State: "healthy"}}
+		if err := a.loadDNSHuaweiNodeHealth(ctx, read); err != nil {
+			t.Fatal(err)
+		}
+		if read[1].State != "pending" {
+			t.Fatalf("unfinished IP admitted: %+v", read[1])
+		}
+		if read[0].State == "healthy" {
+			break
+		}
+		if time.Now().After(deadline) {
+			var evidence string
+			err := a.db.QueryRow(ctx, `SELECT status || ' delay=' || coalesce(delay_ms::text,'null') ||
+ ' age=' || (now()-checked_at)::text || ' current_hash=' ||
+ (samples_hash=(SELECT md5(string_agg(config_hash,',' ORDER BY config_hash)) FROM node_proxy_samples))::text
+ FROM node_ip_health WHERE ip=$1::inet`, fast).Scan(&evidence)
+			t.Fatalf("published IP still pending while an unrelated check is blocked: evidence=%q err=%v", evidence, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	version := func() string {
+		var id string
+		if err := a.db.QueryRow(ctx, `SELECT xmin::text FROM ip_health_recovery WHERE pool='node' AND ip=$1::inet`, fast).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	early := version()
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if version() != early {
+		t.Fatal("round end rewrote an already committed recovery observation")
+	}
+}
+
 func TestDNSNodeRegionalRecheckOrder(t *testing.T) {
 	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	var items []dnsCandidate
@@ -76,7 +177,7 @@ func TestDNSNodeRenewsLiveRegionalProof(t *testing.T) {
 			}
 			<-ctx.Done()
 			return nil, ctx.Err()
-		}, 250*time.Millisecond)
+		}, 250*time.Millisecond, nil)
 	for i, item := range items {
 		if item.IP == live && (states[i] != "passed" || completed != 1) {
 			t.Fatalf("live entrance state=%q, completed=%d", states[i], completed)
@@ -96,7 +197,7 @@ func TestDNSNodeCertificateDoesNotConsumeProxyBudget(t *testing.T) {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
-		}, 30*time.Second)
+		}, 30*time.Second, nil)
 	if states[0] != "passed" || completed != 1 || unfinished != 0 {
 		t.Fatalf("certificate plus proxy check was cut short: %v completed=%d unfinished=%d", states, completed, unfinished)
 	}
@@ -124,7 +225,7 @@ func TestDNSNodeChecksLimitPerIPConcurrency(t *testing.T) {
 			total--
 			mu.Unlock()
 			return &certificateCheck{Status: "passed"}, nil
-		}, time.Second)
+		}, time.Second, nil)
 	if completed != len(items) || unfinished != 0 || peak < 4 {
 		t.Fatalf("lost parallelism or starved an IP: completed=%d unfinished=%d peak=%d", completed, unfinished, peak)
 	}
@@ -150,7 +251,7 @@ func TestNodeRoundCounters(t *testing.T) {
 			cancel()
 		}
 		items := []dnsCandidate{{IP: "8.8.8.8"}, {IP: "bad"}, {Pool: "cf"}, {State: "failed"}}
-		_, completed, unfinished := dnsCheckNodesBudget(ctx, []map[string]any{{}}, items, check, tc.budget)
+		_, completed, unfinished := dnsCheckNodesBudget(ctx, []map[string]any{{}}, items, check, tc.budget, nil)
 		cancel()
 		if completed != tc.completed || unfinished != tc.unfinished {
 			t.Fatalf("budget=%v canceled=%t: completed=%d unfinished=%d", tc.budget, tc.cancel, completed, unfinished)

@@ -22,6 +22,9 @@ func TestNodeHealthRequiresFreshCompleteEvidence(t *testing.T) {
  INSERT INTO node_ip_pool(protocol,ip,available,delay_ms,checked_at,config_hash,certificate)
  SELECT 'grpc','38.59.225.75',true,20,now()-interval '1 day',md5(share_uri),'{"status":"passed"}' FROM nodes;
  INSERT INTO cf_ip_pool(ip,available,delay_ms,http_status,checked_at) VALUES('1.1.1.1',true,20,200,now());`)
+	if _, err := a.refreshAvailableIPSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
 	items := []dnsCandidate{{IP: ip, State: "healthy"}}
 	hash := func() string {
 		t.Helper()
@@ -39,8 +42,12 @@ func TestNodeHealthRequiresFreshCompleteEvidence(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		a.generateIPLinks(w, httptest.NewRequest("GET", "/available-ips/links?ip="+ip, nil))
-		if w.Code != 200 {
-			t.Fatalf("stored success links=%d", w.Code)
+		wantLinks := 409
+		if want {
+			wantLinks = 200
+		}
+		if w.Code != wantLinks {
+			t.Fatalf("links=%d want=%d", w.Code, wantLinks)
 		}
 		w = httptest.NewRecorder()
 		a.availableIPs(w, httptest.NewRequest("GET", "/available-ips", nil))
@@ -58,7 +65,7 @@ func TestNodeHealthRequiresFreshCompleteEvidence(t *testing.T) {
 		}
 	}
 
-	at := time.Now().Add(-26 * time.Minute)
+	at := time.Now().Add(-31 * time.Minute)
 	save := func(status string) {
 		t.Helper()
 		items[0].State, items[0].Reason, items[0].HealthControl = "healthy", "", true
@@ -80,7 +87,7 @@ func TestNodeHealthRequiresFreshCompleteEvidence(t *testing.T) {
 	check(false)
 	save("passed")
 	check(false)
-	at = at.Add(16 * time.Minute) // A gap expires the first round.
+	at = at.Add(21 * time.Minute) // A gap beyond 20 minutes restarts the streak.
 	recover()
 	at = at.Add(time.Second)
 	save("unknown")

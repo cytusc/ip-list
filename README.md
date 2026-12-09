@@ -134,7 +134,7 @@ Go worker 与 Rust 控制面都会读取根目录 `.env`；Next.js 自动读取�
 - `backend/rust/control`：Rust 控制面，负责静态页面、bcrypt 登录、Redis 会话、原生 CRUD/聚合/DNS/扫描/探针接口以及内部断言。
 - `backend/rust/latency-probe`：Rust 延迟探针（ICMP/TCP、物理网卡绑定、TLS pin）。
 
-可用 IP 页和 DNS 同步共用双探针分级。`PING_TIER_PRIMARY_PROBE_ID`（家里云联通）和 `PING_TIER_SECONDARY_PROBE_ID`（本机电信）绑定两台不同的 ICMP 探针，控制端和 worker 使用同一配置。两条线路的最新有效样本均达到 IP 所在地区的延迟阈值时进入 T1。资格按 IP 和探针对保存，入选后任一线路近期 Ping 成功即可维持，即使延迟超标。只有两条线路的最新有效样本均明确失败才退出，重新入选仍需双线达标。探针离线或样本过期视为缺测，既无近期成功也无双线失败时显示未知并保留已有资格。未入选的 IP 可在达标的运营商线路进入 T2。
+可用 IP 页和 DNS 同步共用双探针分级。`PING_TIER_PRIMARY_PROBE_ID`（家里云联通）和 `PING_TIER_SECONDARY_PROBE_ID`（本机电信）绑定两台不同的 ICMP 探针，控制端和 worker 使用同一配置。两条线路的最新有效样本均达到 IP 所在地区的延迟阈值时进入 T1。资格按 IP 和探针对保存。入选后，单线可达、延迟超标、探针离线或样本过期均保留 T1。只有两条线路的最新有效样本均明确失败才退出，重新入选仍需双线达标。未入选的 IP 可在达标的运营商线路进入 T2。DNS 发布另需通过节点或网站的健康检查。
 
 先升级控制端和 worker，再更新探针。发布包中的 Go 探针按轮分批上报，失败批次保留在配置文件目录（无配置文件时为用户缓存目录），重启后继续补传。原始样本超过 24 小时不再写入。
 
