@@ -41,6 +41,49 @@ func TestDNSNodeRegionalRecheckOrder(t *testing.T) {
 	}
 }
 
+func TestDNSNodeRenewsLiveRegionalProof(t *testing.T) {
+	now := time.Now()
+	const live, expired = "1.1.1.1", "1.0.0.1"
+	history := map[string]nodeCheckHistory{
+		live:    {now.Add(-13 * time.Minute), true},
+		expired: {now.Add(-15 * time.Minute), true},
+	}
+	regions := map[string]string{live: "HK", expired: "HK"}
+	for _, tc := range []struct {
+		name      string
+		published map[string]bool
+	}{
+		{"neither published", nil},
+		{"expired published", map[string]bool{expired: true}},
+		{"live published", map[string]bool{live: true}},
+		{"both published", map[string]bool{live: true, expired: true}},
+	} {
+		for _, pair := range [][]string{{live, expired}, {expired, live}} {
+			items := []dnsCandidate{{IP: pair[0]}, {IP: pair[1]}}
+			orderNodeChecks(items, history, tc.published, regions, now)
+			if items[0].IP != live {
+				t.Errorf("%s input=%v: first=%s, want live entrance %s", tc.name, pair, items[0].IP, live)
+			}
+		}
+	}
+	// Fill a worker batch with slow alternatives. Only the live entrance can finish in time.
+	items := []dnsCandidate{{IP: expired}, {IP: "8.8.8.1"}, {IP: "8.8.8.2"}, {IP: "8.8.8.3"}, {IP: "8.8.8.4"}, {IP: live}}
+	orderNodeChecks(items, history, map[string]bool{expired: true}, regions, now)
+	states, completed, _ := dnsCheckNodesBudget(context.Background(), make([]map[string]any, nodeIPChecks+1), items,
+		func(ctx context.Context, _ map[string]any, ip netip.Addr) (*certificateCheck, error) {
+			if ip.String() == live {
+				return &certificateCheck{Status: "passed"}, nil
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}, 250*time.Millisecond)
+	for i, item := range items {
+		if item.IP == live && (states[i] != "passed" || completed != 1) {
+			t.Fatalf("live entrance state=%q, completed=%d", states[i], completed)
+		}
+	}
+}
+
 func TestDNSNodeCertificateDoesNotConsumeProxyBudget(t *testing.T) {
 	items := []dnsCandidate{{IP: "1.1.1.1", State: "healthy"}}
 	states, completed, unfinished := dnsCheckNodesBudget(context.Background(), []map[string]any{{}}, items,

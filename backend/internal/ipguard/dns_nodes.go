@@ -41,6 +41,7 @@ func orderNodeChecks(candidates []dnsCandidate, history map[string]nodeCheckHist
 	}
 	// Allow a full background round to finish before a region's 15-minute proof expires.
 	renewBefore := now.Add(-10*time.Minute + nodeRecoveryBudget)
+	expiresBefore := now.Add(-15 * time.Minute)
 	covered := map[string]bool{}
 	lastAttempt := map[string]time.Time{}
 	best := map[string]int{}
@@ -63,7 +64,13 @@ func orderNodeChecks(candidates []dnsCandidate, history map[string]nodeCheckHist
 		j, found := best[region]
 		if found {
 			prev := history[candidates[j].IP]
-			if h.passed != prev.passed {
+			live := h.passed && h.at.After(expiresBefore)
+			prevLive := prev.passed && prev.at.After(expiresBefore)
+			if live != prevLive {
+				if !live {
+					continue
+				}
+			} else if h.passed != prev.passed {
 				if !h.passed {
 					continue
 				}

@@ -311,11 +311,7 @@ func (a *app) runDNSOnce(ctx context.Context) {
 		if interrupted {
 			report.Interrupted = true
 			report.Warning = message
-			if errors.Is(err, context.Canceled) {
-				// The worker is stopping: let the restarted process re-check
-				// immediately instead of waiting a full interval.
-				retry = 5
-			}
+			retry = 5
 		} else {
 			report.Error = err.Error()
 		}

@@ -68,6 +68,62 @@ func TestDNSInterruption(t *testing.T) {
 	}
 }
 
+func TestDNSRunNextInterval(t *testing.T) {
+	a := paginationApp(t)
+	cfg := dnsTestConfig()
+	cfg.Provider = "cloudflare"
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLOUDFLARE_API_TOKEN", "test-token")
+	for _, tc := range []struct {
+		name                string
+		wantSeconds         int
+		interrupted, failed bool
+	}{
+		{"deadline", 5, true, false},
+		{"canceled", 5, true, false},
+		{"provider error", 300, false, true},
+		{"completed", 300, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := a.db.Exec(context.Background(), "UPDATE dns_settings SET config=$1,requested='sync',report='{}'", string(raw)); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch tc.name {
+				case "canceled":
+					cancel()
+					<-r.Context().Done()
+				case "deadline":
+					<-r.Context().Done()
+				case "provider error":
+					http.Error(w, "unavailable", http.StatusServiceUnavailable)
+				default:
+					if r.URL.Path == "/zones" {
+						fmt.Fprint(w, `{"success":true,"result":[{"id":"test","name":"reiiv.com","status":"active"}]}`)
+					} else {
+						fmt.Fprint(w, `{"success":true,"result":[]}`)
+					}
+				}
+			}))
+			defer server.Close()
+			t.Setenv("CLOUDFLARE_API_BASE", server.URL)
+			a.runDNSOnce(ctx)
+			var seconds int
+			var interrupted, failed bool
+			err := a.db.QueryRow(context.Background(), `SELECT round(extract(epoch FROM next_run_at-(report->>'finished_at')::timestamptz))::int,
+ COALESCE((report->>'interrupted')::boolean,false),report ? 'error' FROM dns_settings WHERE id AND NOT running`).Scan(&seconds, &interrupted, &failed)
+			if err != nil || seconds != tc.wantSeconds || interrupted != tc.interrupted || failed != tc.failed {
+				t.Fatalf("next run in %ds (want %ds), interrupted=%t failed=%t err=%v", seconds, tc.wantSeconds, interrupted, failed, err)
+			}
+		})
+	}
+}
+
 func TestDNSHealth(t *testing.T) {
 	now := time.Now()
 	sample := func(seconds int, ok bool) dnsSample {
