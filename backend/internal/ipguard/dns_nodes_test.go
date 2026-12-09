@@ -236,6 +236,23 @@ func TestDNSNodeChecksLimitPerIPConcurrency(t *testing.T) {
 	}
 }
 
+func TestDNSNodeSlowIPDoesNotBlockLaterCandidates(t *testing.T) {
+	items := []dnsCandidate{{IP: "1.1.1.1"}, {IP: "8.8.8.8"}, {IP: "9.9.9.9"}, {IP: "8.8.4.4"}, {IP: "1.0.0.1"}}
+	templates := make([]map[string]any, 23)
+	slow := netip.MustParseAddr(items[0].IP)
+	states, completed, unfinished := dnsCheckNodesBudget(context.Background(), templates, items,
+		func(ctx context.Context, _ map[string]any, ip netip.Addr) (*certificateCheck, error) {
+			if ip == slow {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return &certificateCheck{Status: "passed"}, nil
+		}, 300*time.Millisecond, nil)
+	if !slices.Equal(states, []string{"", "passed", "passed", "passed", "passed"}) || completed != 4 || unfinished != 1 {
+		t.Fatalf("states=%q completed=%d unfinished=%d", states, completed, unfinished)
+	}
+}
+
 func TestNodeRoundCounters(t *testing.T) {
 	check := func(context.Context, map[string]any, netip.Addr) (*certificateCheck, error) {
 		time.Sleep(time.Millisecond)

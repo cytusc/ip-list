@@ -107,7 +107,7 @@ func orderNodeChecks(candidates []dnsCandidate, history map[string]nodeCheckHist
 		if selected[i] {
 			continue
 		}
-		// Keep one slot per four-IP batch for the existing published/oldest-first queue.
+		// Keep one in every four addresses for the published/oldest-first queue.
 		end := min(next+nodeCheckWorkers/nodeIPChecks-1, len(priority))
 		for _, j := range priority[next:end] {
 			ordered = append(ordered, candidates[j])
@@ -327,12 +327,14 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 		invalid           bool
 		details           []nodeHealthAttempt
 	}
-	type job struct{ candidate, node int }
+	type job struct {
+		candidate int
+		ip        netip.Addr
+		nodes     <-chan int
+	}
 	results := make([][]result, len(candidates))
-	ipSlots := make([]chan struct{}, len(candidates))
 	for index := range candidates {
 		results[index] = make([]result, len(templates))
-		ipSlots[index] = make(chan struct{}, nodeIPChecks)
 	}
 	jobs := make(chan job)
 	var progressMu sync.Mutex
@@ -343,82 +345,84 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 		go func() {
 			defer workers.Done()
 			for j := range jobs {
-				select {
-				case ipSlots[j.candidate] <- struct{}{}:
-				case <-phase.Done():
-					continue
-				}
-				r := &results[j.candidate][j.node]
-				ip, err := netip.ParseAddr(candidates[j.candidate].IP)
-				if err != nil || !publicMetadataPrefix(netip.PrefixFrom(ip, ip.BitLen())) {
-					<-ipSlots[j.candidate]
-					continue
-				}
-				for attempt := 0; attempt < 2 && phase.Err() == nil && time.Now().Before(deadline); attempt++ {
-					attemptCtx, stop := context.WithTimeout(phase, 16*time.Second)
-					checkStarted := time.Now()
-					certificate, err := check(attemptCtx, templates[j.node], ip)
-					delay := float64(time.Since(checkStarted)) / float64(time.Millisecond)
-					stop()
-					network := fmt.Sprint(templates[j.node]["network"])
-					if opts, ok := templates[j.node]["ws-opts"].(map[string]any); ok && opts["v2ray-http-upgrade"] == true {
-						network = "httpupgrade"
-					}
-					detail := nodeHealthAttempt{Protocol: fmt.Sprint(templates[j.node]["type"]) + "/" + network, Certificate: certificate}
-					if err != nil {
-						detail.Error = err.Error()
-						for _, key := range []string{"uuid", "password"} {
-							if secret, ok := templates[j.node][key].(string); ok && secret != "" {
-								detail.Error = strings.ReplaceAll(detail.Error, secret, "[redacted]")
+				for node := range j.nodes {
+					r := &results[j.candidate][node]
+					template := templates[node]
+					for attempt := 0; attempt < 2 && phase.Err() == nil && time.Now().Before(deadline); attempt++ {
+						attemptCtx, stop := context.WithTimeout(phase, 16*time.Second)
+						checkStarted := time.Now()
+						certificate, err := check(attemptCtx, template, j.ip)
+						delay := float64(time.Since(checkStarted)) / float64(time.Millisecond)
+						stop()
+						network := fmt.Sprint(template["network"])
+						if opts, ok := template["ws-opts"].(map[string]any); ok && opts["v2ray-http-upgrade"] == true {
+							network = "httpupgrade"
+						}
+						detail := nodeHealthAttempt{Protocol: fmt.Sprint(template["type"]) + "/" + network, Certificate: certificate}
+						if err != nil {
+							detail.Error = err.Error()
+							for _, key := range []string{"uuid", "password"} {
+								if secret, ok := template[key].(string); ok && secret != "" {
+									detail.Error = strings.ReplaceAll(detail.Error, secret, "[redacted]")
+								}
+							}
+							if certificate != nil && certificate.Error != "" {
+								detail.Error = certificate.Error
 							}
 						}
-						if certificate != nil && certificate.Error != "" {
-							detail.Error = certificate.Error
+						r.details = append(r.details, detail)
+						if certificate != nil && certificate.Status == "invalid" {
+							r.invalid = true
+							break
+						}
+						// Timer cancellation can lag behind its deadline; exhausted work is not IP failure.
+						if phase.Err() != nil || !time.Now().Before(deadline) {
+							break
+						}
+						r.attempted++
+						if err == nil && certificate != nil && (certificate.Status == "passed" || certificate.Status == "not_required") {
+							r.passed++
+							r.delay = max(r.delay, delay)
 						}
 					}
-					r.details = append(r.details, detail)
-					if certificate != nil && certificate.Status == "invalid" {
-						r.invalid = true
-						break
-					}
-					// Timer cancellation can lag behind its deadline; exhausted work is not IP failure.
-					if phase.Err() != nil || !time.Now().Before(deadline) {
-						break
-					}
-					r.attempted++
-					if err == nil && certificate != nil && (certificate.Status == "passed" || certificate.Status == "not_required") {
-						r.passed++
-						r.delay = max(r.delay, delay)
-					}
-				}
-				<-ipSlots[j.candidate]
-				if onPassed != nil && r.passed == 2 {
-					progressMu.Lock()
-					passedSamples[j.candidate]++
-					if passedSamples[j.candidate] == len(templates) {
-						// All jobs for this IP have finished. Only failures need cross-IP controls.
-						var delay float64
-						for _, sample := range results[j.candidate] {
-							delay = max(delay, sample.delay)
+					if onPassed != nil && r.passed == 2 {
+						progressMu.Lock()
+						passedSamples[j.candidate]++
+						if passedSamples[j.candidate] == len(templates) {
+							// All jobs for this IP have finished. Only failures need cross-IP controls.
+							var delay float64
+							for _, sample := range results[j.candidate] {
+								delay = max(delay, sample.delay)
+							}
+							onPassed(j.candidate, delay)
 						}
-						onPassed(j.candidate, delay)
+						progressMu.Unlock()
 					}
-					progressMu.Unlock()
 				}
 			}
 		}()
 	}
 	states := make([]string, len(candidates))
-	for batch := 0; batch < len(candidates); batch += nodeCheckWorkers / nodeIPChecks {
+dispatch:
+	for index, item := range candidates {
+		if item.Pool == "cf" || item.State == "failed" || len(templates) == 0 {
+			continue
+		}
+		ip, err := netip.ParseAddr(item.IP)
+		if err != nil || !publicMetadataPrefix(netip.PrefixFrom(ip, ip.BitLen())) {
+			continue
+		}
+		// At most three workers drain this IP's samples. Others can start the next IP immediately.
+		nodes := make(chan int, len(templates))
 		for node := range templates {
-			for index := batch; index < min(batch+nodeCheckWorkers/nodeIPChecks, len(candidates)); index++ {
-				if candidates[index].Pool == "cf" || candidates[index].State == "failed" {
-					continue
-				}
-				select {
-				case jobs <- job{index, node}:
-				case <-phase.Done():
-				}
+			nodes <- node
+		}
+		close(nodes)
+		for range min(nodeIPChecks, len(templates)) {
+			select {
+			case jobs <- job{index, ip, nodes}:
+			case <-phase.Done():
+				break dispatch
 			}
 		}
 	}
