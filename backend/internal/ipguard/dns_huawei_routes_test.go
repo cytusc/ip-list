@@ -237,6 +237,33 @@ func TestDNSHuaweiCountryFallbackOrderAndIsolation(t *testing.T) {
 	check(nil, nil)
 }
 
+func TestDNSHuaweiCarrierPrefersLocalT1BeforeRegionalFallback(t *testing.T) {
+	c := dnsTestConfig()
+	name := "nl." + c.Domain
+	items := []dnsCandidate{
+		{IP: "1.1.1.1", Country: "NL", State: "healthy", Line: "default_view"},
+		{IP: "1.0.0.1", Country: "NL", State: "healthy", Line: "Dianxin"},
+		{IP: "8.8.8.8", Country: "JP", State: "healthy", Line: "default_view"},
+		{IP: "9.9.9.9", Country: "HK", State: "healthy", Line: "Liantong"},
+	}
+	remote := []dnsRemoteRecord{
+		{ID: "nl-u", Name: name, Type: "A", Line: "Liantong", Status: "ACTIVE", Values: []string{"8.8.8.8"}},
+		{ID: "nl-t", Name: name, Type: "A", Line: "Dianxin", Status: "ACTIVE", Values: []string{"8.8.8.8"}},
+	}
+	want := map[string]string{"default_view": "1.1.1.1", "Dianxin": "1.0.0.1", "Liantong": "1.1.1.1"}
+	for _, record := range dnsBuildHuaweiPlan(c, items, remote, false) {
+		if record.Name == name {
+			if !sameSet(record.Desired, []string{want[record.Line]}) {
+				t.Errorf("%s chose %v, want %s", record.Line, record.Desired, want[record.Line])
+			}
+			delete(want, record.Line)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing local routes: %v", want)
+	}
+}
+
 func TestDNSHuaweiKeepsThreeDefaultsAndAdmittedCarrierRoutes(t *testing.T) {
 	items := []dnsCandidate{
 		{IP: "1.1.1.1", Country: "HK", State: "healthy", Line: "default_view", Delay: 300},

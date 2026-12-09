@@ -14,19 +14,111 @@ import (
 const (
 	nodePublishBudget  = 60 * time.Second
 	nodeRecoveryBudget = 150 * time.Second
+	nodeCheckWorkers   = 12
+	nodeIPChecks       = 3
 )
 
 var nodeCheckMu sync.Mutex
 
+type nodeCheckHistory struct {
+	at     time.Time
+	passed bool
+}
+
+func orderNodeChecks(candidates []dnsCandidate, history map[string]nodeCheckHistory, published map[string]bool, regions map[string]string, now time.Time) {
+	priorityBefore := now.Add(-5 * time.Minute)
+	sort.SliceStable(candidates, func(i, j int) bool {
+		a, b := candidates[i].IP, candidates[j].IP
+		first := published[a] && history[a].at.Before(priorityBefore)
+		second := published[b] && history[b].at.Before(priorityBefore)
+		if first != second {
+			return first
+		}
+		return history[a].at.Before(history[b].at)
+	})
+	if len(regions) == 0 {
+		return
+	}
+	// Allow a full background round to finish before a region's 15-minute proof expires.
+	renewBefore := now.Add(-10*time.Minute + nodeRecoveryBudget)
+	covered := map[string]bool{}
+	lastAttempt := map[string]time.Time{}
+	best := map[string]int{}
+	for i, item := range candidates {
+		region := regions[item.IP]
+		if region == "" {
+			continue
+		}
+		h := history[item.IP]
+		if h.at.After(lastAttempt[region]) {
+			lastAttempt[region] = h.at
+		}
+		if h.passed && h.at.After(renewBefore) {
+			covered[region] = true
+		}
+		if !h.at.Before(priorityBefore) {
+			continue
+		}
+		// Renew a working entrance first. Otherwise rotate through alternatives by age.
+		j, found := best[region]
+		if found {
+			prev := history[candidates[j].IP]
+			if h.passed != prev.passed {
+				if !h.passed {
+					continue
+				}
+			} else if h.passed || !h.at.Before(prev.at) {
+				continue
+			}
+		}
+		best[region] = i
+	}
+	var priority []int
+	for region, i := range best {
+		if !covered[region] {
+			priority = append(priority, i)
+		}
+	}
+	if len(priority) == 0 {
+		return
+	}
+	sort.Slice(priority, func(i, j int) bool {
+		a, b := priority[i], priority[j]
+		x, y := lastAttempt[regions[candidates[a].IP]], lastAttempt[regions[candidates[b].IP]]
+		if x.Equal(y) {
+			return a < b
+		}
+		return x.Before(y)
+	})
+	selected := make(map[int]bool, len(priority))
+	for _, i := range priority {
+		selected[i] = true
+	}
+	ordered := make([]dnsCandidate, 0, len(candidates))
+	next := 0
+	for i, item := range candidates {
+		if selected[i] {
+			continue
+		}
+		// Keep one slot per four-IP batch for the existing published/oldest-first queue.
+		end := min(next+nodeCheckWorkers/nodeIPChecks-1, len(priority))
+		for _, j := range priority[next:end] {
+			ordered = append(ordered, candidates[j])
+		}
+		next = end
+		ordered = append(ordered, item)
+	}
+	for _, j := range priority[next:] {
+		ordered = append(ordered, candidates[j])
+	}
+	copy(candidates, ordered)
+}
+
 func (a *app) dnsCheckNodes(ctx context.Context, candidates []dnsCandidate) error {
-	return a.dnsCheckNodesWithin(ctx, candidates, nodePublishBudget, "publish")
+	return a.dnsCheckNodesWithin(ctx, candidates, nodePublishBudget, "publish", nil)
 }
 
-func (a *app) dnsCheckNodesBackground(ctx context.Context, candidates []dnsCandidate) error {
-	return a.dnsCheckNodesWithin(ctx, candidates, nodeRecoveryBudget, "background")
-}
-
-func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate, budget time.Duration, source string) (roundErr error) {
+func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate, budget time.Duration, source string, regions map[string]string) (roundErr error) {
 	roundStart := time.Now()
 	needed, completed, unfinished := 0, 0, 0
 	skipped := false
@@ -79,9 +171,14 @@ func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate
 		return err
 	}
 	// Rotate unfinished IPs to the front so the phase deadline cannot starve later addresses.
-	checked := map[string]time.Time{}
+	checked := map[string]nodeCheckHistory{}
 	published := map[string]bool{}
-	current, err := a.db.Query(ctx, `SELECT DISTINCT published.ip FROM dns_settings,
+	current, err := a.db.Query(ctx, `WITH snapshots AS (
+ SELECT report FROM dns_settings WHERE id
+ UNION ALL
+ (SELECT report FROM dns_sync_runs WHERE report->>'mode'='sync'
+ AND jsonb_array_length(COALESCE(report->'records','[]'::jsonb))>0 ORDER BY id DESC LIMIT 1)
+ ) SELECT DISTINCT published.ip FROM snapshots,
  LATERAL jsonb_array_elements(COALESCE(report->'records','[]'::jsonb)) record,
  LATERAL jsonb_array_elements_text(COALESCE(record->'current','[]'::jsonb) || COALESCE(record->'desired','[]'::jsonb)) published(ip)`)
 	if err != nil {
@@ -101,17 +198,19 @@ func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate
 	if err != nil {
 		return err
 	}
-	history, err := a.db.Query(ctx, `SELECT host(ip),checked_at FROM node_ip_health WHERE samples_hash=$1`, samplesHash)
+	history, err := a.db.Query(ctx, `SELECT host(ip),checked_at,
+ status='passed' AND COALESCE(delay_ms>0 AND delay_ms<'Infinity'::float8,false)
+ FROM node_ip_health WHERE samples_hash=$1`, samplesHash)
 	if err != nil {
 		return err
 	}
 	for history.Next() {
 		var ip string
-		var at time.Time
-		if err = history.Scan(&ip, &at); err != nil {
+		var entry nodeCheckHistory
+		if err = history.Scan(&ip, &entry.at, &entry.passed); err != nil {
 			break
 		}
-		checked[ip] = at
+		checked[ip] = entry
 	}
 	if err == nil {
 		err = history.Err()
@@ -120,15 +219,7 @@ func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate
 	if err != nil {
 		return err
 	}
-	priorityBefore := started.Add(-5 * time.Minute)
-	sort.SliceStable(candidates, func(i, j int) bool {
-		first := published[candidates[i].IP] && checked[candidates[i].IP].Before(priorityBefore)
-		second := published[candidates[j].IP] && checked[candidates[j].IP].Before(priorityBefore)
-		if first != second {
-			return first
-		}
-		return checked[candidates[i].IP].Before(checked[candidates[j].IP])
-	})
+	orderNodeChecks(candidates, checked, published, regions, started)
 	check := func(ctx context.Context, template map[string]any, ip netip.Addr) (*certificateCheck, error) {
 		certificateCtx, stopCertificate := context.WithTimeout(ctx, 8*time.Second)
 		certificate, err := checkCertificate(certificateCtx, template, ip)
@@ -205,16 +296,27 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 	}
 	type job struct{ candidate, node int }
 	results := make([][]result, len(candidates))
+	ipSlots := make([]chan struct{}, len(candidates))
+	for index := range candidates {
+		results[index] = make([]result, len(templates))
+		ipSlots[index] = make(chan struct{}, nodeIPChecks)
+	}
 	jobs := make(chan job)
 	var workers sync.WaitGroup
-	for worker := 0; worker < 12; worker++ {
+	for worker := 0; worker < nodeCheckWorkers; worker++ {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			for j := range jobs {
+				select {
+				case ipSlots[j.candidate] <- struct{}{}:
+				case <-phase.Done():
+					continue
+				}
 				r := &results[j.candidate][j.node]
 				ip, err := netip.ParseAddr(candidates[j.candidate].IP)
 				if err != nil || !publicMetadataPrefix(netip.PrefixFrom(ip, ip.BitLen())) {
+					<-ipSlots[j.candidate]
 					continue
 				}
 				for attempt := 0; attempt < 2 && phase.Err() == nil && time.Now().Before(deadline); attempt++ {
@@ -254,19 +356,21 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 						r.delay = max(r.delay, delay)
 					}
 				}
+				<-ipSlots[j.candidate]
 			}
 		}()
 	}
 	states := make([]string, len(candidates))
-	for i := range candidates {
-		if candidates[i].Pool == "cf" || candidates[i].State == "failed" {
-			continue
-		}
-		results[i] = make([]result, len(templates))
+	for batch := 0; batch < len(candidates); batch += nodeCheckWorkers / nodeIPChecks {
 		for node := range templates {
-			select {
-			case jobs <- job{i, node}:
-			case <-phase.Done():
+			for index := batch; index < min(batch+nodeCheckWorkers/nodeIPChecks, len(candidates)); index++ {
+				if candidates[index].Pool == "cf" || candidates[index].State == "failed" {
+					continue
+				}
+				select {
+				case jobs <- job{index, node}:
+				case <-phase.Done():
+				}
 			}
 		}
 	}

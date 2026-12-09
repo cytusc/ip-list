@@ -672,10 +672,10 @@ DROP INDEX IF EXISTS latency_probe_results_probe_ip_time_idx;
 -- for the records/candidates tabs.
 UPDATE dns_sync_runs SET report=report-'records'-'candidates'
 WHERE report ?| ARRAY['records','candidates']
-AND id<>COALESCE((SELECT id FROM dns_sync_runs WHERE report->>'mode'='sync' ORDER BY id DESC LIMIT 1),-1);
+AND id<>COALESCE((SELECT id FROM dns_sync_runs WHERE report->>'mode'='sync' AND jsonb_array_length(COALESCE(report->'records','[]'::jsonb))>0 ORDER BY id DESC LIMIT 1),-1);
 UPDATE dns_sync_runs SET report=report-'candidates'
 WHERE report ? 'candidates'
-AND id=COALESCE((SELECT id FROM dns_sync_runs WHERE report->>'mode'='sync' ORDER BY id DESC LIMIT 1),-1);
+AND id=COALESCE((SELECT id FROM dns_sync_runs WHERE report->>'mode'='sync' AND jsonb_array_length(COALESCE(report->'records','[]'::jsonb))>0 ORDER BY id DESC LIMIT 1),-1);
 
 -- The available-IP list is polled every 10 s. Its candidate set used to be
 -- rebuilt from the whole connectivity table on every request (three times per

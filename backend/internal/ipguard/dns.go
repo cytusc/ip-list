@@ -343,7 +343,8 @@ func (a *app) runDNSOnce(ctx context.Context) {
 	// applied records and strip all heavy plan lists from older history rows.
 	_, _ = tx.Exec(finishCtx, `UPDATE dns_sync_runs SET report=report-'records'-'candidates'
  WHERE report ?| ARRAY['records','candidates']
- AND id<>COALESCE((SELECT id FROM dns_sync_runs WHERE report->>'mode'='sync' ORDER BY id DESC LIMIT 1),-1)`)
+ AND id<>COALESCE((SELECT id FROM dns_sync_runs WHERE report->>'mode'='sync'
+ AND jsonb_array_length(COALESCE(report->'records','[]'::jsonb))>0 ORDER BY id DESC LIMIT 1),-1)`)
 	if err = tx.Commit(finishCtx); err != nil {
 		log.Printf("保存 DNS 任务失败: %v", err)
 	}

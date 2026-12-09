@@ -104,5 +104,54 @@ func (a *app) recheckNodeHealth(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return a.dnsCheckNodesBackground(ctx, items)
+	regions, err := a.nodeRecheckRegions(ctx, items)
+	if err != nil {
+		log.Printf("读取 T1 地区复查优先级失败，继续常规复查: %v", err)
+	}
+	return a.dnsCheckNodesWithin(ctx, items, nodeRecoveryBudget, "background", regions)
+}
+
+func (a *app) nodeRecheckRegions(ctx context.Context, items []dnsCandidate) (map[string]string, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	ips := make([]string, 0, len(items))
+	for _, item := range items {
+		ips = append(ips, item.IP)
+	}
+	countries, err := a.dnsCachedCountries(ctx, ips)
+	if err != nil {
+		return nil, err
+	}
+	// Speed and T1 only determine priority. Keep the full health queue intact.
+	located := make([]dnsCandidate, 0, len(countries))
+	for _, item := range items {
+		if country := countries[item.IP]; country != "" {
+			item.Country = country
+			located = append(located, item)
+		}
+	}
+	if err := a.filterDNSSlowIPs(ctx, located); err != nil {
+		return nil, err
+	}
+	ips = ips[:0]
+	for _, item := range located {
+		if item.State == "healthy" {
+			ips = append(ips, item.IP)
+		}
+	}
+	if len(ips) == 0 {
+		return nil, nil
+	}
+	t1, err := dnsFetchT1(ctx, ips)
+	if err != nil {
+		return nil, err
+	}
+	regions := make(map[string]string, len(t1))
+	for _, ip := range ips {
+		if t1[ip] {
+			regions[ip] = dnsCountry(countries[ip])
+		}
+	}
+	return regions, nil
 }

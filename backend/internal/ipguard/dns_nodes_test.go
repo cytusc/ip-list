@@ -3,6 +3,7 @@ package ipguard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -10,6 +11,35 @@ import (
 	"testing"
 	"time"
 )
+
+func TestDNSNodeRegionalRecheckOrder(t *testing.T) {
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	var items []dnsCandidate
+	for i := 1; i <= 200; i++ {
+		items = append(items, dnsCandidate{IP: fmt.Sprintf("8.8.8.%d", i)})
+	}
+	for _, ip := range []string{"1.1.1.1", "1.0.0.1", "9.9.9.9", "4.2.2.2", "4.2.2.1"} {
+		items = append(items, dnsCandidate{IP: ip})
+	}
+	regions := map[string]string{"1.1.1.1": "HK", "1.0.0.1": "HK", "9.9.9.9": "JP", "4.2.2.2": "DE", "4.2.2.1": "DE"}
+	published := map[string]bool{"1.1.1.1": true, "4.2.2.2": true}
+	history := map[string]nodeCheckHistory{
+		"1.1.1.1": {now.Add(-14 * time.Minute), true},
+		"4.2.2.2": {now.Add(-time.Minute), false},
+	}
+	orderNodeChecks(items, history, published, regions, now)
+	first := []string{items[0].IP, items[1].IP, items[2].IP}
+	for _, want := range []string{"1.1.1.1", "9.9.9.9", "4.2.2.1"} {
+		if !slices.Contains(first, want) {
+			t.Fatalf("first batch %v does not cover %s", first, want)
+		}
+	}
+	history["9.9.9.9"] = nodeCheckHistory{now, true}
+	orderNodeChecks(items, history, published, regions, now)
+	if items[0].IP != "1.1.1.1" || items[1].IP != "4.2.2.1" || items[2].IP == "9.9.9.9" {
+		t.Fatalf("fresh region displaced due work: %v", items[:3])
+	}
+}
 
 func TestDNSNodeCertificateDoesNotConsumeProxyBudget(t *testing.T) {
 	items := []dnsCandidate{{IP: "1.1.1.1", State: "healthy"}}
@@ -26,6 +56,39 @@ func TestDNSNodeCertificateDoesNotConsumeProxyBudget(t *testing.T) {
 		}, 30*time.Second)
 	if states[0] != "passed" || completed != 1 || unfinished != 0 {
 		t.Fatalf("certificate plus proxy check was cut short: %v completed=%d unfinished=%d", states, completed, unfinished)
+	}
+}
+
+func TestDNSNodeChecksLimitPerIPConcurrency(t *testing.T) {
+	items := []dnsCandidate{{IP: "1.1.1.1"}, {IP: "8.8.8.8"}, {IP: "9.9.9.9"}, {IP: "8.8.4.4"}, {IP: "1.0.0.1"}}
+	templates := make([]map[string]any, 8)
+	var mu sync.Mutex
+	active := map[string]int{}
+	total, peak := 0, 0
+	states, completed, unfinished := dnsCheckNodesBudget(context.Background(), templates, items,
+		func(_ context.Context, _ map[string]any, ip netip.Addr) (*certificateCheck, error) {
+			mu.Lock()
+			active[ip.String()]++
+			total++
+			peak = max(peak, total)
+			if active[ip.String()] > 3 {
+				t.Errorf("same IP overloaded: %s active=%d", ip, active[ip.String()])
+			}
+			mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+			mu.Lock()
+			active[ip.String()]--
+			total--
+			mu.Unlock()
+			return &certificateCheck{Status: "passed"}, nil
+		}, time.Second)
+	if completed != len(items) || unfinished != 0 || peak < 4 {
+		t.Fatalf("lost parallelism or starved an IP: completed=%d unfinished=%d peak=%d", completed, unfinished, peak)
+	}
+	for _, state := range states {
+		if state != "passed" {
+			t.Fatal("incomplete sample checks", states)
+		}
 	}
 }
 
@@ -147,6 +210,26 @@ func TestDNSNodeChecksPrioritizeUnfinishedIPs(t *testing.T) {
 	}
 	if items[0].IP != "9.9.9.9" || items[1].IP != "8.8.8.8" || items[2].IP != "1.1.1.1" {
 		t.Fatal("completed IPs starved unfinished checks", items)
+	}
+}
+
+func TestDNSNodeChecksPrioritizePublishedIPsAfterInterruptedRun(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	if _, err := a.db.Exec(ctx, `INSERT INTO node_ip_health(ip,samples_hash,status,checked_at) VALUES
+ ('8.8.8.8','','passed',now()-interval '10 minutes');
+ INSERT INTO dns_sync_runs(started_at,report) VALUES
+ (now()-interval '5 minutes','{"mode":"sync","records":[{"current":["8.8.8.8"],"desired":["9.9.9.9"]}]}'),
+ (now(),'{"mode":"sync","interrupted":true}');
+ UPDATE dns_settings SET report='{"mode":"sync","interrupted":true}'`); err != nil {
+		t.Fatal(err)
+	}
+	items := []dnsCandidate{{IP: "1.1.1.1", State: "healthy"}, {IP: "8.8.8.8", State: "healthy"}, {IP: "9.9.9.9", State: "healthy"}}
+	if err := a.dnsCheckNodes(ctx, items); err != nil {
+		t.Fatal(err)
+	}
+	if items[0].IP != "9.9.9.9" || items[1].IP != "8.8.8.8" || items[2].IP != "1.1.1.1" {
+		t.Fatal("interrupted report starved published addresses", items)
 	}
 }
 
