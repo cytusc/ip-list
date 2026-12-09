@@ -10,6 +10,14 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
 const DEFAULT_PAGE_SIZE: i64 = 50;
+const PING_US_REGIONS: &str = include_str!("../../../internal/ipguard/latency-us-regions.json");
+const DNS_IP_TARGETS: &str = "WITH dns_filtered AS (SELECT unnest($1::text[]::inet[]) AS ip)";
+const REFRESH_PING_T1: &str = "SELECT refresh_ping_t1($1,$2,$3::text[]::inet[],$4::text::jsonb)";
+
+fn ping_tier_probe_ids() -> (String, String) {
+    let id = |key| std::env::var(key).unwrap_or_default().trim().to_ascii_lowercase();
+    (id("PING_TIER_PRIMARY_PROBE_ID"), id("PING_TIER_SECONDARY_PROBE_ID"))
+}
 
 pub(crate) fn query_value(uri: &str, name: &str) -> String {
     uri.split('&')
@@ -1633,8 +1641,9 @@ async fn agent_results(State(state): State<AppState>, headers: HeaderMap, body: 
          received AS (SELECT r.ip::inet AS ip,CASE WHEN r.success AND r.delay_ms=0 THEN 0.01 ELSE r.delay_ms END AS delay_ms,r.success,r.checked_at::timestamptz AS checked_at FROM jsonb_to_recordset($2::text::jsonb) AS r(ip text,delay_ms double precision,success boolean,checked_at text)),
          claimed AS (INSERT INTO latency_probe_batches(probe_id,batch_id) SELECT $1::text::uuid,$5::text WHERE $5<>'' ON CONFLICT DO NOTHING RETURNING 1),
          inserted AS (INSERT INTO latency_probe_results(probe_id,ip,delay_ms,success,checked_at,mode,tcp_port) SELECT $1::text::uuid,received.ip,received.delay_ms,received.success,received.checked_at,$3,$4 FROM received JOIN target_ips pool ON pool.ip=received.ip AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=received.ip)
-         WHERE $5='' OR (received.checked_at>=now()-interval '24 hours' AND EXISTS(SELECT 1 FROM claimed)) RETURNING 1),
-         seen AS (UPDATE latency_probes SET last_seen=now() WHERE id=$1::text::uuid RETURNING id) SELECT count(*) FROM inserted"
+         WHERE $5='' OR (received.checked_at>=now()-interval '24 hours' AND EXISTS(SELECT 1 FROM claimed)) RETURNING ip),
+         seen AS (UPDATE latency_probes SET last_seen=now() WHERE id=$1::text::uuid RETURNING id)
+         SELECT count(*),array_agg(host(ip)) FILTER (WHERE $6::bool) FROM inserted"
     );
     let write_started = Instant::now();
     let tx = match client.transaction().await {
@@ -1651,11 +1660,16 @@ async fn agent_results(State(state): State<AppState>, headers: HeaderMap, body: 
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "探针已停用或不存在"),
         Err(err) => return db_failure(err),
     }
-    let stored = tx.query_one(&sql, &[&id, &body_text, &mode, &(port as i32), &input.batch_id]).await;
-    let result = match stored {
-        Ok(row) => tx.commit().await.map(|()| row.get::<_, i64>(0)),
-        Err(err) => Err(err),
-    };
+    let (unicom, telecom) = ping_tier_probe_ids();
+    let track_t1 = mode == "icmp" && !unicom.is_empty() && !telecom.is_empty()
+        && unicom != telecom && (id == unicom || id == telecom);
+    let result = async {
+        let row = tx.query_one(&sql, &[&id, &body_text, &mode, &(port as i32), &input.batch_id, &track_t1]).await?;
+        if let Some(ips) = row.get::<_, Option<Vec<String>>>(1) {
+            tx.execute(REFRESH_PING_T1, &[&unicom, &telecom, &ips, &PING_US_REGIONS]).await?;
+        }
+        tx.commit().await.map(|()| row.get::<_, i64>(0))
+    }.await;
     let saved = result.as_ref().copied().unwrap_or(0);
     eprintln!(
         "probe_ingest received={} saved={} write_ok={} write_us={} total_us={}",
@@ -1781,8 +1795,7 @@ async fn available_ip_data(
     client: &tokio_postgres::Client,
     uri: &str,
 ) -> Result<(Value, i64, i64, i64, Value), Response> {
-    let primary = std::env::var("PING_TIER_PRIMARY_PROBE_ID").unwrap_or_default();
-    let secondary = std::env::var("PING_TIER_SECONDARY_PROBE_ID").unwrap_or_default();
+    let (primary, secondary) = ping_tier_probe_ids();
     available_ip_data_for_pair(client, uri, &primary, &secondary).await
 }
 
@@ -2032,8 +2045,6 @@ async fn available_ip_data_for_pair(
     }
     let mut meta: Value = serde_json::from_str(&meta_text)
         .map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "数据库暂时不可用，请稍后重试"))?;
-    let primary = primary.trim().to_ascii_lowercase();
-    let secondary = secondary.trim().to_ascii_lowercase();
     let role_sql = format!(r#"SELECT json_agg(t ORDER BY position)::text FROM (
         SELECT r.position,r.role,p.name,CASE
           WHEN r.id='' THEN 'unconfigured' WHEN $1=$2 THEN 'duplicate'
@@ -2043,11 +2054,10 @@ async fn available_ip_data_for_pair(
         FROM (VALUES (1,'primary',$1::text),(2,'secondary',$2::text)) r(position,role,id)
         LEFT JOIN latency_probes p ON p.id::text=r.id
     ) t"#);
-    let roles = json_rows(client, &role_sql, &[&primary,&secondary]).await?;
-    let ready = roles.as_array().is_some_and(|roles| roles.iter().all(|role| role["status"] == "online"));
+    let roles = json_rows(client, &role_sql, &[&primary, &secondary]).await?;
     let mut counts = json!({"t1": 0, "t2": 0, "unreachable": 0, "slow": 0, "unknown": total});
-    if ready && total > 0 {
-        let tiers = paired_ip_tiers(client, &filtered_sql, &[&search, &protocol, &region, &provider, &dns_csv], &primary, &secondary).await?;
+    if total > 0 {
+        let tiers = paired_ip_tiers(client, &filtered_sql, &[&search, &protocol, &region, &provider, &dns_csv], primary, secondary).await?;
         for &tier in tiers.values() {
             if tier != "unknown" {
                 counts[tier] = json!(counts[tier].as_i64().unwrap_or(0) + 1);
@@ -2091,36 +2101,25 @@ async fn paired_ip_routes(
     }
     let primary_param = params.len() + 1;
     let secondary_param = primary_param + 1;
-    let tier_sql = format!(r#"{targets_sql}, probes AS MATERIALIZED (
-            SELECT r.position,p.id,{PROBE_ONLINE} AS online,{PROBE_WINDOW} AS sample_window
-            FROM (VALUES (1,${primary_param}::text),(2,${secondary_param}::text)) r(position,id)
-            LEFT JOIN latency_probes p ON p.id::text=r.id AND p.mode='icmp'
-          ) SELECT host(c.ip),COALESCE(o.country,NULLIF(g.country,''),c.country),
-            COALESCE(o.region,g.location->>'region',''),COALESCE(o.city,g.location->>'city',''),p.online,
-            COALESCE(l.checked_at > now()-make_interval(secs=>p.sample_window*2),false),l.success,l.delay_ms
-          FROM dns_filtered c LEFT JOIN ip_location_overrides o ON o.ip=c.ip
-          LEFT JOIN dns_ip_locations g ON g.ip=c.ip CROSS JOIN probes p LEFT JOIN LATERAL (
-            SELECT success,delay_ms,checked_at FROM latency_probe_results
-            WHERE probe_id=p.id AND ip=c.ip AND mode='icmp' AND tcp_port=0
-              AND checked_at > now()-interval '30 days'
-            ORDER BY checked_at DESC,id DESC LIMIT 1
-          ) l ON true ORDER BY c.ip,p.position"#);
+    let rules_param = secondary_param + 1;
+    let tier_sql = format!(r#"{targets_sql}
+        SELECT host(s.ip),m.ip IS NOT NULL,s.unicom_ok,s.telecom_ok,s.unicom_green,s.telecom_green
+        FROM ping_tier_samples(${primary_param},${secondary_param},ARRAY(SELECT ip FROM dns_filtered),${rules_param}::text::jsonb) s
+        LEFT JOIN latency_probe_t1_members m ON m.ip=s.ip
+          AND m.unicom_id::text=${primary_param} AND m.telecom_id::text=${secondary_param}"#);
     let mut args = params.to_vec();
-    args.extend([&primary as &(dyn ToSql + Sync), &secondary]);
+    args.extend([&primary as &(dyn ToSql + Sync), &secondary, &PING_US_REGIONS]);
     let rows = client.query(&tier_sql, &args).await.map_err(db_failure)?;
     let mut tiers = HashMap::new();
-    for pair in rows.as_chunks::<2>().0 {
-        let ip: String = pair[0].get(0);
-        let threshold = ping_green_threshold(pair[0].get(1), pair[0].get(2), pair[0].get(3));
-        let observations = pair.each_ref().map(|row| (row.get(4), row.get(5), row.get(6), row.get(7)));
-        tiers.insert(ip, ping_dns_route(&observations, threshold));
+    for row in rows {
+        let route = ping_dns_route(row.get(1), row.get(2), row.get(3), row.get(4), row.get(5));
+        tiers.insert(row.get(0), route);
     }
     Ok(tiers)
 }
 
 async fn dns_t1_ips(client: &tokio_postgres::Client, ips: &[String], primary: &str, secondary: &str) -> Result<Vec<String>, Response> {
-    let targets = "WITH dns_filtered AS (SELECT t.ip,COALESCE(s.country,'') AS country FROM unnest($1::text[]::inet[]) t(ip) LEFT JOIN available_ip_snapshot s ON s.ip=t.ip)";
-    let tiers = paired_ip_tiers(client, targets, &[&ips], primary, secondary).await?;
+    let tiers = paired_ip_tiers(client, DNS_IP_TARGETS, &[&ips], primary, secondary).await?;
     Ok(tiers.into_iter().filter(|(_, tier)| *tier == "t1").map(|(ip, _)| ip).collect())
 }
 
@@ -2128,14 +2127,13 @@ pub(crate) async fn dns_t1(State(state): State<AppState>, headers: HeaderMap, Js
     if state.internal.is_empty() || headers.get("X-Internal-Auth").and_then(|value| value.to_str().ok()) != Some(state.internal.as_str()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let primary = std::env::var("PING_TIER_PRIMARY_PROBE_ID").unwrap_or_default();
-    let secondary = std::env::var("PING_TIER_SECONDARY_PROBE_ID").unwrap_or_default();
+    let (primary, secondary) = ping_tier_probe_ids();
     let client = match database(&state).await {
         Ok(client) => client,
         Err(response) => return response,
     };
     let ips = ips.iter().map(ToString::to_string).collect::<Vec<_>>();
-    match dns_t1_ips(&client, &ips, &primary.trim().to_ascii_lowercase(), &secondary.trim().to_ascii_lowercase()).await {
+    match dns_t1_ips(&client, &ips, &primary, &secondary).await {
         Ok(ips) => Json(ips).into_response(),
         Err(response) => response,
     }
@@ -2145,15 +2143,13 @@ pub(crate) async fn dns_routes(State(state): State<AppState>, headers: HeaderMap
     if state.internal.is_empty() || headers.get("X-Internal-Auth").and_then(|value| value.to_str().ok()) != Some(state.internal.as_str()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let primary = std::env::var("PING_TIER_PRIMARY_PROBE_ID").unwrap_or_default();
-    let secondary = std::env::var("PING_TIER_SECONDARY_PROBE_ID").unwrap_or_default();
+    let (primary, secondary) = ping_tier_probe_ids();
     let client = match database(&state).await {
         Ok(client) => client,
         Err(response) => return response,
     };
     let ips = ips.iter().map(ToString::to_string).collect::<Vec<_>>();
-    let targets = "WITH dns_filtered AS (SELECT t.ip,COALESCE(s.country,'') AS country FROM unnest($1::text[]::inet[]) t(ip) LEFT JOIN available_ip_snapshot s ON s.ip=t.ip)";
-    match paired_ip_routes(&client, targets, &[&ips], &primary.trim().to_ascii_lowercase(), &secondary.trim().to_ascii_lowercase()).await {
+    match paired_ip_routes(&client, DNS_IP_TARGETS, &[&ips], &primary, &secondary).await {
         Ok(routes) => Json(routes.into_iter().map(|(ip, (tier, line))| (ip, json!({"tier":tier,"line":line}))).collect::<HashMap<_, _>>()).into_response(),
         Err(response) => response,
     }
@@ -2188,88 +2184,59 @@ pub(crate) async fn dns_url_latency(State(state): State<AppState>, headers: Head
     if state.internal.is_empty() || headers.get("X-Internal-Auth").and_then(|value| value.to_str().ok()) != Some(state.internal.as_str()) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let primary = std::env::var("PING_TIER_PRIMARY_PROBE_ID").unwrap_or_default();
-    let secondary = std::env::var("PING_TIER_SECONDARY_PROBE_ID").unwrap_or_default();
+    let (primary, secondary) = ping_tier_probe_ids();
     let client = match database(&state).await {
         Ok(client) => client,
         Err(response) => return response,
     };
     let ips = ips.iter().map(ToString::to_string).collect::<Vec<_>>();
-    match dns_url_delays(&client, &ips, &primary.trim().to_ascii_lowercase(), &secondary.trim().to_ascii_lowercase()).await {
+    match dns_url_delays(&client, &ips, &primary, &secondary).await {
         Ok(delays) => Json(delays).into_response(),
         Err(response) => response,
     }
 }
 
-fn ping_green_threshold(country: &str, region: &str, city: &str) -> f64 {
-    match country.trim().to_ascii_uppercase().as_str() {
-        "HK" | "MO" => 50.0, "TW" => 60.0, "JP" | "KR" => 70.0, "SG" => 80.0,
-        "MY" | "TH" | "VN" | "PH" | "ID" | "KH" | "LA" | "MM" | "BN" | "TL" => 100.0,
-        "US" => {
-            #[derive(serde::Deserialize)]
-            struct RegionRule { place: String, region: String, green: f64 }
-            static RULES: std::sync::LazyLock<Vec<(regex::Regex, regex::Regex, f64)>> = std::sync::LazyLock::new(|| {
-                serde_json::from_str::<Vec<RegionRule>>(include_str!("../../../../src/lib/latency-us-regions.json"))
-                    .expect("US latency rules").into_iter().map(|rule| {
-                        (regex::RegexBuilder::new(&rule.place).unicode(false).build().expect("US place rule"),
-                         regex::Regex::new(&rule.region).expect("US region rule"), rule.green)
-                    }).collect()
-            });
-            let place = format!("{region} {city}").to_lowercase();
-            let code = region.trim().to_lowercase();
-            RULES.iter().find(|(pattern, region, _)| pattern.is_match(&place) || region.is_match(&code)).map_or(160.0, |rule| rule.2)
-        }
-        _ => 200.0,
+fn ping_dns_route(
+    member: bool,
+    unicom_ok: Option<bool>,
+    telecom_ok: Option<bool>,
+    unicom_green: bool,
+    telecom_green: bool,
+) -> (&'static str, &'static str) {
+    let reachable = unicom_ok == Some(true) || telecom_ok == Some(true);
+    if (member && reachable) || (unicom_green && telecom_green) {
+        ("t1", "default_view")
+    } else if unicom_green {
+        ("t2", "Liantong")
+    } else if telecom_green {
+        ("t2", "Dianxin")
+    } else if unicom_ok == Some(false) && telecom_ok == Some(false) {
+        ("unreachable", "")
+    } else if reachable {
+        ("slow", "")
+    } else {
+        ("unknown", "")
     }
-}
-
-fn ping_tier(probes: &[(bool, bool, Option<bool>, Option<f64>)], threshold: f64) -> &'static str {
-    if probes.len() != 2 || probes.iter().any(|(online, fresh, success, delay)| !online || !fresh || success.is_none() || (*success == Some(true) && !delay.is_some_and(|value| value.is_finite() && value >= 0.0))) {
-        return "unknown";
-    }
-    let passed = probes.iter().filter(|(_, _, success, delay)| *success == Some(true) && delay.is_some_and(|value| value <= threshold)).count();
-    match passed {
-        2 => "t1", 1 => "t2", _ if probes.iter().all(|(_, _, success, _)| *success == Some(false)) => "unreachable", _ => "slow",
-    }
-}
-
-fn ping_dns_route(probes: &[(bool, bool, Option<bool>, Option<f64>)], threshold: f64) -> (&'static str, &'static str) {
-    let tier = ping_tier(probes, threshold);
-    let line = match tier {
-        "t1" => "default_view",
-        "t2" if probes[0].2 == Some(true) && probes[0].3.is_some_and(|delay| delay <= threshold) => "Liantong",
-        "t2" => "Dianxin",
-        _ => "",
-    };
-    (tier, line)
 }
 
 #[cfg(test)]
 mod ping_tier_tests {
-    use super::{available_ip_data_for_pair, dns_t1_ips, dns_url_delays, ping_green_threshold, ping_tier, ping_dns_route, paired_ip_routes};
+    use super::{available_ip_data_for_pair, dns_t1_ips, dns_url_delays, paired_ip_routes, ping_dns_route, PING_US_REGIONS, REFRESH_PING_T1};
     use serde_json::json;
 
     #[test]
     fn grades_fresh_icmp_results() {
-        let fast = (true, true, Some(true), Some(50.0));
-        let slow = (true, true, Some(true), Some(51.0));
-        let failed = (true, true, Some(false), Some(0.0));
-        assert_eq!(ping_tier(&[fast, fast], 50.0), "t1");
-        assert_eq!(ping_tier(&[slow, fast], 50.0), "t2");
-        assert_eq!(ping_tier(&[fast, failed], 50.0), "t2");
-        assert_eq!(ping_tier(&[slow, failed], 50.0), "slow");
-        assert_eq!(ping_tier(&[failed, failed], 50.0), "unreachable");
-        assert_eq!(ping_tier(&[fast, (false, true, Some(false), None)], 50.0), "unknown");
-        assert_eq!(ping_tier(&[fast, (true, false, Some(false), None)], 50.0), "unknown");
-        assert_eq!(ping_tier(&[slow, fast], 80.0), "t1");
-        assert_eq!(ping_dns_route(&[fast, fast], 50.0), ("t1", "default_view"));
-        assert_eq!(ping_dns_route(&[fast, slow], 50.0), ("t2", "Liantong"));
-        assert_eq!(ping_dns_route(&[slow, fast], 50.0), ("t2", "Dianxin"));
-        assert_eq!(ping_dns_route(&[failed, failed], 50.0), ("unreachable", ""));
-        assert_eq!(ping_dns_route(&[fast, (false, true, Some(true), Some(1.0))], 50.0), ("unknown", ""));
-        assert_eq!(ping_green_threshold("US", "WA", ""), 160.0);
-        assert_eq!(ping_green_threshold("US", "", "芝加哥"), 180.0);
-        assert_eq!(ping_green_threshold("US", "", "Newark"), 200.0);
+        let up = Some(true);
+        let down = Some(false);
+        assert_eq!(ping_dns_route(false, up, up, true, true), ("t1", "default_view"));
+        assert_eq!(ping_dns_route(false, up, None, true, false), ("t2", "Liantong"));
+        assert_eq!(ping_dns_route(false, down, up, false, true), ("t2", "Dianxin"));
+        assert_eq!(ping_dns_route(false, up, down, false, false), ("slow", ""));
+        assert_eq!(ping_dns_route(true, up, None, false, false), ("t1", "default_view"));
+        assert_eq!(ping_dns_route(true, down, up, false, false), ("t1", "default_view"));
+        assert_eq!(ping_dns_route(true, down, down, false, false), ("unreachable", ""));
+        assert_eq!(ping_dns_route(true, down, None, false, false), ("unknown", ""));
+        assert_eq!(ping_dns_route(true, None, None, false, false), ("unknown", ""));
     }
 
     #[tokio::test]
@@ -2283,6 +2250,7 @@ mod ping_tier_tests {
             CREATE TEMP TABLE available_ip_snapshot (LIKE public.available_ip_snapshot INCLUDING DEFAULTS);
             CREATE TEMP TABLE latency_probes (LIKE public.latency_probes INCLUDING DEFAULTS);
             CREATE TEMP TABLE latency_probe_results (LIKE public.latency_probe_results INCLUDING DEFAULTS INCLUDING IDENTITY);
+            CREATE TEMP TABLE latency_probe_t1_members (LIKE public.latency_probe_t1_members INCLUDING INDEXES);
             INSERT INTO latency_probes(id,name,token_hash,last_seen,heartbeat_at) VALUES
                 ('00000000-0000-4000-8000-000000000001','Home',decode('01','hex'),now(),now()),
                 ('00000000-0000-4000-8000-000000000002','PC',decode('02','hex'),now(),now());
@@ -2296,12 +2264,13 @@ mod ping_tier_tests {
         "#).await.unwrap();
         let primary = "00000000-0000-4000-8000-000000000001";
         let secondary = "00000000-0000-4000-8000-000000000002";
+        client.execute(REFRESH_PING_T1, &[&primary, &secondary, &None::<Vec<String>>, &PING_US_REGIONS]).await.unwrap();
         let (items, total, page, _, meta) = available_ip_data_for_pair(&client, "region=HK&page=2", primary, secondary).await.unwrap();
         assert_eq!((total, page), (23, 2));
-        assert_eq!(meta["tierCounts"], json!({"t1":20,"t2":1,"unreachable":1,"slow":0,"unknown":1}));
+        assert_eq!(meta["tierCounts"], json!({"t1":20,"t2":2,"unreachable":1,"slow":0,"unknown":0}));
         assert_eq!(items[0]["probe_tier"], "t2");
         assert_eq!(items[1]["probe_tier"], "unreachable");
-        assert_eq!(items[2]["probe_tier"], "unknown");
+        assert_eq!(items[2]["probe_tier"], "t2");
         let targets = ["198.19.70.20", "198.19.70.21", "198.19.70.22", "198.19.70.23"].map(str::to_string);
         assert_eq!(dns_t1_ips(&client, &targets, primary, secondary).await.unwrap(), ["198.19.70.20"]);
         assert!(dns_t1_ips(&client, &targets, primary, primary).await.unwrap().is_empty());
@@ -2309,7 +2278,7 @@ mod ping_tier_tests {
         let routes = paired_ip_routes(&client, target_sql, &[&targets.as_slice()], primary, secondary).await.unwrap();
         assert_eq!(routes["198.19.70.20"], ("t1", "default_view"));
         assert_eq!(routes["198.19.70.21"], ("t2", "Liantong"));
-        assert_eq!(routes["198.19.70.23"], ("unknown", ""));
+        assert_eq!(routes["198.19.70.23"], ("t2", "Liantong"));
         let delays = dns_url_delays(&client, &targets, primary, secondary).await.unwrap();
         assert_eq!(delays["198.19.70.21"], json!({"telecom_ms":51.0,"unicom_ms":50.0}));
         assert!(delays.get("198.19.70.22").is_none());
@@ -2318,7 +2287,7 @@ mod ping_tier_tests {
         assert_eq!(dns_t1_ips(&client, &targets, primary, secondary).await.unwrap(), ["198.19.70.20"]);
         client.execute("INSERT INTO available_ip_snapshot(ip,country) VALUES('198.19.70.20','HK')", &[]).await.unwrap();
         client.execute("UPDATE latency_probes SET enabled=false WHERE name='PC'", &[]).await.unwrap();
-        assert!(dns_t1_ips(&client, &targets, primary, secondary).await.unwrap().is_empty());
+        assert_eq!(dns_t1_ips(&client, &targets, primary, secondary).await.unwrap(), ["198.19.70.20"]);
         let delays = dns_url_delays(&client, &targets, primary, secondary).await.unwrap();
         assert_eq!(delays["198.19.70.20"], json!({"unicom_ms":50.0}));
         client.execute("UPDATE latency_probes SET enabled=true,last_seen=now()-interval '1 day' WHERE name='PC'", &[]).await.unwrap();
@@ -2326,7 +2295,7 @@ mod ping_tier_tests {
         client.execute("UPDATE latency_probes SET enabled=false WHERE name='PC'", &[]).await.unwrap();
         let (_, _, _, _, meta) = available_ip_data_for_pair(&client, "region=HK", primary, secondary).await.unwrap();
         assert_eq!(meta["tierProbes"][1]["status"], "disabled");
-        assert_eq!(meta["tierCounts"]["unknown"], 23);
+        assert_eq!(meta["tierCounts"], json!({"t1":20,"t2":2,"unreachable":0,"slow":0,"unknown":1}));
         client.batch_execute("CREATE TEMP TABLE dns_settings(id boolean,config jsonb,requested text,next_run_at timestamptz); INSERT INTO dns_settings VALUES(true,'{}','sync',now())").await.unwrap();
         let raw = json!({"provider":"huawei","domain":"cdn.951106.xyz"}).to_string();
         client.execute(super::SAVE_DNS_CONFIG_SQL, &[&raw, &300_i64]).await.unwrap();

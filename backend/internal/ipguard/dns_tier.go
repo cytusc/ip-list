@@ -88,7 +88,7 @@ func dnsAdmitT1(ctx context.Context, candidates []dnsCandidate) error {
 		}
 		if item.State == "healthy" && !eligible[item.IP] {
 			item.State = "pending"
-			item.Reason = "缺少家里云联通和本机电信同时达标的近期 T1 结果"
+			item.Reason = "当前没有可用的 T1 结果（双线达标入选，至少一线近期 Ping 成功维持）"
 		}
 	}
 	return err

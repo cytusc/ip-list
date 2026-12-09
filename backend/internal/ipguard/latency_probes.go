@@ -29,6 +29,13 @@ const probeTargetPoolSQL = `SELECT ip FROM shared_node_ip_pool WHERE available A
 // Account for worker batches and the system-ping deadline when aging samples.
 const probeSampleWindowSQL = `(interval_seconds + CEIL((SELECT count(*) FROM (` + probeTargetPoolSQL + `) targets)::numeric / concurrency)::integer * (CEIL(timeout_ms::numeric/1000)::integer+2) + 30)`
 
+const refreshPingT1SQL = `SELECT refresh_ping_t1($1,$2,$3::text[]::inet[],$4::text::jsonb)`
+
+func pingTierProbeIDs() (string, string) {
+	return strings.ToLower(strings.TrimSpace(env("PING_TIER_PRIMARY_PROBE_ID", ""))),
+		strings.ToLower(strings.TrimSpace(env("PING_TIER_SECONDARY_PROBE_ID", "")))
+}
+
 type latencyProbe struct {
 	Region              string     `json:"region"`
 	Mode                string     `json:"mode"`
@@ -500,6 +507,9 @@ func (a *app) reportProbeResults(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var saved int64
+	var savedIPs []string
+	unicom, telecom := pingTierProbeIDs()
+	trackT1 := mode == "icmp" && unicom != "" && telecom != "" && unicom != telecom && (id == unicom || id == telecom)
 	err = tx.QueryRow(r.Context(), `WITH target_ips AS MATERIALIZED (
 SELECT ip FROM (`+probeTargetPoolSQL+`) pool
 ), received AS (
@@ -514,14 +524,20 @@ SELECT $1,p.ip,p.delay_ms,p.success,p.checked_at,$3,$4 FROM received p
 JOIN target_ips pool ON pool.ip=p.ip
 AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)
 WHERE $5='' OR (p.checked_at>=now()-interval '24 hours' AND EXISTS(SELECT 1 FROM claimed))
-RETURNING 1
+RETURNING ip
 ), seen AS (
 UPDATE latency_probes SET last_seen=now() WHERE id=$1 RETURNING id
 )
-SELECT count(*) FROM inserted`, id, string(body), input.Mode, input.TCPPort, input.BatchID).Scan(&saved)
+SELECT count(*),array_agg(host(ip)) FILTER (WHERE $6::bool) FROM inserted`, id, string(body), input.Mode, input.TCPPort, input.BatchID, trackT1).Scan(&saved, &savedIPs)
 	if err != nil {
 		dbError(w, err)
 		return
+	}
+	if len(savedIPs) > 0 {
+		if _, err = tx.Exec(r.Context(), refreshPingT1SQL, unicom, telecom, savedIPs, pingUSRegions); err != nil {
+			dbError(w, err)
+			return
+		}
 	}
 	if err = tx.Commit(r.Context()); err != nil {
 		dbError(w, err)

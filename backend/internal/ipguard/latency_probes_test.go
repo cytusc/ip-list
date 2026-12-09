@@ -3,6 +3,7 @@ package ipguard
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -385,6 +386,73 @@ func TestTCPProbeModeAndHistoryIsolation(t *testing.T) {
 	if !found {
 		t.Fatal("missing latest failure")
 	}
+}
+
+func TestProbeReportsMaintainT1Membership(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	const ip = "198.18.99.7"
+	if _, err := a.db.Exec(ctx, `INSERT INTO cf_ip_pool(ip,available,delay_ms,http_status,checked_at)
+ VALUES($1,true,20,200,now())`, ip); err != nil {
+		t.Fatal(err)
+	}
+	var ids, tokens [2]string
+	for n, key := range []string{"PING_TIER_PRIMARY_PROBE_ID", "PING_TIER_SECONDARY_PROBE_ID"} {
+		token, hash, err := newProbeToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		tokens[n] = token
+		if err = a.db.QueryRow(ctx, "INSERT INTO latency_probes(name,token_hash) VALUES($1,$2) RETURNING id::text", key, hash).Scan(&ids[n]); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(key, ids[n])
+	}
+	start := time.Now().UTC().Add(-30 * time.Second)
+	report := func(probe, second, delay int, success bool) {
+		t.Helper()
+		at := start.Add(time.Duration(second) * time.Second).Format(time.RFC3339Nano)
+		body := fmt.Sprintf(`{"results":[{"ip":%q,"delay_ms":%d,"success":%t,"checked_at":%q}]}`, ip, delay, success, at)
+		r := httptest.NewRequest(http.MethodPost, "/probe-agent/results", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+tokens[probe])
+		w := httptest.NewRecorder()
+		a.reportProbeResults(w, r)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"saved":1`) {
+			t.Fatalf("probe %d at %d: HTTP %d %s", probe, second, w.Code, w.Body.String())
+		}
+	}
+	member := func(want bool) {
+		t.Helper()
+		var got bool
+		if err := a.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM latency_probe_t1_members
+ WHERE ip=$1 AND unicom_id=$2 AND telecom_id=$3)`, ip, ids[0], ids[1]).Scan(&got); err != nil || got != want {
+			t.Fatalf("membership = %v, want %v (error %v)", got, want, err)
+		}
+	}
+
+	report(0, 1, 40, true)
+	member(false)
+	report(1, 1, 40, true)
+	member(true)
+	report(0, 2, 450, true)
+	report(1, 2, 0, false)
+	member(true)
+	if _, err := a.db.Exec(ctx, "UPDATE latency_probes SET last_seen=now()-interval '1 day'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.Exec(ctx, refreshPingT1SQL, ids[0], ids[1], []string{ip}, pingUSRegions); err != nil {
+		t.Fatal(err)
+	}
+	member(true)
+	report(0, 3, 0, false) // Other probe is offline.
+	member(true)
+	report(1, 3, 0, false)
+	report(0, 2, 40, true) // Late success must not undo the newer failure.
+	member(false)
+	report(1, 4, 40, true)
+	member(false)
+	report(0, 4, 40, true)
+	member(true)
 }
 
 func TestProbeMeasurementValidation(t *testing.T) {

@@ -756,6 +756,90 @@ CREATE TABLE IF NOT EXISTS list_counters (
  updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+-- Only admitted addresses need durable state. Raw ICMP samples expire independently.
+CREATE TABLE IF NOT EXISTS latency_probe_t1_members (
+ ip inet NOT NULL,
+ unicom_id uuid NOT NULL REFERENCES latency_probes(id) ON DELETE CASCADE,
+ telecom_id uuid NOT NULL REFERENCES latency_probes(id) ON DELETE CASCADE,
+ PRIMARY KEY (ip,unicom_id,telecom_id),
+ CHECK (unicom_id<>telecom_id)
+);
+
+CREATE OR REPLACE FUNCTION ping_tier_samples(unicom text, telecom text, targets inet[], us_rules jsonb)
+RETURNS TABLE(ip inet, unicom_ok boolean, telecom_ok boolean, unicom_green boolean, telecom_green boolean)
+LANGUAGE sql STABLE AS $$
+ WITH online AS MATERIALIZED (
+   SELECT p.id,p.id::text=unicom AS is_unicom,
+     make_interval(secs=>2*(interval_seconds+30+
+       ceil(greatest(coalesce((SELECT value FROM list_counters WHERE name='probe_targets'),0),1)::numeric/concurrency)::int
+       *(ceil(timeout_ms::numeric/1000)::int+2))) AS max_age
+   FROM latency_probes p WHERE p.id::text IN (unicom,telecom) AND unicom<>telecom
+     AND mode='icmp' AND enabled AND last_seen>now()-make_interval(secs=>
+       CASE WHEN heartbeat_at IS NOT NULL THEN 90 ELSE greatest(90,interval_seconds*3) END)
+ ), paired AS (
+   SELECT t.ip,bool_or(l.success) FILTER (WHERE p.is_unicom) AS unicom_ok,
+     bool_or(l.success) FILTER (WHERE NOT p.is_unicom) AS telecom_ok,
+     max(l.delay_ms) FILTER (WHERE p.is_unicom AND l.success) AS unicom_ms,
+     max(l.delay_ms) FILTER (WHERE NOT p.is_unicom AND l.success) AS telecom_ms
+   FROM (SELECT DISTINCT unnest(targets) AS ip) t LEFT JOIN online p ON true
+   LEFT JOIN LATERAL (
+     SELECT r.success,r.delay_ms FROM latency_probe_results r
+     WHERE r.probe_id=p.id AND r.ip=t.ip AND r.mode='icmp' AND r.tcp_port=0
+       AND r.checked_at>now()-p.max_age AND r.checked_at<=now()+interval '2 minutes'
+     ORDER BY r.checked_at DESC,r.id DESC LIMIT 1
+   ) l ON true GROUP BY t.ip
+ ), located AS (
+   SELECT a.*,upper(trim(coalesce(o.country,nullif(g.country,''),s.country,''))) AS country,
+     lower(coalesce(o.region,g.location->>'region','')) AS region,
+     lower(coalesce(o.city,g.location->>'city','')) AS city
+   FROM paired a LEFT JOIN ip_location_overrides o ON o.ip=a.ip
+   LEFT JOIN dns_ip_locations g ON g.ip=a.ip LEFT JOIN available_ip_snapshot s ON s.ip=a.ip
+ ), limits AS (
+   SELECT l.*, CASE
+     WHEN country IN ('HK','MO') THEN 50 WHEN country='TW' THEN 60
+     WHEN country IN ('JP','KR') THEN 70 WHEN country='SG' THEN 80
+     WHEN country IN ('MY','TH','VN','PH','ID','KH','LA','MM','BN','TL') THEN 100
+     WHEN country='US' THEN coalesce((SELECT (rule->>'green')::int
+       FROM jsonb_array_elements(us_rules) WITH ORDINALITY rules(rule,position)
+       WHERE (region||' '||city) ~ replace(rule->>'place',$re$\b$re$,$re$\y$re$)
+         OR trim(region) ~ (rule->>'region') ORDER BY position LIMIT 1),160)
+     ELSE 200 END AS green
+   FROM located l
+ )
+ SELECT l.ip,l.unicom_ok,l.telecom_ok,coalesce(l.unicom_ms<=green,false),coalesce(l.telecom_ms<=green,false)
+ FROM limits l
+$$;
+
+CREATE OR REPLACE FUNCTION refresh_ping_t1(unicom text, telecom text, targets inet[], us_rules jsonb)
+RETURNS void LANGUAGE plpgsql VOLATILE AS $$
+DECLARE
+ u uuid;
+ d uuid;
+BEGIN
+ IF unicom='' OR telecom='' OR unicom=telecom OR cardinality(targets)=0 THEN RETURN; END IF;
+ SELECT id INTO u FROM latency_probes WHERE id::text=unicom AND mode='icmp';
+ SELECT id INTO d FROM latency_probes WHERE id::text=telecom AND mode='icmp';
+ IF u IS NULL OR d IS NULL THEN RETURN; END IF;
+ -- Serialize the two reporters. The following statement sees the preceding commit
+ -- under READ COMMITTED and always selects by measurement time, including replays.
+ PERFORM pg_advisory_xact_lock(hashtext('ping_t1_members'),hashtext(unicom||telecom));
+ IF targets IS NULL THEN
+   -- Seed existing addresses when migrating a configured installation.
+   SELECT ARRAY(SELECT DISTINCT r.ip FROM latency_probe_results r
+     WHERE r.probe_id IN (u,d) AND r.mode='icmp' AND r.tcp_port=0
+       AND r.checked_at>now()-interval '24 hours') INTO targets;
+ END IF;
+ WITH samples AS MATERIALIZED (SELECT * FROM ping_tier_samples(unicom,telecom,targets,us_rules)),
+ removed AS (
+   DELETE FROM latency_probe_t1_members m USING samples s
+   WHERE m.ip=s.ip AND m.unicom_id=u AND m.telecom_id=d AND NOT s.unicom_ok AND NOT s.telecom_ok
+ )
+ INSERT INTO latency_probe_t1_members(ip,unicom_id,telecom_id)
+ SELECT ip,u,d FROM samples WHERE unicom_green AND telecom_green
+ ON CONFLICT DO NOTHING;
+END
+$$;
+
 INSERT INTO list_counters(name,value,updated_at)
 SELECT 'certificate_issues',count(*),now() FROM node_ip_pool WHERE certificate->>'status'='invalid'
 ON CONFLICT(name) DO NOTHING;

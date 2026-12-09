@@ -257,7 +257,7 @@ export function AvailableIPList({
         <p className="text-sm text-muted-foreground">
           {data.tierCounts ? `当前筛选：T1 ${data.tierCounts.t1} · T2 ${data.tierCounts.t2} · 双端无响应 ${data.tierCounts.unreachable} · 超标 ${data.tierCounts.slow} · 未知 ${data.tierCounts.unknown}` : "暂未获取双探针分级。"}
         </p>
-        <p className="text-xs text-muted-foreground">两端绿色为 T1，一端绿色为 T2；离线或过期为未知。双端 Ping 无响应不等于网站不可访问；分级不影响 DNS。</p>
+        <p className="text-xs text-muted-foreground">联通和电信的近期延迟均达标时进入 T1。入选后任一线路 Ping 成功即可维持，两条线路都明确失败才退出。缺测且没有近期成功时显示未知，保留已有资格。其余 IP 仅在延迟达标的运营商线路进入 T2。</p>
       </div>
       <div className="overflow-hidden rounded-xl border bg-white">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b p-4 sm:p-5">

@@ -33,6 +33,9 @@ import (
 //go:embed schema.sql
 var schema string
 
+//go:embed latency-us-regions.json
+var pingUSRegions string
+
 const cookieName = "ipfilter_session"
 const sessionTTL = 24 * time.Hour
 
@@ -98,6 +101,12 @@ func initDB(ctx context.Context, db *pgxpool.Pool) error {
 	defer func() { _ = tx.Rollback(ctx) }()
 	if _, err = tx.Exec(ctx, schema); err != nil {
 		return err
+	}
+	unicom, telecom := pingTierProbeIDs()
+	if unicom != "" && telecom != "" && unicom != telecom {
+		if _, err = tx.Exec(ctx, refreshPingT1SQL, unicom, telecom, nil, pingUSRegions); err != nil {
+			return err
+		}
 	}
 	result, err := tx.Exec(ctx, "INSERT INTO users (username,password_hash) VALUES ($1,$2) ON CONFLICT (username) DO NOTHING", username, string(hash))
 	if err != nil {
