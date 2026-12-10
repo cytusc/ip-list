@@ -91,6 +91,22 @@ class CapacityTests(unittest.TestCase):
                 with guard.verified_connection(True): pass
             self.assertNotIn("private",str(popen.call_args.args))
 
+    def test_metadata_uses_the_postgresql_host_not_its_cidr_text(self):
+        # inet::text is an address *with* /32 or /128; HOST(inet) returns just the host or NULL on Unix.
+        for reported in ("127.0.0.1", "::1", None):
+            with self.subTest(reported=reported), patch.object(guard, "query") as query, patch.object(guard, "locate") as locate:
+                import json
+                def pg17(sql, env, prefix, conn):
+                    self.assertIn("host(inet_server_addr())", sql)
+                    self.assertNotIn("inet_server_addr()::text", sql)
+                    return json.dumps({"ip": reported})
+                query.side_effect = pg17
+                guard.metadata({}, [], [], None)
+                locate.assert_called_once_with({"ip": reported})
+        for remote in ("192.0.2.1", "2001:db8::1"):
+            with self.assertRaisesRegex(guard.Refused, "nonlocal"):
+                guard.locate({"ip": remote})
+
     def test_local_cluster_proof_and_actual_relation_dirs(self):
         with tempfile.TemporaryDirectory() as temp:
             d=Path(temp).resolve(); pg=d/"data"; proc=d/"proc"; spaces=d/"tablespace"

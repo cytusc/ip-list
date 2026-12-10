@@ -305,7 +305,7 @@ def metadata(env, prefix, conn, table):
     # Include all configured tablespaces as a conservative bound for temp files and new indexes.
     sql = f"""SELECT json_build_object(
       'name',current_database(),'data',current_setting('data_directory'),'port',current_setting('port'),
-      'started',floor(extract(epoch from pg_postmaster_start_time()))::bigint,'ip',inet_server_addr()::text,
+      'started',floor(extract(epoch from pg_postmaster_start_time()))::bigint,'ip',host(inet_server_addr()),
       'oid',(SELECT oid::text FROM pg_database WHERE datname=current_database()),
       'db_bytes',pg_database_size(current_database()),'rel_bytes',greatest({sizes}),
       'history_bytes',COALESCE((SELECT sum(pg_total_relation_size(to_regclass(n))) FROM

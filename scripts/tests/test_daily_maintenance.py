@@ -1,6 +1,7 @@
 """Exercise retention and conditional disk reclamation against PostgreSQL."""
 import os
 from pathlib import Path
+from ipaddress import ip_interface
 import subprocess
 import tempfile
 import unittest
@@ -29,16 +30,25 @@ def postgres_environment(url):
 class DailyMaintenanceTests(unittest.TestCase):
     def test_history_cleanup_preserves_current_data_and_reclaims_bloat(self):
         env = postgres_environment(os.environ['TEST_DATABASE_URL'])
+        self.assertIn(env.get("PGHOST"), ("localhost", "127.0.0.1", "::1"), "refusing a nonlocal maintenance fixture")
+        self.assertTrue(env["PGDATABASE"].endswith("_test"), "requires an isolated test database")
         database = f'maintenance_{os.getpid()}_test'
         subprocess.run(['createdb', database], env=env, check=True)
         self.addCleanup(subprocess.run, ['dropdb', database], env=env, check=True)
         env['PGDATABASE'] = database
 
         def sql(query):
-            return subprocess.run(['psql', '-XqAt', '-v', 'ON_ERROR_STOP=1'],
-                                  input=query, env=env, text=True, capture_output=True,
-                                  check=True).stdout.strip()
+            result = subprocess.run(['psql', '-XwqAt', '-v', 'ON_ERROR_STOP=1'],
+                                    input=query, env=env, text=True, capture_output=True)
+            # Only fixed fixture SQL goes through this helper; never print its DSN or environment.
+            self.assertEqual(result.returncode, 0, "fixture psql failed: " + result.stderr[-2000:])
+            return result.stdout.strip()
 
+        # Exercise the exact TCP return format in the same PG cluster where maintenance will run.
+        display, host = sql("SELECT inet_server_addr()::text, host(inet_server_addr());").split("|")
+        self.assertIn(host, ("127.0.0.1", "::1"))
+        self.assertEqual(str(ip_interface(display).ip), host)
+        print(f"PG fixture TCP peer: raw={display}, host={host}", flush=True)
         sql("""
 CREATE TABLE node_scan_rounds(id int,started_at timestamptz,status text,updated_at timestamptz);
 INSERT INTO node_scan_rounds VALUES
