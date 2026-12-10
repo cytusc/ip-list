@@ -54,18 +54,20 @@ func dnsHistoryReport(r dnsReport) dnsReport {
 	return h
 }
 
-// A service restart (context canceled) and the per-run deadline are expected
-// interruptions, not DNS or node failures. Keep them out of report.error so
-// the page does not raise a false failure; the next run re-checks the cloud.
-func dnsInterruption(err error) (string, bool) {
-	switch {
-	case errors.Is(err, context.Canceled):
+func dnsInterruption(runErr, err error) (string, bool) {
+	switch runErr {
+	case context.Canceled:
 		return "任务因服务重启或停机而中断，本轮未完成；已完成的云端写入保持不变，重启后立即重新核对", true
-	case errors.Is(err, context.DeadlineExceeded):
-		return "任务超过单轮 1 分钟时限而暂停，本轮未完成；已完成的云端写入保持不变，下轮重新核对", true
-	default:
-		return "", false
+	case context.DeadlineExceeded:
+		return "本轮 DNS 同步达到执行时限，下轮重新核对", true
 	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Sprintf("DNS 同步子请求超时，下轮重新核对：%v", err), true
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Sprintf("DNS 同步子请求取消，下轮重新核对：%v", err), true
+	}
+	return "", false
 }
 
 func (a *app) loadDNSConfig(ctx context.Context) (dnsConfig, error) {
@@ -308,7 +310,7 @@ func (a *app) runDNSOnce(ctx context.Context) {
 	}
 	retry := c.Interval
 	if err != nil {
-		message, interrupted := dnsInterruption(err)
+		message, interrupted := dnsInterruption(runCtx.Err(), err)
 		if interrupted {
 			report.Interrupted = true
 			report.Warning = message

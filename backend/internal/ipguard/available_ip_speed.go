@@ -224,15 +224,20 @@ func (a *app) maintainAvailableIPSpeedTests(ctx context.Context) {
 }
 
 func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
+	primary, secondary := pingTierProbeIDs()
+	// Give each region's oldest due T1 a turn before filling the batch from the ordinary queue.
 	rows, err := a.db.Query(ctx, `SELECT host(s.ip),s.country FROM available_ip_snapshot s
  LEFT JOIN available_ip_speed_tests t ON t.ip=s.ip
+ LEFT JOIN latency_probe_t1_members m ON m.ip=s.ip AND m.unicom_id::text=$2 AND m.telecom_id::text=$3
  WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
  AND (t.ip IS NULL OR t.checked_at <= now()-CASE
    WHEN NOT t.success THEN interval '5 minutes'
    WHEN t.speed_mib_s < CASE WHEN upper(s.country)='SG' THEN 3 ELSE 5 END THEN interval '15 minutes'
    ELSE interval '4 hours' END)
- ORDER BY (t.ip IS NULL) DESC,t.checked_at NULLS FIRST,host(s.ip)
- LIMIT $1`, availableIPSpeedTestRoundLimit)
+ ORDER BY (m.ip IS NOT NULL AND trim(s.country)<>'' AND row_number() OVER (
+   PARTITION BY upper(trim(s.country)),m.ip IS NOT NULL ORDER BY t.checked_at NULLS FIRST,host(s.ip))=1) DESC,
+   t.checked_at NULLS FIRST,host(s.ip)
+ LIMIT $1`, availableIPSpeedTestRoundLimit, primary, secondary)
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("读取可用 IP 测速列表失败: %v", err)

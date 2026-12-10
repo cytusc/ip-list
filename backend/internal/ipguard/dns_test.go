@@ -50,17 +50,20 @@ func TestDNSCandidateProvider(t *testing.T) {
 func TestDNSInterruption(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
+		runErr  error
 		err     error
 		want    bool
 		contain string
 	}{
-		{"service stop", fmt.Errorf("DNS 发布前节点复查失败: %w", context.Canceled), true, "服务重启"},
-		{"run deadline", context.DeadlineExceeded, true, "1 分钟"},
-		{"real failure", errors.New("查询华为云解析失败"), false, ""},
-		{"validation failure", errors.New("请输入有效的托管域名"), false, ""},
+		{"service stop", context.Canceled, fmt.Errorf("DNS 发布前节点复查失败: %w", context.Canceled), true, "服务重启"},
+		{"run deadline", context.DeadlineExceeded, context.DeadlineExceeded, true, "本轮 DNS 同步达到执行时限"},
+		{"provider timeout", nil, fmt.Errorf("查询华为云解析失败: %w", context.DeadlineExceeded), true, "子请求超时，下轮重新核对：查询华为云解析失败"},
+		{"child canceled", nil, context.Canceled, true, "子请求取消"},
+		{"real failure", nil, errors.New("查询华为云解析失败"), false, ""},
+		{"validation failure", nil, errors.New("请输入有效的托管域名"), false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			message, interrupted := dnsInterruption(tc.err)
+			message, interrupted := dnsInterruption(tc.runErr, tc.err)
 			if interrupted != tc.want || !strings.Contains(message, tc.contain) {
 				t.Fatalf("message=%q interrupted=%v", message, interrupted)
 			}

@@ -56,6 +56,42 @@ func TestDNSSpeedVisibleWhileAnotherMeasurementIsBlocked(t *testing.T) {
 	}
 }
 
+func TestDNSSpeedQueueReservesOneDueT1PerRegion(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	for _, key := range []string{"PING_TIER_PRIMARY_PROBE_ID", "PING_TIER_SECONDARY_PROBE_ID"} {
+		var id string
+		err := a.db.QueryRow(ctx, `INSERT INTO latency_probes(name,token_hash)
+ VALUES ($1::text,convert_to($1::text,'UTF8')) RETURNING id::text`, key).Scan(&id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(key, id)
+	}
+	_, err := a.db.Exec(ctx, `INSERT INTO available_ip_snapshot(ip,country)
+ SELECT '192.0.2.0'::inet + i,'HK' FROM generate_series(1,200) i;
+ INSERT INTO available_ip_snapshot(ip,country) VALUES ('198.51.100.1','SG'),('198.51.100.2','SG');
+ INSERT INTO available_ip_speed_tests(ip,checked_at,success) VALUES
+ ('198.51.100.1',now()-interval '30 minutes',false),('198.51.100.2',now()-interval '10 minutes',false);
+ INSERT INTO latency_probe_t1_members(ip,unicom_id,telecom_id)
+ SELECT s.ip,u.id,d.id FROM available_ip_snapshot s,latency_probes u,latency_probes d
+ WHERE s.country='SG' AND u.name='PING_TIER_PRIMARY_PROBE_ID' AND d.name='PING_TIER_SECONDARY_PROBE_ID'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Without a speed-test template the worker timestamps the selected batch without network I/O.
+	a.runAvailableIPSpeedTests(ctx)
+	var selected, singapore int
+	var oldestSelected bool
+	err = a.db.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE s.country='SG'),
+ coalesce(bool_or(t.ip='198.51.100.1'),false)
+ FROM available_ip_speed_tests t JOIN available_ip_snapshot s USING(ip)
+ WHERE t.checked_at>now()-interval '1 minute'`).Scan(&selected, &singapore, &oldestSelected)
+	if err != nil || selected != availableIPSpeedTestRoundLimit || singapore != 1 || !oldestSelected {
+		t.Fatalf("selected=%d singapore=%d oldest selected=%t err=%v", selected, singapore, oldestSelected, err)
+	}
+}
+
 func TestAvailableIPSpeedSurvivesOutageAndRetries(t *testing.T) {
 	a := paginationApp(t)
 	ctx := context.Background()
