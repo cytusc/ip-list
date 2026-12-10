@@ -9,6 +9,8 @@ use std::collections::{BTreeSet, HashMap};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
+mod node_links;
+
 const DEFAULT_PAGE_SIZE: i64 = 50;
 const PING_US_REGIONS: &str = include_str!("../../../internal/ipguard/latency-us-regions.json");
 const DNS_IP_TARGETS: &str = "WITH dns_filtered AS (SELECT unnest($1::text[]::inet[]) AS ip)";
@@ -3394,29 +3396,10 @@ async fn available_ip_links(
         let node_id: String = row.get(0);
         let name: String = row.get(1);
         let share: String = row.get(2);
-        let Ok(mut parsed) = url::Url::parse(&share) else {
+        let Some((protocol, uri)) = node_links::export(&share, &name, ip) else {
             continue;
         };
-        let protocol = {
-            let transport = parsed
-                .query_pairs()
-                .find(|(key, _)| key == "type")
-                .map(|(_, value)| value.to_string())
-                .unwrap_or_else(|| "tcp".into());
-            format!("{}/{}", parsed.scheme(), transport)
-        };
-        if parsed.set_host(Some(&ip.to_string())).is_err() {
-            continue;
-        }
-        let port = parsed.port().unwrap_or(match parsed.scheme() {
-            "https" => 443,
-            _ => 80,
-        });
-        if parsed.set_port(Some(port)).is_err() {
-            continue;
-        }
-        parsed.set_fragment(Some(&format!("{name} · {ip}")));
-        links.push(json!({"node_id": node_id, "node_name": name, "protocol": protocol, "uri": parsed.to_string()}));
+        links.push(json!({"node_id": node_id, "node_name": name, "protocol": protocol, "uri": uri}));
     }
     if links.is_empty() {
         return error(StatusCode::CONFLICT, "该 IP 已无可用节点，请刷新列表或重新检测");
