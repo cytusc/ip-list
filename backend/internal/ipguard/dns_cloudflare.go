@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,12 +35,13 @@ type cloudflareZone struct {
 }
 
 type cloudflareDNSRecord struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Type    string `json:"type"`
-	Content string `json:"content"`
-	TTL     int32  `json:"ttl"`
-	Proxied bool   `json:"proxied"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+	Content    string `json:"content"`
+	TTL        int32  `json:"ttl"`
+	Proxied    bool   `json:"proxied"`
+	ModifiedOn string `json:"modified_on"`
 }
 
 func cloudflareCredentialsReady() bool {
@@ -65,9 +68,16 @@ func newCloudflareDNS() (dnsProvider, error) {
 }
 
 type cloudflareEnvelope struct {
-	Success bool            `json:"success"`
-	Errors  []cloudflareErr `json:"errors"`
-	Result  json.RawMessage `json:"result"`
+	Success    bool                  `json:"success"`
+	Errors     []cloudflareErr       `json:"errors"`
+	Result     json.RawMessage       `json:"result"`
+	ResultInfo *cloudflarePagination `json:"result_info"`
+}
+
+type cloudflarePagination struct {
+	Page       int  `json:"page"`
+	TotalPages int  `json:"total_pages"`
+	TotalCount *int `json:"total_count"`
 }
 
 type cloudflareErr struct {
@@ -75,7 +85,7 @@ type cloudflareErr struct {
 	Message string `json:"message"`
 }
 
-func (c *cloudflareDNS) do(ctx context.Context, method, path string, body any, out any) error {
+func (c *cloudflareDNS) do(ctx context.Context, method, path string, body any, out any, pageInfo ...*cloudflarePagination) error {
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -127,6 +137,9 @@ func (c *cloudflareDNS) do(ctx context.Context, method, path string, body any, o
 			return fmt.Errorf("Cloudflare 响应解析失败：%w", err)
 		}
 	}
+	if len(pageInfo) > 0 && envelope.ResultInfo != nil {
+		*pageInfo[0] = *envelope.ResultInfo
+	}
 	return nil
 }
 
@@ -172,18 +185,33 @@ func (c *cloudflareDNS) Zone(ctx context.Context, domain string) (string, error)
 	return "", fmt.Errorf("Cloudflare 账号下未找到公网托管域名 %s", domain)
 }
 
-func (c *cloudflareDNS) listRecords(ctx context.Context, zone string) ([]cloudflareDNSRecord, error) {
+func (c *cloudflareDNS) listRecords(ctx context.Context, zone string, exactName ...string) ([]cloudflareDNSRecord, error) {
 	all := []cloudflareDNSRecord{}
 	for page := 1; page <= 100; page++ {
 		q := url.Values{}
 		q.Set("per_page", "100")
 		q.Set("page", strconv.Itoa(page))
+		if len(exactName) > 0 {
+			q.Set("name", exactName[0]) // include other types: a concurrent CNAME/NS is a blocker
+		}
 		var items []cloudflareDNSRecord
-		if err := c.do(ctx, http.MethodGet, "/zones/"+url.PathEscape(zone)+"/dns_records?"+q.Encode(), nil, &items); err != nil {
+		var info cloudflarePagination
+		if err := c.do(ctx, http.MethodGet, "/zones/"+url.PathEscape(zone)+"/dns_records?"+q.Encode(), nil, &items, &info); err != nil {
 			return nil, fmt.Errorf("查询 Cloudflare 解析失败：%w", err)
 		}
+		if items == nil || (info.Page != 0 && info.Page != page) || info.TotalPages > 100 ||
+			(info.TotalPages != 0 && (page > info.TotalPages || (page < info.TotalPages && len(items) == 0))) {
+			return nil, fmt.Errorf("Cloudflare 记录列表不完整")
+		}
 		all = append(all, items...)
-		if len(items) < 100 {
+		final := len(items) < 100
+		if info.TotalPages > 0 {
+			final = page == info.TotalPages
+		}
+		if final {
+			if info.TotalCount != nil && *info.TotalCount != len(all) {
+				return nil, fmt.Errorf("Cloudflare 回读记录总数不符")
+			}
 			return all, nil
 		}
 	}
@@ -232,19 +260,75 @@ func (c *cloudflareDNS) Records(ctx context.Context, zone string) ([]dnsRemoteRe
 }
 
 func (c *cloudflareDNS) deleteRecord(ctx context.Context, zone, id string) error {
-	return c.do(ctx, http.MethodDelete, "/zones/"+url.PathEscape(zone)+"/dns_records/"+url.PathEscape(id), nil, nil)
+	var deleted struct {
+		ID string `json:"id"`
+	}
+	if err := c.do(ctx, http.MethodDelete, "/zones/"+url.PathEscape(zone)+"/dns_records/"+url.PathEscape(id), nil, &deleted); err != nil {
+		return err
+	}
+	if deleted.ID != id {
+		return fmt.Errorf("Cloudflare 删除记录 ID 未确认")
+	}
+	return nil
 }
 
-func (c *cloudflareDNS) deleteName(ctx context.Context, zone, name, kind string) error {
-	items, err := c.listRecords(ctx, zone)
+// DNS sync never retires the last known answer to make room for a replacement.
+// Scope comparisons are per zone, exact FQDN and address family. A record ID
+// from an earlier read alone is not sufficient evidence for a deletion.
+func cfName(name string) string { return strings.ToLower(strings.TrimSuffix(name, ".")) }
+
+func cfAddress(kind, value string) (string, error) {
+	ip, err := netip.ParseAddr(value)
+	if err != nil || ip.Zone() != "" || ip.Is4In6() || !(kind == "A" && ip.Is4() || kind == "AAAA" && ip.Is6()) {
+		return "", fmt.Errorf("Cloudflare %s 记录地址无效", kind)
+	}
+	return ip.String(), nil
+}
+
+func (c *cloudflareDNS) scope(ctx context.Context, zone, name, kind string) (map[string]cloudflareDNSRecord, error) {
+	items, err := c.listRecords(ctx, zone, name)
+	if err != nil {
+		return nil, err
+	}
+	records := map[string]cloudflareDNSRecord{}
+	for _, item := range items {
+		item.Name, item.Type = cfName(item.Name), strings.ToUpper(item.Type)
+		if item.Name != name {
+			continue
+		}
+		if item.Type == "CNAME" || item.Type == "NS" {
+			return nil, fmt.Errorf("Cloudflare 同名 %s 记录冲突，请重新核对", item.Type)
+		}
+		if item.Type != kind {
+			continue
+		}
+		if item.ID == "" || records[item.ID].ID != "" {
+			return nil, fmt.Errorf("Cloudflare 记录 ID 缺失或重复")
+		}
+		item.Content, err = cfAddress(kind, item.Content)
+		if err != nil {
+			return nil, err
+		}
+		records[item.ID] = item
+	}
+	return records, nil
+}
+
+// A provider's successful write response does not guarantee a complete new answer set.
+// Verify all desired records AND the identities/versions of every remaining removal candidate.
+func (c *cloudflareDNS) verifyScope(ctx context.Context, zone, name, kind string, expected map[string]cloudflareDNSRecord) error {
+	actual, err := c.scope(ctx, zone, name, kind)
 	if err != nil {
 		return err
 	}
-	for _, item := range items {
-		if strings.EqualFold(strings.TrimSuffix(item.Name, "."), name) && strings.EqualFold(item.Type, kind) {
-			if err := c.deleteRecord(ctx, zone, item.ID); err != nil {
-				return err
-			}
+	if len(actual) != len(expected) {
+		return fmt.Errorf("Cloudflare 回读记录数已变化，请重新核对")
+	}
+	for id, want := range expected {
+		got, ok := actual[id]
+		if !ok || got.Name != want.Name || got.Type != want.Type || got.Content != want.Content ||
+			got.TTL != want.TTL || got.Proxied != want.Proxied || (want.ModifiedOn != "" && got.ModifiedOn != want.ModifiedOn) {
+			return fmt.Errorf("Cloudflare 回读未确认新旧记录，停止清理，请重新核对")
 		}
 	}
 	return nil
@@ -254,59 +338,114 @@ func (c *cloudflareDNS) Apply(ctx context.Context, zone string, r dnsPlanRecord,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if r.Action == "delete" {
-		return c.deleteName(ctx, zone, r.Name, r.Type)
+	name, kind := cfName(r.Name), r.Type
+	if (r.Action != "create" && r.Action != "update") || (kind != "A" && kind != "AAAA") ||
+		name == "" || zone == "" || (r.Line != "" && r.Line != "default_view") || len(r.Desired) == 0 {
+		return fmt.Errorf("Cloudflare 只允许为默认线路更新非空的 A/AAAA 记录集；不清空旧解析")
 	}
-	if r.Type != "A" && r.Type != "AAAA" {
-		return fmt.Errorf("Cloudflare 仅支持同步 A/AAAA 记录")
+	desired := map[string]bool{}
+	for _, v := range r.Desired {
+		addr, err := cfAddress(kind, v)
+		if err != nil {
+			return err
+		}
+		desired[addr] = true
 	}
-	items, err := c.listRecords(ctx, zone)
+	expected, err := c.scope(ctx, zone, name, kind)
 	if err != nil {
 		return err
 	}
-	existing := map[string][]cloudflareDNSRecord{}
-	for _, item := range items {
-		if strings.EqualFold(strings.TrimSuffix(item.Name, "."), r.Name) && strings.EqualFold(item.Type, r.Type) {
-			existing[item.Content] = append(existing[item.Content], item)
-		}
+	byContent := map[string][]string{}
+	current := make([]string, 0, len(expected))
+	for id, record := range expected {
+		byContent[record.Content] = append(byContent[record.Content], id)
+		current = append(current, record.Content)
 	}
-	desired := map[string]bool{}
-	for _, value := range r.Desired {
-		desired[value] = true
-	}
-	for content, records := range existing {
-		if !desired[content] {
-			for _, record := range records {
-				if err := c.deleteRecord(ctx, zone, record.ID); err != nil {
-					return err
-				}
-			}
-			continue
+	planned := make([]string, 0, len(r.Current))
+	for _, v := range r.Current {
+		addr, err := cfAddress(kind, v)
+		if err != nil {
+			return err
 		}
-		for _, extra := range records[1:] {
-			if err := c.deleteRecord(ctx, zone, extra.ID); err != nil {
+		planned = append(planned, addr)
+	}
+	sort.Strings(current)
+	sort.Strings(planned)
+	if !slices.Equal(current, planned) || (r.Action == "create" && len(current) != 0) {
+		return fmt.Errorf("Cloudflare 当前记录与计划不符，请重新预览")
+	}
+	path := "/zones/" + url.PathEscape(zone) + "/dns_records"
+	// Duplicate desired IPs are sent only once. Prefer an existing record already
+	// carrying the requested settings; keep the choice stable across retries.
+	var keys, retire, adjust []string
+	for addr := range desired {
+		keys = append(keys, addr)
+	}
+	sort.Strings(keys)
+	for _, addr := range keys {
+		ids := byContent[addr]
+		if len(ids) == 0 {
+			body := map[string]any{"type": kind, "name": name, "content": addr, "ttl": ttl, "proxied": false}
+			var created cloudflareDNSRecord
+			if err := c.do(ctx, http.MethodPost, path, body, &created); err != nil {
 				return err
 			}
-		}
-		keep := records[0]
-		if keep.TTL == ttl && !keep.Proxied {
+			if created.ID == "" || expected[created.ID].ID != "" {
+				return fmt.Errorf("Cloudflare 新增记录 ID 未确认")
+			}
+			expected[created.ID] = cloudflareDNSRecord{ID: created.ID, Name: name, Type: kind, Content: addr, TTL: ttl, ModifiedOn: created.ModifiedOn}
 			continue
 		}
-		if err := c.do(ctx, http.MethodPut, "/zones/"+url.PathEscape(zone)+"/dns_records/"+url.PathEscape(keep.ID), map[string]any{
-			"type": r.Type, "name": r.Name, "content": content, "ttl": ttl, "proxied": false,
-		}, nil); err != nil {
-			return err
+		sort.Strings(ids)
+		keeper := ids[0]
+		for _, id := range ids {
+			if rec := expected[id]; rec.TTL == ttl && !rec.Proxied {
+				keeper = id
+				break
+			}
+		}
+		for _, id := range ids {
+			if id != keeper {
+				retire = append(retire, id)
+			}
+		}
+		if rec := expected[keeper]; rec.TTL != ttl || rec.Proxied {
+			adjust = append(adjust, keeper)
 		}
 	}
-	for _, value := range r.Desired {
-		if len(existing[value]) > 0 {
-			continue
-		}
-		if err := c.do(ctx, http.MethodPost, "/zones/"+url.PathEscape(zone)+"/dns_records", map[string]any{
-			"type": r.Type, "name": r.Name, "content": value, "ttl": ttl, "proxied": false,
-		}, nil); err != nil {
-			return err
+	for value, ids := range byContent {
+		if !desired[value] {
+			retire = append(retire, ids...)
 		}
 	}
-	return nil
+	sort.Strings(retire)
+	for _, id := range adjust {
+		if err := c.verifyScope(ctx, zone, name, kind, expected); err != nil {
+			return err
+		}
+		// Patch only controlled flags; never replace third-party comments/settings or change content.
+		var updated cloudflareDNSRecord
+		if err := c.do(ctx, http.MethodPatch, path+"/"+url.PathEscape(id), map[string]any{"ttl": ttl, "proxied": false}, &updated); err != nil {
+			return err
+		}
+		if updated.ID != id {
+			return fmt.Errorf("Cloudflare 更新记录 ID 未确认")
+		}
+		rec := expected[id]
+		rec.TTL, rec.Proxied, rec.ModifiedOn = ttl, false, updated.ModifiedOn
+		expected[id] = rec
+	}
+	// Read back before each destructive request. Losing any desired value, or
+	// a concurrent change to the same scope, fences the remaining deletions.
+	for _, id := range retire {
+		if err := c.verifyScope(ctx, zone, name, kind, expected); err != nil {
+			return err
+		}
+		if err := c.deleteRecord(ctx, zone, id); err != nil {
+			return err
+		}
+		delete(expected, id)
+	}
+	// A persisted success must reflect the final provider state (also for create-only writes).
+	return c.verifyScope(ctx, zone, name, kind, expected)
 }
