@@ -8,6 +8,54 @@ import (
 	"time"
 )
 
+func TestDNSSpeedVisibleWhileAnotherMeasurementIsBlocked(t *testing.T) {
+	a := paginationApp(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var ips []netip.Addr
+	var addresses []string
+	for ip := netip.MustParseAddr("192.0.2.1"); len(ips) < availableIPSpeedSaveBatch+2; ip = ip.Next() {
+		ips = append(ips, ip)
+		addresses = append(addresses, ip.String())
+	}
+	if _, err := a.db.Exec(ctx, `INSERT INTO available_ip_snapshot(ip) SELECT unnest($1::inet[])`, addresses); err != nil {
+		t.Fatal(err)
+	}
+	blocked := ips[len(ips)-1]
+	release := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.measureAvailableIPSpeeds(ctx, ips, nil, func(ctx context.Context, ip netip.Addr) (availableIPSpeedResult, error) {
+			if ip == blocked {
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return availableIPSpeedResult{}, ctx.Err()
+				}
+			}
+			return availableIPSpeedResult{Duration: 1000, SpeedMiBs: 10}, nil
+		})
+	}()
+	defer func() { close(release); <-done }()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(25 * time.Millisecond) {
+		var count int
+		if err := a.db.QueryRow(ctx, `SELECT count(*) FROM available_ip_speed_tests WHERE success`).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count == len(ips)-1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("DNS can see %d of %d finished measurements while one is blocked", count, len(ips)-1)
+		}
+	}
+	items := []dnsCandidate{{IP: addresses[0], State: "healthy"}, {IP: blocked.String(), State: "healthy"}}
+	if err := a.filterDNSSlowIPs(ctx, items); err != nil || items[0].State != "healthy" || items[1].State != "pending" {
+		t.Fatalf("unexpected DNS eligibility while round is running: %+v, err=%v", items, err)
+	}
+}
+
 func TestAvailableIPSpeedSurvivesOutageAndRetries(t *testing.T) {
 	a := paginationApp(t)
 	ctx := context.Background()

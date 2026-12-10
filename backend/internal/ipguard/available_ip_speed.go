@@ -279,6 +279,12 @@ func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
 		a.saveAvailableIPSpeedFailures(ctx, ips)
 		return
 	}
+	a.measureAvailableIPSpeeds(ctx, ips, countries, func(ctx context.Context, ip netip.Addr) (availableIPSpeedResult, error) {
+		return testAvailableIPSpeed(ctx, template, ip)
+	})
+}
+
+func (a *app) measureAvailableIPSpeeds(ctx context.Context, ips []netip.Addr, countries map[netip.Addr]string, measure func(context.Context, netip.Addr) (availableIPSpeedResult, error)) {
 	pending := make([]availableIPSpeedSample, 0, availableIPSpeedSaveBatch)
 	failedCount := 0
 	lowCount := 0
@@ -293,8 +299,6 @@ func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
 		}
 		pending = pending[:0]
 	}
-	defer flush()
-
 	jobs := make(chan netip.Addr, len(ips))
 	for _, ip := range ips {
 		jobs <- ip
@@ -311,23 +315,36 @@ func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
 					return
 				}
 				testCtx, cancel := context.WithTimeout(ctx, availableIPSpeedTestTimeout)
-				result, testErr := testAvailableIPSpeed(testCtx, template, ip)
+				result, testErr := measure(testCtx, ip)
 				cancel()
 				samples <- availableIPSpeedSample{IP: ip, Result: result, Success: testErr == nil}
 			}
 		}()
 	}
-	wg.Wait()
-	close(samples)
-	for sample := range samples {
-		tested++
-		if !sample.Success {
-			failedCount++
-		} else if !dnsSpeedPassed(countries[sample.IP], sample.Result.SpeedMiBs) {
-			lowCount++
-		}
-		pending = append(pending, sample)
-		if len(pending) >= availableIPSpeedSaveBatch {
+	go func() {
+		wg.Wait()
+		close(samples)
+	}()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for samples != nil {
+		select {
+		case sample, ok := <-samples:
+			if !ok {
+				samples = nil
+				continue
+			}
+			tested++
+			if !sample.Success {
+				failedCount++
+			} else if !dnsSpeedPassed(countries[sample.IP], sample.Result.SpeedMiBs) {
+				lowCount++
+			}
+			pending = append(pending, sample)
+			if len(pending) >= availableIPSpeedSaveBatch {
+				flush()
+			}
+		case <-ticker.C:
 			flush()
 		}
 	}
