@@ -58,7 +58,7 @@ INSERT INTO ip_blacklist VALUES('8.8.8.8');
 INSERT INTO latency_probes(id,region,enabled,last_seen,heartbeat_at,interval_seconds) VALUES('00000000-0000-0000-0000-000000000001','guangzhou',true,now(),now(),20),
 ('00000000-0000-0000-0000-000000000002','shanghai',true,now(),now(),20);
 INSERT INTO website_probe_results SELECT id,'1.1.1.1','https://status.icu.im/',true,20,200,'',now()-make_interval(secs=>offset_seconds)
-FROM latency_probes CROSS JOIN generate_series(0,120,30) offset_seconds;`)
+FROM latency_probes CROSS JOIN (VALUES (680),(300)) offsets(offset_seconds);`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +69,11 @@ FROM latency_probes CROSS JOIN generate_series(0,120,30) offset_seconds;`)
 	}
 	if task.IPs[0] != "1.0.0.1" || task.IPs[1] != "1.1.1.1" {
 		t.Fatalf("unexpected targets: %v", task.IPs)
+	}
+	// Forty-two sequential targets allow 408 seconds per sweep.
+	if _, err := db.Exec(ctx, `UPDATE latency_probes SET concurrency=1;
+INSERT INTO available_ip_snapshot SELECT inet '1.2.3.0'+i FROM generate_series(1,40) i`); err != nil {
+		t.Fatal(err)
 	}
 	c := dnsTestConfig()
 	c.WebsiteEnabled, c.WebsiteURL = true, task.URL

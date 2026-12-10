@@ -80,16 +80,19 @@ func TestWebsiteDNSSelectsFewHTTPSVerifiedIPs(t *testing.T) {
 func TestWebsiteProbeLongMeasurementCycle(t *testing.T) {
 	now := time.Now().UTC()
 	samples := []websiteSample{
-		{dnsSample: dnsSample{At: now.Add(-240 * time.Second), Success: true, Delay: 20}},
-		{dnsSample: dnsSample{At: now.Add(-100 * time.Second), Success: true, Delay: 20}},
+		{dnsSample: dnsSample{At: now.Add(-680 * time.Second), Success: true, Delay: 20}},
+		{dnsSample: dnsSample{At: now.Add(-300 * time.Second), Success: true, Delay: 20}},
 	}
 	probes := []websiteProbe{
-		{Region: "guangzhou", Online: true, Freshness: 300 * time.Second, Samples: samples},
-		{Region: "hangzhou", Online: true, Freshness: 300 * time.Second, Samples: samples},
+		{Region: "guangzhou", Online: true, Freshness: 408 * time.Second, Samples: samples},
+		{Region: "hangzhou", Online: true, Freshness: 408 * time.Second, Samples: samples},
 	}
 	state, _ := dnsWebsiteProbeHealth(probes, now, dnsTestConfig())
 	if state != "healthy" {
 		t.Fatalf("completed measurement cycles rejected: %s", state)
+	}
+	if state, _ := dnsWebsiteProbeHealth(probes, now.Add(109*time.Second), dnsTestConfig()); state != "unknown" {
+		t.Fatalf("stale latest measurement accepted: %s", state)
 	}
 	probes[1].Online = false
 	state, _ = dnsWebsiteProbeHealth(probes, now, dnsTestConfig())

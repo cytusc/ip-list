@@ -25,13 +25,21 @@ func (a *app) websiteProbeTask(ctx context.Context) (*websiteprobe.Task, error) 
 	if !c.WebsiteEnabled || c.WebsiteURL == "" {
 		return nil, nil
 	}
+	ips, err := a.websiteProbeIPs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &websiteprobe.Task{URL: c.WebsiteURL, IPs: ips}, nil
+}
+
+func (a *app) websiteProbeIPs(ctx context.Context) ([]string, error) {
 	rows, err := a.db.Query(ctx, `SELECT host(ip) FROM (`+websiteProbeIPsSQL+`) targets
  WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=targets.ip) ORDER BY ip`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	task := &websiteprobe.Task{URL: c.WebsiteURL, IPs: []string{}}
+	ips := []string{}
 	for rows.Next() {
 		var ip string
 		if err := rows.Scan(&ip); err != nil {
@@ -39,10 +47,10 @@ func (a *app) websiteProbeTask(ctx context.Context) (*websiteprobe.Task, error) 
 		}
 		addr, err := netip.ParseAddr(ip)
 		if err == nil && publicMetadataPrefix(netip.PrefixFrom(addr, addr.BitLen())) {
-			task.IPs = append(task.IPs, ip)
+			ips = append(ips, ip)
 		}
 	}
-	return task, rows.Err()
+	return ips, rows.Err()
 }
 
 func (a *app) reportWebsiteProbeResults(w http.ResponseWriter, r *http.Request, id string, items []websiteprobe.Result) {

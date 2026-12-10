@@ -92,7 +92,9 @@ func dnsCorroborateFailure(state string, otherTargetOK bool) string {
 
 // Loss counts before latency trimming; continuous failures remain a stronger signal.
 func dnsProbeHealth(samples []dnsSample, now time.Time, freshness time.Duration, c dnsConfig) (string, float64) {
-	cutoff := now.Add(-time.Duration(c.Window) * time.Minute)
+	// Two complete sweeps keep the preceding sample available even just before
+	// the next report. The latest sample must still be fresh within one sweep.
+	cutoff := now.Add(-max(time.Duration(c.Window)*time.Minute, 2*freshness))
 	samples = append([]dnsSample(nil), samples...)
 	sort.Slice(samples, func(i, j int) bool { return samples[i].At.Before(samples[j].At) })
 	valid := make([]dnsSample, 0, len(samples))
