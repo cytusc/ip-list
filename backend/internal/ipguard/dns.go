@@ -34,10 +34,11 @@ type dnsReport struct {
 	Warning    string     `json:"warning,omitempty"`
 	// Interrupted marks a run stopped by a service restart or the per-run
 	// deadline. It is not a DNS or node failure and must stay out of Error.
-	Interrupted            bool            `json:"interrupted,omitempty"`
-	ReconciliationRequired bool            `json:"reconciliation_required,omitempty"`
-	Records                []dnsPlanRecord `json:"records,omitempty"`
-	Candidates             []dnsCandidate  `json:"candidates,omitempty"`
+	Interrupted            bool                 `json:"interrupted,omitempty"`
+	ReconciliationRequired bool                 `json:"reconciliation_required,omitempty"`
+	Records                []dnsPlanRecord      `json:"records,omitempty"`
+	Candidates             []dnsCandidate       `json:"candidates,omitempty"`
+	WebsiteProbeSummary    *websiteProbeSummary `json:"website_probe_summary,omitempty"`
 }
 
 // compact drops the two potentially large plan lists. Current settings keep
@@ -660,7 +661,7 @@ func (a *app) executeDNSWithFence(ctx context.Context, c dnsConfig, report *dnsR
 		return fmt.Errorf("读取可用列表 P95 延迟失败: %w", err)
 	}
 	if c.WebsiteEnabled {
-		if err = a.checkDNSWebsite(ctx, c, candidates); err != nil {
+		if report.WebsiteProbeSummary, err = a.checkDNSWebsite(ctx, c, candidates); err != nil {
 			return fmt.Errorf("网站可用性检测失败: %w", err)
 		}
 	}

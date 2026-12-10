@@ -18,10 +18,13 @@ type websiteProbe struct {
 	Samples   []websiteSample
 }
 
-func dnsWebsiteProbeHealth(probes []websiteProbe, now time.Time, c dnsConfig) (string, float64) {
+// Both predicates use the same probe samples and per-candidate evaluation time
+// as the verdict; a later read cannot reliably reconstruct their intersection.
+func dnsWebsiteProbeVerdict(probes []websiteProbe, now time.Time, c dnsConfig) (websiteVerdict, float64) {
 	healthy := 0
 	regions := map[string]bool{}
 	worstDelay := 0.0
+	var cert, sustained bool
 	for _, probe := range probes {
 		if !probe.Online || len(probe.Samples) == 0 {
 			continue
@@ -31,8 +34,14 @@ func dnsWebsiteProbeHealth(probes []websiteProbe, now time.Time, c dnsConfig) (s
 		if now.Sub(latest.At) > freshness {
 			continue
 		}
-		if latest.ErrorKind == "certificate" {
-			return "failed", 0
+		cert = cert || latest.ErrorKind == "certificate"
+		if cert && sustained {
+			return websiteBoth, 0
+		}
+		// Already have a negative verdict. Only the missing kind of evidence
+		// can change the summary; don't sort more samples than necessary.
+		if sustained || (cert && !probe.ControlOK) {
+			continue
 		}
 		samples := make([]dnsSample, 0, len(probe.Samples))
 		for _, sample := range probe.Samples {
@@ -41,7 +50,11 @@ func dnsWebsiteProbeHealth(probes []websiteProbe, now time.Time, c dnsConfig) (s
 		state, delay := dnsProbeHealth(samples, now, freshness, c)
 		state = dnsCorroborateFailure(state, probe.ControlOK)
 		if state == "failed" {
-			return "failed", 0
+			sustained = true
+			if cert {
+				return websiteBoth, 0
+			}
+			continue
 		}
 		if state == "healthy" && latest.Success {
 			healthy++
@@ -51,34 +64,40 @@ func dnsWebsiteProbeHealth(probes []websiteProbe, now time.Time, c dnsConfig) (s
 			worstDelay = max(worstDelay, delay)
 		}
 	}
-	if len(regions) >= 2 && healthy == len(probes) {
-		return "healthy", worstDelay
+	if cert {
+		return websiteCertificateOnly, 0
 	}
-	return "unknown", 0
+	if sustained {
+		return websiteSustainedOnly, 0
+	}
+	if len(regions) >= 2 && healthy == len(probes) {
+		return websiteHealthy, worstDelay
+	}
+	return websiteInsufficient, 0
 }
 
-func (a *app) checkDNSWebsite(ctx context.Context, c dnsConfig, candidates []dnsCandidate) error {
+func (a *app) checkDNSWebsite(ctx context.Context, c dnsConfig, candidates []dnsCandidate) (*websiteProbeSummary, error) {
 	blacklistRows, err := a.db.Query(ctx, `SELECT host(ip) FROM ip_blacklist`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	blacklisted := map[string]bool{}
 	for blacklistRows.Next() {
 		var ip string
 		if err := blacklistRows.Scan(&ip); err != nil {
 			blacklistRows.Close()
-			return err
+			return nil, err
 		}
 		blacklisted[ip] = true
 	}
 	err = blacklistRows.Err()
 	blacklistRows.Close()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	targets, err := a.websiteProbeIPs(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// The website worker handles at most 32 targets concurrently, with two
 	// four-second attempts and one second between attempts per target.
@@ -94,7 +113,7 @@ func (a *app) checkDNSWebsite(ctx context.Context, c dnsConfig, candidates []dns
  AND s.checked_at>=now()-make_interval(secs=>GREATEST($2::int*60,360,2*p.freshness_seconds))
  ORDER BY p.id,s.checked_at`, c.WebsiteURL, c.Window, len(targets))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
 	probes := map[string]websiteProbe{}
@@ -108,7 +127,7 @@ func (a *app) checkDNSWebsite(ctx context.Context, c dnsConfig, candidates []dns
 		var kind *string
 		var at *time.Time
 		if err := rows.Scan(&id, &region, &freshnessSeconds, &online, &control, &ip, &success, &delay, &kind, &at); err != nil {
-			return err
+			return nil, err
 		}
 		freshness := time.Duration(freshnessSeconds) * time.Second
 		probes[id] = websiteProbe{Region: region, Online: online, ControlOK: control, Freshness: freshness}
@@ -121,14 +140,16 @@ func (a *app) checkDNSWebsite(ctx context.Context, c dnsConfig, candidates []dns
 		samples[ip][id] = append(samples[ip][id], websiteSample{dnsSample: dnsSample{At: *at, Success: *success, Delay: *delay}, ErrorKind: *kind})
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
+	summary := &websiteProbeSummary{}
 	for index := range candidates {
 		item := &candidates[index]
 		if item.Pool != "cf" {
 			continue
 		}
 		if blacklisted[item.IP] {
+			summary.add(item.Country, websiteBlacklisted)
 			item.State, item.HTTPSState, item.Reason = "failed", "failed", "IP 已列入黑名单"
 			continue
 		}
@@ -137,7 +158,9 @@ func (a *app) checkDNSWebsite(ctx context.Context, c dnsConfig, candidates []dns
 			probe.Samples = samples[item.IP][id]
 			checks = append(checks, probe)
 		}
-		state, delay := dnsWebsiteProbeHealth(checks, time.Now(), c)
+		verdict, delay := dnsWebsiteProbeVerdict(checks, time.Now(), c)
+		summary.add(item.Country, verdict)
+		state := verdict.state()
 		item.HTTPSURL, item.HTTPSState = c.WebsiteURL, state
 		switch state {
 		case "healthy":
@@ -152,5 +175,5 @@ func (a *app) checkDNSWebsite(ctx context.Context, c dnsConfig, candidates []dns
 		}
 		item.Reason = item.HTTPSReason
 	}
-	return nil
+	return summary, nil
 }

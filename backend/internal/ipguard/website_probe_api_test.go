@@ -77,12 +77,17 @@ INSERT INTO available_ip_snapshot SELECT inet '1.2.3.0'+i FROM generate_series(1
 	}
 	c := dnsTestConfig()
 	c.WebsiteEnabled, c.WebsiteURL = true, task.URL
-	items := []dnsCandidate{{IP: "1.1.1.1", Pool: "cf", State: "healthy"}, {IP: "1.0.0.1", Pool: "cf", State: "healthy"}, {IP: "8.8.8.8", Pool: "cf", State: "healthy"}}
-	if err := a.checkDNSWebsite(ctx, c, items); err != nil {
+	items := []dnsCandidate{{IP: "1.1.1.1", Country: "HK", Pool: "cf", State: "healthy"}, {IP: "1.0.0.1", Country: "JP", Pool: "cf", State: "healthy"}, {IP: "8.8.8.8", Country: "US", Pool: "cf", State: "healthy"}, {IP: "1.1.1.1", Country: "HK", State: "healthy"}}
+	summary, err := a.checkDNSWebsite(ctx, c, items)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if items[0].HTTPSState != "healthy" || items[1].State != "unknown" || items[2].State != "failed" {
 		t.Fatalf("admission: %+v", items)
+	}
+	if summary.All != (websiteVerdictCounts{Total: 3, Healthy: 1, Insufficient: 1, Blacklisted: 1}) ||
+		summary.HKJPSG != (websiteVerdictCounts{Total: 2, Healthy: 1, Insufficient: 1}) || items[3].HTTPSState != "" {
+		t.Fatalf("website-only denominator or regional subset changed: %+v", summary)
 	}
 	report := websiteprobe.Result{IP: "1.1.1.1", URL: task.URL, DelayMS: 20, ErrorKind: "certificate", CheckedAt: time.Now().UTC()}
 	request := httptest.NewRequest("POST", "/probe-agent/results", nil)
@@ -91,11 +96,15 @@ INSERT INTO available_ip_snapshot SELECT inet '1.2.3.0'+i FROM generate_series(1
 	if response.Code != 200 {
 		t.Fatalf("report: %d %s", response.Code, response.Body.String())
 	}
-	if err := a.checkDNSWebsite(ctx, c, items); err != nil {
+	summary, err = a.checkDNSWebsite(ctx, c, items)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if items[0].State != "failed" {
 		t.Fatalf("certificate did not reject IP: %+v", items[0])
+	}
+	if summary.All.CertificateOnly != 1 || summary.HKJPSG.CertificateOnly != 1 || summary.All.Healthy != 0 {
+		t.Fatalf("certificate not captured in evaluation summary: %+v", summary)
 	}
 	report.IP = "8.8.8.8"
 	response = httptest.NewRecorder()

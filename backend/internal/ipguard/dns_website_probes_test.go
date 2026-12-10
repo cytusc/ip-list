@@ -27,8 +27,8 @@ func TestWebsiteProbeAdmission(t *testing.T) {
 		{"transient", []websiteProbe{{Online: true, Samples: passed}, {Online: true, ControlOK: true, Samples: []websiteSample{{dnsSample: dnsSample{At: now}, ErrorKind: "timeout"}}}}, "unknown"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			state, _ := dnsWebsiteProbeHealth(test.probes, now, dnsTestConfig())
-			if state != test.want {
+			verdict, _ := dnsWebsiteProbeVerdict(test.probes, now, dnsTestConfig())
+			if state := verdict.state(); state != test.want {
 				t.Fatalf("got %s, want %s", state, test.want)
 			}
 		})
@@ -38,12 +38,12 @@ func TestWebsiteProbeAdmission(t *testing.T) {
 		failed = append(failed, websiteSample{dnsSample: dnsSample{At: now.Add(-time.Duration(offset) * time.Second)}, ErrorKind: "timeout"})
 	}
 	for _, control := range []bool{false, true} {
-		state, _ := dnsWebsiteProbeHealth([]websiteProbe{{Online: true, Samples: passed}, {Online: true, ControlOK: control, Samples: failed}}, now, dnsTestConfig())
+		verdict, _ := dnsWebsiteProbeVerdict([]websiteProbe{{Online: true, Samples: passed}, {Online: true, ControlOK: control, Samples: failed}}, now, dnsTestConfig())
 		want := "unknown"
 		if control {
 			want = "failed"
 		}
-		if state != want {
+		if state := verdict.state(); state != want {
 			t.Fatalf("control=%v got %s want %s", control, state, want)
 		}
 	}
@@ -87,16 +87,16 @@ func TestWebsiteProbeLongMeasurementCycle(t *testing.T) {
 		{Region: "guangzhou", Online: true, Freshness: 408 * time.Second, Samples: samples},
 		{Region: "hangzhou", Online: true, Freshness: 408 * time.Second, Samples: samples},
 	}
-	state, _ := dnsWebsiteProbeHealth(probes, now, dnsTestConfig())
-	if state != "healthy" {
+	verdict, _ := dnsWebsiteProbeVerdict(probes, now, dnsTestConfig())
+	if state := verdict.state(); state != "healthy" {
 		t.Fatalf("completed measurement cycles rejected: %s", state)
 	}
-	if state, _ := dnsWebsiteProbeHealth(probes, now.Add(109*time.Second), dnsTestConfig()); state != "unknown" {
-		t.Fatalf("stale latest measurement accepted: %s", state)
+	if v, _ := dnsWebsiteProbeVerdict(probes, now.Add(109*time.Second), dnsTestConfig()); v.state() != "unknown" {
+		t.Fatalf("stale latest measurement accepted: %s", v.state())
 	}
 	probes[1].Online = false
-	state, _ = dnsWebsiteProbeHealth(probes, now, dnsTestConfig())
-	if state != "unknown" {
+	verdict, _ = dnsWebsiteProbeVerdict(probes, now, dnsTestConfig())
+	if state := verdict.state(); state != "unknown" {
 		t.Fatalf("offline probe must remain unknown: %s", state)
 	}
 }
