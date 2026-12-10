@@ -54,6 +54,7 @@ jobs:
       - name: Check deployment retention
         run: |
           python3 -m unittest discover -s scripts/tests -p 'test_capacity_guard.py'
+          python3 -m unittest discover -s scripts/tests -p 'test_postgres_release_gate.py'
           python3 -m unittest discover -s scripts/tests -p 'test_cleanup_deployments.py'
           python3 -m unittest discover -s scripts/tests -p 'test_install_nightly.py'
           python3 -m unittest discover -s scripts/tests -p 'test_db_diagnostics.py'
@@ -93,6 +94,11 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/ipguard_test?sslmode=disable
         run: cargo test --manifest-path backend/rust/Cargo.toml -p control --release counts_all_filtered_ips_with_fixed_roles_across_pages
+      - name: Require all six snapshot and Rust blacklist cases against this job's database
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/ipguard_test?sslmode=disable
+          CI_POSTGRES_SERVICE_ID: ${{ job.services.postgres.id }}
+        run: python3 -I scripts/ci/check-postgres-release-gates.py
       - name: Build application and probe downloads
         run: |
           npm run worker:build

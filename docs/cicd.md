@@ -10,6 +10,10 @@
 
 服务器只接收、校验和解压发布包，不执行 `npm install`、`next build`、`go build` 或 `cargo build`。
 
+### 上线前的真实 PostgreSQL 回归
+
+构建作业的 `Require all six snapshot and Rust blacklist cases against this job's database` 步骤执行 `python3 -I scripts/ci/check-postgres-release-gates.py`。仅接受本作业声明的 `TEST_DATABASE_URL`（localhost:5432 / ipguard_test / postgres）及 `CI_POSTGRES_SERVICE_ID`。先比对从 runner 和该容器实际读取的数据库名、角色、超级用户标志及 PostgreSQL 集群标识，再执行 6 个 `TestAvailableIPSnapshot*` 指定用例和 Rust 的 `rest::node_links::tests::blacklist_vetoes_node_cf_and_combined_export_paths`。Go 检查逐个 run/pass 事件；Rust 用完整路径、`--exact` 并要求恰好通过 1 个。未配置数据库、被跳过、0 命中、集群不一致或测试失败都会阻断后续发布。
+
 ## GitHub 配置
 
 仓库 Settings → Secrets and variables → Actions 中配置以下 secrets：
