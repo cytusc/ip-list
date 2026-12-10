@@ -29,7 +29,7 @@
 部署脚本适用于现有 Linux x64 + systemd 安装：
 
 - `ipguard` 用户和组已存在。
-- `ip-list-worker.service`、`ip-list-web.service` 由发布包安装/启用；worker 单元随包提供，旧的 `ip-list-api.service` 会被停止并禁用。
+- `ip-list-worker.service`、`ip-list-web.service` 由发布包安装/启用；两种服务的基础单元都随包提供；已有基础单元和其他自定义 drop-in 保留，旧的 `ip-list-api.service` 会被停止并禁用。
 - `/etc/ip-list.env` 保存运行配置和密钥，包括 `DATABASE_URL`、`REDIS_URL`、`APP_ORIGIN`、`APP_ENV=production`、固定的 `PROBE_CREDENTIAL_KEY`、`PROBE_TLS_PIN`（自签证书时）、`CONTROL_INTERNAL_TOKEN`（`openssl rand -hex 32`）和可选的 `CONTROL_DB_POOL_SIZE`（默认 8）。
 - 如果旧环境文件仍设置 `API_URL=http://127.0.0.1:8081`，请改为 `http://127.0.0.1:3000/api`，或删除该变量使用默认值。
 - 发布会停用旧 `ip-list-daily-scan.timer` 并停止对应服务；保留每日维护。回滚到旧版本时不会自动清理本次留下的 ASN 进度。
@@ -45,11 +45,11 @@
 ## 发布和恢复
 
 1. 发布包传到 `/var/tmp/ip-list-cicd/<run-id>-<attempt>/` 并校验 SHA-256。
-2. 新版解压到 `/opt/ip-list-releases/<commit-sha>/`。
+2. 将校验过的普通文件解包到 root 的私有临时目录，再发布为只读的 `/opt/ip-list-releases/<commit-sha>/`。候选包的链接、特殊文件、异常路径或缺失文件会在停服前被拒绝。
 3. 对比发布包的数据库指纹（`backend/internal/ipguard/schema.sql`、`web.go` 和 `bootstrap.go`）。变化时才备份，PostgreSQL 备份保存到 `/opt/ip-list-backups/cicd/deploy-<time>-<id>/database.dump`。
-4. 停止 Web、worker 和旧的 API；数据库指纹变化时，用新 worker 的 `-init` 执行初始化/迁移；指纹相同则跳过备份和迁移。旧发布包没有指纹时，首次升级仍执行一次备份和迁移。
+4. 停止 Web、worker 和旧的 API；数据库指纹变化时，用新 worker 的 `-init` 执行初始化/迁移；可信指纹相同则跳过备份和迁移。新装需备份、初始化；无法验证旧版本指纹时在切换前停止，见下文。
 5. 原子更新 `/opt/ip-list-current` 链接，重启 worker 和 Web 两个服务。
-6. 检查服务状态、worker `/health` 和控制面 `/health`、`/login/`。失败时自动恢复之前的链接和 systemd drop-in，并启动旧应用。
+6. 检查服务状态、worker `/health` 和控制面 `/health`、`/login/`。同时检查 `/probe-downloads/install.sh` 可用、`/REVISION` 返回 404。失败时恢复旧指针、基础单元、release.conf 及这三个应用服务原来的启用/运行状态；之前停用的不会被误拉起。
 
 首次部署前的 `/opt/ip-list` 源码安装保留；第一次部署失败可直接恢复原服务。自动恢复只切回应用版本，**不会自动还原数据库**。数据库变更需要兼容旧版应用；不兼容的迁移应安排维护和人工恢复。数据库备份包含敏感数据，目录仅允许 root 访问。
 
@@ -67,7 +67,7 @@
 bash scripts/deploy-release.sh <完整提交SHA> /path/to/ip-list-<完整提交SHA>.tar.gz
 ```
 
-`deploy-release.sh` 和同目录的 `cleanup-deployments.py` 必须一起获取；发布包的 `scripts/` 中包含两者。手动回退会比较数据库指纹，变化时执行初始化/迁移，需先确认版本兼容。
+`deploy-release.sh` 和同目录的 `cleanup-deployments.py` 必须从已认证的发布来源一起获取，放在 root 独占写入的目录。切勿以 root 身份运行旧 `ipguard` 可写发布目录内的脚本。手动回退会比较数据库指纹，变化时执行初始化/迁移，需先确认版本兼容。
 
 查看当前版本及运行状态：
 
@@ -76,3 +76,11 @@ cat /opt/ip-list-current/REVISION
 systemctl status ip-list-worker ip-list-web
 journalctl -u ip-list-worker -u ip-list-web -f
 ```
+
+## 发布目录与旧版本兼容
+
+- Rust 的静态根固定为 `/opt/ip-list-current/out`。安装脚本和各平台探针仍由原来的 `/probe-downloads/...` 提供；`bin/`、`scripts/`、`REVISION` 和 `DATABASE_FINGERPRINT` 不在网页根下。服务以 `ipguard` 运行，发布树只允许 root 改写。业务状态仍在原数据库/缓存；临时工作留在系统临时目录，不需要给发布树写权限。
+- 本次已知旧版 `d154565533379bdf9e419c686e6bd3e28bb72caf` 的数据库指纹由该提交的三个 Git 原始文件按 CI 规则计算，不读取旧服务账号可写目录作为可信依据。若换成其他旧版且目录不可信，从对应的已认证构建产物核对指纹后，可由管理员单独提供 `/etc/ip-list-deploy-baselines/<旧版本 SHA>.sha256`，仅一行 64 位指纹，文件和上级目录须由 root 控制。不得直接拷贝旧服务可修改的文件充当证明。
+- 新部署器只接收独立 `out/` 布局，旧版平铺压缩包会在停服前被拒绝。升级失败时用原有目录、原有单元配置恢复旧程序，不强行改写旧目录或把旧版套进新布局。回退到旧版也会恢复它原有的静态暴露面，不能视为已加固；数据库永不自动恢复。恢复不完整会保留 `recovery-deploy-*` 快照供人工排查。独立诊断和日常维护是应用验收后的安装步骤，失败会单独告警，不回退已验收的应用。
+- 不发布也可校验：`bash scripts/deploy-release.sh --verify <SHA> dist/ip-list-<SHA>.tar.gz`。该模式不需要 root，只在临时目录验包，不访问 systemd 或数据库。
+- 离线测试：`python3 -m unittest discover -s scripts/tests -p 'test_release_layout.py'`；在允许用户命名空间的 Linux x86_64 上，`bash scripts/tests/test_release_transaction.sh` 用独立文件系统、假 systemd/数据库和禁网环境演练新机、失败和回退。没有隔离能力会跳过，不会降级为直接操作宿主机。

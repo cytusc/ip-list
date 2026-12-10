@@ -5,29 +5,32 @@ cd "$(dirname "$0")/../.."
 revision="${RELEASE_SHA:-$(git rev-parse HEAD)}"
 [[ "$revision" =~ ^[a-f0-9]{40}$ ]] || { echo "Invalid release revision" >&2; exit 1; }
 stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
-mkdir -p dist "$stage/bin" "$stage/scripts"
+trap 'rm -rf -- "$stage"' EXIT
+mkdir -p dist "$stage/out" "$stage/bin/latency-probe" "$stage/scripts/"{latency-probe,systemd}
 
-# The UI is a static export served by the Rust gateway; no Node runtime ships.
-test -f out/index.html || { echo "Missing out/: run npm run build first" >&2; exit 1; }
-test -x bin/ipguard-worker || { echo "Missing bin/ipguard-worker" >&2; exit 1; }
-test -x bin/control || { echo "Missing bin/control (Linux build of backend/rust/control)" >&2; exit 1; }
-cp -a out/. "$stage/"
-cp bin/ipguard-worker bin/control "$stage/bin/"
-cp -a bin/latency-probe "$stage/bin/"
-cp -a scripts/latency-probe "$stage/scripts/"
-cp scripts/deploy-release.sh "$stage/scripts/"
-cp scripts/daily-maintenance.sh "$stage/scripts/"
-cp scripts/cleanup-deployments.py "$stage/scripts/"
-cp scripts/db-diagnostics.py "$stage/scripts/"
-mkdir -p "$stage/scripts/systemd"
-cp scripts/systemd/ip-list-db-diagnostics.service "$stage/scripts/systemd/"
-cp scripts/systemd/ip-list-worker.service "$stage/scripts/systemd/"
-cp scripts/install-nightly.py "$stage/scripts/"
+# Only the static export is public. Downloads use the gateway's separate allowlisted route.
+test -f out/index.html && test -f out/login/index.html || { echo "Missing static export: run npm run build" >&2; exit 1; }
+for path in bin/control bin/ipguard-worker; do
+  test -x "$path" || { echo "Missing executable $path" >&2; exit 1; }
+  install -m 0755 "$path" "$stage/$path"
+done
+cp -a out/. "$stage/out/"
+for name in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64.exe windows-arm64.exe; do
+  for suffix in '' '.gz'; do
+    file="bin/latency-probe/latency-probe-$name$suffix"
+    install -m 0644 "$file" "$stage/$file"
+  done
+done
+for file in scripts/latency-probe/install.{sh,ps1} scripts/{deploy-release.sh,daily-maintenance.sh,cleanup-deployments.py,db-diagnostics.py,install-nightly.py} scripts/systemd/{ip-list-web,ip-list-worker,ip-list-db-diagnostics}.service; do
+  install -m 0644 "$file" "$stage/$file"
+done
 printf '%s\n' "$revision" > "$stage/REVISION"
-# Include initialization code as well as SQL so changes to either trigger migration.
 sha256sum backend/internal/ipguard/schema.sql backend/internal/ipguard/web.go backend/internal/ipguard/bootstrap.go | sha256sum | cut -d ' ' -f 1 > "$stage/DATABASE_FINGERPRINT"
-# Runtime credentials belong only in the server EnvironmentFile.
-find "$stage" -name '.env*' -type f -delete
+# Refuse rather than copying symlinks, non-regular entries, or private files in the UI export.
+bad=$(find "$stage" \( ! -type f ! -type d -o -name '.env*' -o -name '.git' \) -print -quit)
+[[ -z "$bad" ]] || { echo "Unexpected non-regular or private release entry" >&2; exit 1; }
+for name in bin scripts REVISION DATABASE_FINGERPRINT; do
+  [[ ! -e "$stage/out/$name" ]] || { echo "Private release path in static export: $name" >&2; exit 1; }
+done
 tar -czf "dist/ip-list-$revision.tar.gz" -C "$stage" .
 (cd dist && sha256sum "ip-list-$revision.tar.gz" > "ip-list-$revision.tar.gz.sha256")

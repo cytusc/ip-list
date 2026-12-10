@@ -1,0 +1,20 @@
+[Unit]
+Description=IP Guard web control plane
+After=network.target ip-list-worker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ipguard
+Group=ipguard
+EnvironmentFile=/etc/ip-list.env
+WorkingDirectory=/opt/ip-list-current
+ExecStart=/usr/bin/env CONTROL_ADDR=127.0.0.1:3000 WORKER_URL=http://127.0.0.1:8082 WEB_DIR=/opt/ip-list-current/out PROBE_BIN_DIR=/opt/ip-list-current/bin/latency-probe PROBE_SCRIPT_DIR=/opt/ip-list-current/scripts/latency-probe /opt/ip-list-current/bin/control
+ReadOnlyPaths=/opt/ip-list-releases
+PrivateTmp=true
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
