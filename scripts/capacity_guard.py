@@ -161,6 +161,31 @@ def archive_charge(archive, target, inspect=space):
     return ("release-extraction", [target], scaled(total, 115) + 16 * MIB, count + 16)
 
 
+def package_charges(inputs, stage, dist, inspect=space):
+    # The CI source list comes from the same array that is copied, not unrelated contents of bin/.
+    block = inspect(stage).block
+    count = logical = stage_blocks = tar_bytes = 0
+    pending = list(inputs)
+    while pending:
+        path = Path(pending.pop())
+        info = path.lstat()
+        count += 1
+        must(count <= 50000 and (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)),
+             "unexpected package input type/count")
+        if stat.S_ISDIR(info.st_mode):
+            pending.extend(path.iterdir())
+            size = 0
+        else:
+            size = info.st_size
+        logical += size
+        must(0 <= size <= 512 * MIB and logical <= 2048 * MIB, "package input exceeds release limits")
+        stage_blocks += roundup(size, block) + block
+        tar_bytes += roundup(size, 512) + 2048  # header, padding, PAX/long-name allowance
+    must(logical > 0, "empty package input")
+    return [("build-staging", [stage], scaled(stage_blocks, 115) + 16*MIB, count+32),
+            ("build-archive", [dist], scaled(tar_bytes, 115) + 16*MIB, 4)]
+
+
 def dump_peak(db_bytes, cfg):
     return scaled(db_bytes, cfg["DUMP_PERCENT"]) + 64 * MIB
 
@@ -352,6 +377,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subs = parser.add_subparsers(dest="cmd", required=True)
     subs.add_parser("lock-dir")
+    package = subs.add_parser("package")
+    package.add_argument("--stage", type=Path, required=True); package.add_argument("--dist", type=Path, required=True)
+    package.add_argument("inputs", type=Path, nargs="+")
     release = subs.add_parser("release")
     release.add_argument("archive", type=Path); release.add_argument("target", type=Path)
     floor = subs.add_parser("floor")
@@ -368,6 +396,8 @@ def main():
         print(lock_dir()); return
     if args.cmd == "floor":
         check([("initial-floor", args.target, 16*MIB, 16)], cfg); return
+    if args.cmd == "package":
+        check(package_charges(args.inputs, args.stage, args.dist), cfg); return
     if args.cmd == "release":
         check([archive_charge(args.archive, args.target)], cfg); return
     if args.cmd in ("receive", "dump-stream"):

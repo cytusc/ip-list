@@ -10,18 +10,18 @@ mkdir -p dist "$stage/out" "$stage/bin/latency-probe" "$stage/scripts/"{latency-
 
 # Only the static export is public. Downloads use the gateway's separate allowlisted route.
 test -f out/index.html && test -f out/login/index.html || { echo "Missing static export: run npm run build" >&2; exit 1; }
+ship_scripts=(scripts/latency-probe/install.{sh,ps1} scripts/{deploy-release.sh,daily-maintenance.sh,capacity_guard.py,cleanup-deployments.py,db-diagnostics.py,install-nightly.py} scripts/systemd/{ip-list-web,ip-list-worker,ip-list-db-diagnostics}.service)
+ship_probes=()
+for name in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64.exe windows-arm64.exe; do
+  ship_probes+=("bin/latency-probe/latency-probe-$name" "bin/latency-probe/latency-probe-$name.gz")
+done
+python3 -I scripts/capacity_guard.py package --stage "$stage" --dist "$PWD/dist" out bin/control bin/ipguard-worker "${ship_probes[@]}" "${ship_scripts[@]}"
 for path in bin/control bin/ipguard-worker; do
   test -x "$path" || { echo "Missing executable $path" >&2; exit 1; }
   install -m 0755 "$path" "$stage/$path"
 done
 cp -a out/. "$stage/out/"
-for name in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64.exe windows-arm64.exe; do
-  for suffix in '' '.gz'; do
-    file="bin/latency-probe/latency-probe-$name$suffix"
-    install -m 0644 "$file" "$stage/$file"
-  done
-done
-for file in scripts/latency-probe/install.{sh,ps1} scripts/{deploy-release.sh,daily-maintenance.sh,capacity_guard.py,cleanup-deployments.py,db-diagnostics.py,install-nightly.py} scripts/systemd/{ip-list-web,ip-list-worker,ip-list-db-diagnostics}.service; do
+for file in "${ship_probes[@]}" "${ship_scripts[@]}"; do
   install -m 0644 "$file" "$stage/$file"
 done
 printf '%s\n' "$revision" > "$stage/REVISION"

@@ -51,6 +51,15 @@ class CapacityTests(unittest.TestCase):
         with self.assertRaisesRegex(guard.Refused, "inodes"):
             guard.check(c,CFG,lambda _: space._replace(free=500*M),report=False)
 
+    def test_ci_checks_dist_and_staging_before_copy_even_when_shared(self):
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp)/"asset"; p.write_bytes(b"small fixture")
+            room = guard.Space(1,1000*M,95*M,1000,4096)
+            charges = guard.package_charges([p],"stage","dist",lambda _:room)
+            with self.assertRaisesRegex(guard.Refused,"insufficient free space"):
+                guard.check(charges,CFG,lambda _:room,report=False)
+            guard.check(charges,CFG,lambda path: room._replace(dev=1 if path=="stage" else 2),report=False)
+
     def test_uncompressed_archive_and_file_rounding_drive_budget(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
