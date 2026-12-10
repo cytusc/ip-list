@@ -13,10 +13,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const dnsLockID int64 = 74281934
+const dnsReconcile = "云端或本地记录可能只完成了一部分；自动同步已暂停。请先预览并核对云端，再手动同步。"
+const dnsOutcomeTimeout = 5 * time.Second
+const dnsHistoryTimeout = 2 * time.Second
 const dnsMonitorUnavailable = "依据探针离线或缺少新鲜采样，暂停全部 DNS 同步并保留原解析"
 
 type dnsReport struct {
@@ -29,9 +34,10 @@ type dnsReport struct {
 	Warning    string     `json:"warning,omitempty"`
 	// Interrupted marks a run stopped by a service restart or the per-run
 	// deadline. It is not a DNS or node failure and must stay out of Error.
-	Interrupted bool            `json:"interrupted,omitempty"`
-	Records     []dnsPlanRecord `json:"records,omitempty"`
-	Candidates  []dnsCandidate  `json:"candidates,omitempty"`
+	Interrupted            bool            `json:"interrupted,omitempty"`
+	ReconciliationRequired bool            `json:"reconciliation_required,omitempty"`
+	Records                []dnsPlanRecord `json:"records,omitempty"`
+	Candidates             []dnsCandidate  `json:"candidates,omitempty"`
 }
 
 // compact drops the two potentially large plan lists. Current settings keep
@@ -49,7 +55,20 @@ func (r dnsReport) compact() dnsReport {
 func dnsHistoryReport(r dnsReport) dnsReport {
 	h := r.compact()
 	if r.Mode == "sync" {
-		h.Records = r.Records
+		if r.ReconciliationRequired {
+			// Both API implementations would otherwise display pre-write Current
+			// values as published. Keep only records actually confirmed by this run.
+			if h.Error == "" {
+				h.Error = dnsReconcile
+			}
+			for _, rec := range r.Records {
+				if rec.Applied {
+					h.Records = append(h.Records, rec)
+				}
+			}
+		} else {
+			h.Records = r.Records
+		}
 	}
 	return h
 }
@@ -278,35 +297,69 @@ func (a *app) runDNSOnce(ctx context.Context) {
 		return
 	}
 	defer dnsUnlock(conn)
-	var requested string
-	var due bool
-	var interrupted bool
-	err = conn.QueryRow(ctx, `SELECT requested,(config->>'enabled')::boolean AND next_run_at<=now(),running FROM dns_settings WHERE id`).Scan(&requested, &due, &interrupted)
+	var requested, activeMode, activeStart, configVersion string
+	var activeConfig []byte
+	var due, running, held bool
+	err = conn.QueryRow(ctx, `SELECT requested,(config->>'enabled')::boolean AND next_run_at<=now(),running,
+ COALESCE((report->>'reconciliation_required')::boolean,false),COALESCE(report->>'active_mode',''),COALESCE(report->>'active_started_at',''),
+ COALESCE(report->'active_config','{}'::jsonb),md5(config::text)
+ FROM dns_settings WHERE id AND (running OR requested<>'' OR ((config->>'enabled')::boolean AND next_run_at<=now()))`).Scan(&requested, &due, &running, &held, &activeMode, &activeStart, &activeConfig, &configVersion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return // Idle: avoid extracting metadata from a large report every five seconds.
+	}
 	if err != nil {
-		log.Printf("DNS 配置未就绪，请执行数据库初始化: %v", err)
+		log.Printf("DNS 调度状态读取失败: %v", err)
 		return
 	}
-	if interrupted {
-		_, _ = conn.Exec(ctx, `UPDATE dns_settings SET running=false,report=jsonb_set(report,'{error}','"上次任务因服务中断而停止，下轮重新核对云端解析"'::jsonb) WHERE id`)
-	}
-	if requested == "" && !due {
+	if !running && !dnsRunAllowed(requested, due, held) {
 		return
 	}
 	c, err := a.loadDNSConfig(ctx)
 	if err != nil {
+		log.Printf("DNS 配置读取失败: %v", err)
 		return
 	}
+	if running {
+		// We now hold the session advisory lock. A predecessor lost its lock
+		// without a confirmed finish; its provider effects cannot be inferred.
+		// A control-plane policy edit may have happened since the claim. Do
+		// not label a stale run with today's domain (legacy claims had none).
+		var captured dnsConfig
+		if err := json.Unmarshal(activeConfig, &captured); err != nil {
+			log.Printf("DNS 遗留任务配置不可识别，无法确认旧域名: %v", err)
+		}
+		prior := dnsAbandonedReport(captured, activeMode, activeStart, held, time.Now().UTC())
+		a.finishDNSRun(ctx, conn, prior, c.Interval, activeStart)
+		return // Never execute a provider operation as part of recovery.
+	}
+	queued := requested
 	if requested == "" {
 		requested = "sync"
 	}
-	if _, err = conn.Exec(ctx, "UPDATE dns_settings SET running=true,requested='' WHERE id"); err != nil {
+	report := dnsReport{Mode: requested, Domain: c.Domain, Config: c, StartedAt: time.Now().UTC(), Records: []dnsPlanRecord{}, Candidates: []dnsCandidate{}}
+	key := report.StartedAt.Format(time.RFC3339Nano)
+	tag, err := conn.Exec(ctx, `UPDATE dns_settings SET running=true,requested='',report=report ||
+ jsonb_build_object('active_mode',$1::text,'active_started_at',$2::text,'active_config',config)
+ WHERE id AND NOT running AND requested=$3 AND md5(config::text)=$4`, requested, key, queued, configVersion)
+	if err != nil || tag.RowsAffected() != 1 {
+		log.Printf("DNS 任务未取得执行标记，未调用云端: mode=%s started_at=%s err=%v", requested, key, err)
 		return
 	}
 	runCtx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
-	report := dnsReport{Mode: requested, Domain: c.Domain, Config: c, StartedAt: time.Now().UTC(), Records: []dnsPlanRecord{}, Candidates: []dnsCandidate{}}
 	if err = c.validate(); err == nil {
-		err = a.executeDNS(runCtx, c, &report, nil)
+		err = a.executeDNSWithFence(runCtx, c, &report, nil, func(ctx context.Context) error {
+			// Check on the very session holding the lock, never a replacement
+			// connection. Do not keep publishing if that session has died.
+			var owned bool
+			if e := conn.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM dns_settings WHERE id AND running AND report->>'active_started_at'=$1 AND md5(config::text)=$2)`, key, configVersion).Scan(&owned); e != nil {
+				return fmt.Errorf("无法确认 DNS 任务仍持锁: %w", e)
+			}
+			if !owned {
+				return errors.New("DNS 任务执行标记或配置已更换")
+			}
+			return nil
+		})
 	}
 	retry := c.Interval
 	if err != nil {
@@ -319,33 +372,102 @@ func (a *app) runDNSOnce(ctx context.Context) {
 			report.Error = err.Error()
 		}
 	}
+	if report.ReconciliationRequired || (held && (requested != "sync" || err != nil)) {
+		// Preview and a failed manual run cannot clear an outstanding hold.
+		report.ReconciliationRequired = true
+		report.Warning = dnsReconcile
+		if err != nil && report.Error == "" {
+			report.Warning += " 原因：" + err.Error()
+		}
+		retry = c.Interval
+	}
 	finished := time.Now().UTC()
 	report.FinishedAt = &finished
-	raw, _ := json.Marshal(report)
-	historyRaw, _ := json.Marshal(dnsHistoryReport(report))
-	// Persist the outcome even when graceful shutdown canceled the run.
-	finishCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
-	defer stop()
-	tx, err := conn.Begin(finishCtx)
+	a.finishDNSRun(ctx, conn, report, retry, key)
+}
+
+func dnsRunAllowed(requested string, due, held bool) bool {
+	return requested == "preview" || requested == "sync" || (requested == "" && due && !held)
+}
+
+func dnsAbandonedReport(c dnsConfig, mode, activeStart string, held bool, now time.Time) dnsReport {
+	started, err := time.Parse(time.RFC3339Nano, activeStart)
 	if err != nil {
+		started = now // Legacy workers recorded no start; this is detection time.
+	}
+	if mode != "preview" {
+		mode = "sync" // Legacy running flags did not distinguish preview from publish.
+		held = true
+	}
+	r := dnsReport{Mode: mode, Domain: c.Domain, Config: c, StartedAt: started, FinishedAt: &now,
+		Interrupted: true, ReconciliationRequired: held, Warning: "上次预览未保存，没有执行云端写入。"}
+	if held {
+		r.Warning = dnsReconcile
+	}
+	return r
+}
+
+type dnsOutcomeStore interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+// The session lock and exact active-start marker fence the current owner. A
+// single PostgreSQL statement either saves BOTH settings and history or neither.
+// Keep retention work out of this boundary; never retry an ambiguous response.
+const saveDNSOutcomeSQL = `WITH finished AS (
+ UPDATE dns_settings SET running=false,requested=CASE WHEN $6::boolean AND requested='sync' THEN '' ELSE requested END,
+ report=$1,next_run_at=now()+make_interval(secs=>$2)
+ WHERE id AND running AND COALESCE(report->>'active_started_at','')=$5 RETURNING 1
+) INSERT INTO dns_sync_runs(started_at,report) SELECT $3,$4 FROM finished`
+
+func saveDNSOutcome(parent context.Context, db dnsOutcomeStore, report dnsReport, retry int, activeStart string) error {
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return fmt.Errorf("编码状态: %w", err)
+	}
+	history, err := json.Marshal(dnsHistoryReport(report))
+	if err != nil {
+		return fmt.Errorf("编码历史: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), dnsOutcomeTimeout)
+	defer cancel()
+	tag, err := db.Exec(ctx, saveDNSOutcomeSQL, string(raw), retry, report.StartedAt, string(history), activeStart, report.ReconciliationRequired)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("执行标记已更换；未覆盖状态或追加历史")
+	}
+	return nil
+}
+
+func (a *app) finishDNSRun(parent context.Context, db dnsOutcomeStore, report dnsReport, retry int, activeStart string) {
+	if err := saveDNSOutcome(parent, db, report, retry, activeStart); err != nil {
+		ack := 0
+		for _, rec := range report.Records {
+			if rec.Applied && (rec.Action == "create" || rec.Action == "update" || rec.Action == "delete") {
+				ack++
+			}
+		}
+		log.Printf("保存 DNS 任务结果未确认，不自动重放: mode=%s started_at=%s provider_acknowledged_records=%d err=%v",
+			report.Mode, report.StartedAt.Format(time.RFC3339Nano), ack, err)
 		return
 	}
-	defer tx.Rollback(finishCtx)
-	if _, err = tx.Exec(finishCtx, "UPDATE dns_settings SET running=false,report=$1,next_run_at=now()+make_interval(secs=>$2) WHERE id", string(raw), retry); err != nil {
+	// Housekeeping is best effort; a slow prune cannot roll back a saved outcome.
+	ctx, cancel := context.WithTimeout(parent, dnsHistoryTimeout)
+	defer cancel()
+	if ctx.Err() != nil {
 		return
 	}
-	if _, err = tx.Exec(finishCtx, "INSERT INTO dns_sync_runs(started_at,report) VALUES($1,$2)", report.StartedAt, string(historyRaw)); err != nil {
+	if _, err := db.Exec(ctx, "DELETE FROM dns_sync_runs WHERE id NOT IN (SELECT id FROM dns_sync_runs ORDER BY id DESC LIMIT 100)"); err != nil {
+		log.Printf("DNS 结果已保存；清理旧历史失败: %v", err)
 		return
 	}
-	_, _ = tx.Exec(finishCtx, "DELETE FROM dns_sync_runs WHERE id NOT IN (SELECT id FROM dns_sync_runs ORDER BY id DESC LIMIT 100)")
-	// The available-IP status reads only the newest sync snapshot. Keep its
-	// applied records and strip all heavy plan lists from older history rows.
-	_, _ = tx.Exec(finishCtx, `UPDATE dns_sync_runs SET report=report-'records'-'candidates'
+	if _, err := db.Exec(ctx, `UPDATE dns_sync_runs SET report=report-'records'-'candidates'
  WHERE report ?| ARRAY['records','candidates']
  AND id<>COALESCE((SELECT id FROM dns_sync_runs WHERE report->>'mode'='sync'
- AND jsonb_array_length(COALESCE(report->'records','[]'::jsonb))>0 ORDER BY id DESC LIMIT 1),-1)`)
-	if err = tx.Commit(finishCtx); err != nil {
-		log.Printf("保存 DNS 任务失败: %v", err)
+ AND jsonb_array_length(COALESCE(report->'records','[]'::jsonb))>0 ORDER BY id DESC LIMIT 1),-1)`); err != nil {
+		log.Printf("DNS 结果已保存；压缩旧历史失败: %v", err)
 	}
 }
 
@@ -443,6 +565,10 @@ func (a *app) dnsCachedCountries(ctx context.Context, ips []string) (map[string]
 }
 
 func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, provider dnsProvider) error {
+	return a.executeDNSWithFence(ctx, c, report, provider, nil)
+}
+
+func (a *app) executeDNSWithFence(ctx context.Context, c dnsConfig, report *dnsReport, provider dnsProvider, beforeApply func(context.Context) error) error {
 	report.Warning = ""
 	var err error
 	if provider == nil {
@@ -575,6 +701,22 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 	if report.Mode == "preview" {
 		return nil
 	}
+	if err := applyDNSPlan(ctx, c, report, provider, zone, remote, a.db, beforeApply); err != nil {
+		return err
+	}
+	sort.Slice(report.Candidates, func(i, j int) bool { return report.Candidates[i].IP < report.Candidates[j].IP })
+	return nil
+}
+
+// Providers can implement one Apply with several remote writes. Even a timeout or
+// a transport error does not prove that none of them happened.
+func applyDNSPlan(ctx context.Context, c dnsConfig, report *dnsReport, provider dnsProvider, zone string, remote []dnsRemoteRecord, db dnsOutcomeStore, beforeApply func(context.Context) error) (err error) {
+	attempted := false
+	defer func() {
+		if attempted && err != nil {
+			report.ReconciliationRequired = true
+		}
+	}()
 	var latest []dnsRemoteRecord
 	for i := range report.Records {
 		r := &report.Records[i]
@@ -596,22 +738,30 @@ func (a *app) executeDNS(ctx context.Context, c dnsConfig, report *dnsReport, pr
 				r.Reason = "云端解析在检查期间发生变化，下轮重新核对"
 				continue
 			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if beforeApply != nil {
+				if err := beforeApply(ctx); err != nil {
+					return err
+				}
+			}
+			attempted = true
 			if err = provider.Apply(ctx, zone, *r, c.TTL); err != nil {
-				r.Reason = "云端写入失败"
-				return fmt.Errorf("同步 %s %s 失败：%w", r.Name, r.Type, err)
+				r.Reason = "云端写入结果未确认，可能已部分生效"
+				return fmt.Errorf("同步 %s %s 结果未确认：%w", r.Name, r.Type, err)
 			}
 		}
 		r.Applied = true
 		if r.Action == "delete" {
-			_, err = a.db.Exec(ctx, "DELETE FROM dns_managed_records WHERE domain=$1 AND name=$2 AND type=$3 AND zone_id=$4", c.Domain, r.Name, r.Type, zone)
+			_, err = db.Exec(ctx, "DELETE FROM dns_managed_records WHERE domain=$1 AND name=$2 AND type=$3 AND zone_id=$4", c.Domain, r.Name, r.Type, zone)
 		} else {
-			_, err = a.db.Exec(ctx, "INSERT INTO dns_managed_records(domain,name,type,zone_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING", c.Domain, r.Name, r.Type, zone)
+			_, err = db.Exec(ctx, "INSERT INTO dns_managed_records(domain,name,type,zone_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING", c.Domain, r.Name, r.Type, zone)
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("本地 DNS 托管状态未确认 (%s %s): %w", r.Name, r.Type, err)
 		}
 	}
-	sort.Slice(report.Candidates, func(i, j int) bool { return report.Candidates[i].IP < report.Candidates[j].IP })
 	return nil
 }
 
