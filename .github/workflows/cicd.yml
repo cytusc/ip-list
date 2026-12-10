@@ -53,6 +53,7 @@ jobs:
           node --experimental-strip-types --test scripts/tests/probe-history.test.mjs
       - name: Check deployment retention
         run: |
+          python3 -m unittest discover -s scripts/tests -p 'test_capacity_guard.py'
           python3 -m unittest discover -s scripts/tests -p 'test_cleanup_deployments.py'
           python3 -m unittest discover -s scripts/tests -p 'test_install_nightly.py'
           python3 -m unittest discover -s scripts/tests -p 'test_db_diagnostics.py'
@@ -65,7 +66,16 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y postgresql-client-17
           export PATH="/usr/lib/postgresql/17/bin:$PATH"
-          python3 -m unittest discover -s scripts/tests -p 'test_daily_maintenance.py'
+          # Verify FULL only where the guard can see the actual data/index/WAL mounts of this disposable DB.
+          container="${{ job.services.postgres.id }}"
+          docker exec --user root "$container" sh -ec 'command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y --no-install-recommends python3; }'
+          docker exec --user root "$container" mkdir -p /opt/ip-list-ci/scripts/tests
+          for f in scripts/capacity_guard.py scripts/daily-maintenance.sh scripts/tests/test_daily_maintenance.py; do
+            docker cp "$f" "$container:/opt/ip-list-ci/$f"
+          done
+          docker exec --user root "$container" python3 -I /opt/ip-list-ci/scripts/capacity_guard.py lock-dir
+          docker exec --user postgres -e TEST_DATABASE_URL="$TEST_DATABASE_URL" "$container" \
+            python3 -m unittest discover -s /opt/ip-list-ci/scripts/tests -p 'test_daily_maintenance.py'
           go -C backend test ./internal/ipguard -run '^TestAutomaticFullScanBackoff$' -count=1
       - name: Check backend
         run: |
@@ -148,7 +158,10 @@ jobs:
           }
           trap cleanup_remote EXIT
           ssh "${ssh_options[@]}" -p "$port" "$target" "install -d -m 700 '$remote_dir'"
-          scp "${ssh_options[@]}" -P "$port" "dist/ip-list-$REVISION.tar.gz" "dist/ip-list-$REVISION.tar.gz.sha256" scripts/deploy-release.sh scripts/cleanup-deployments.py "$target:$remote_dir/"
+          # Upload the small trusted helpers first. The bulk archive is admitted and streamed on its own mount.
+          scp "${ssh_options[@]}" -P "$port" "dist/ip-list-$REVISION.tar.gz.sha256" scripts/deploy-release.sh scripts/cleanup-deployments.py scripts/capacity_guard.py "$target:$remote_dir/"
+          size=$(stat -c %s -- "dist/ip-list-$REVISION.tar.gz")
+          ssh "${ssh_options[@]}" -p "$port" "$target" "python3 -I '$remote_dir/capacity_guard.py' receive '$remote_dir/ip-list-$REVISION.tar.gz' '$size'" < "dist/ip-list-$REVISION.tar.gz"
           ssh "${ssh_options[@]}" -p "$port" "$target" "bash '$remote_dir/deploy-release.sh' '$REVISION' '$remote_dir/ip-list-$REVISION.tar.gz'"
       - name: Deployment summary
         env:

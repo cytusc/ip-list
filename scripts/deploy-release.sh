@@ -19,7 +19,7 @@ probes = {"bin/latency-probe/latency-probe-" + target + ext for target in
           ("linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64", "windows-amd64.exe", "windows-arm64.exe")
           for ext in ("", ".gz")}
 scripts = {"scripts/" + name for name in ("deploy-release.sh", "cleanup-deployments.py", "daily-maintenance.sh",
-           "install-nightly.py", "db-diagnostics.py", "latency-probe/install.sh", "latency-probe/install.ps1",
+           "install-nightly.py", "db-diagnostics.py", "capacity_guard.py", "latency-probe/install.sh", "latency-probe/install.ps1",
            "systemd/ip-list-web.service", "systemd/ip-list-worker.service", "systemd/ip-list-db-diagnostics.service")}
 required = executables | metadata | probes | scripts | {"out/index.html", "out/login/index.html"}
 allowed_dirs = {"bin", "bin/latency-probe", "out", "scripts", "scripts/latency-probe", "scripts/systemd"}
@@ -77,9 +77,11 @@ if [[ "${1:-}" == --verify ]]; then verify=1; shift; fi
 [[ $# -eq 2 && "$1" =~ ^[a-f0-9]{40}$ ]] || die "Usage: deploy-release.sh [--verify] COMMIT_SHA ARCHIVE"
 revision=$1
 archive=$(realpath -e -- "$2")
+capacity_script="$(dirname "$(realpath -e -- "$0")")/capacity_guard.py"
 if (( verify )); then
   scratch=$(mktemp -d)
   trap 'rm -rf -- "$scratch"' EXIT
+  python3 -I "$capacity_script" release "$archive" "$scratch"
   unpack_release "$scratch"
   echo "Verified release $revision: isolated out/ plus six probe downloads and application files"
   exit 0
@@ -112,18 +114,21 @@ backup_root=/opt/ip-list-backups/cicd
 unit_dir=/etc/systemd/system
 deployer=$(realpath -e -- "$0")
 cleanup_script="$(dirname "$deployer")/cleanup-deployments.py"
-for file in "$deployer" "$cleanup_script" "$archive" "$archive.sha256" "$env_file"; do
+for file in "$deployer" "$cleanup_script" "$capacity_script" "$archive" "$archive.sha256" "$env_file"; do
   trusted_path "$file"; [[ -f "$file" ]] || die "Expected regular file: $file"
 done
 grep -q '^CONTROL_INTERNAL_TOKEN=.' "$env_file" || die "Missing CONTROL_INTERNAL_TOKEN in $env_file"
 id ipguard >/dev/null
-for tool in curl systemd-run systemctl pg_dump pg_restore runuser python3 flock; do command -v "$tool" >/dev/null; done
+for tool in curl systemd-run systemctl pg_dump pg_restore psql runuser python3 flock; do command -v "$tool" >/dev/null; done
 # Keep the previous deployer's lock without opening a pre-existing symlink for writing.
 lock_file=/run/lock/ip-list-deploy.lock
 if [[ ! -e "$lock_file" ]]; then (set -o noclobber; : > "$lock_file") 2>/dev/null || [[ -f "$lock_file" ]]; fi
 trusted_path "$lock_file"; [[ -f "$lock_file" ]] || die "Not a regular deploy lock"
 exec 9<"$lock_file"
 flock -n 9 || die "Another deployment is running"
+shared_lock=$(python3 -I "$capacity_script" lock-dir)
+exec 8<"$shared_lock"; flock -xn 8 || die "Another release/backup/maintenance capacity operation is running"
+python3 -I "$capacity_script" floor "$release_root" "$backup_root" "$unit_dir" /usr/local/sbin
 for dir in "$release_root" "$(dirname "$backup_root")" "$backup_root"; do
   if [[ ! -e "$dir" && ! -L "$dir" ]]; then
     trusted_path "$(dirname "$dir")"
@@ -150,6 +155,7 @@ health() {
 }
 previous=''
 if [[ -L "$current" ]]; then previous=$(readlink -f -- "$current"); fi
+python3 -I "$capacity_script" release "$archive" "$release_root"
 staging=$(mktemp -d "$release_root/.staging.XXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 unpack_release "$staging"
@@ -184,8 +190,16 @@ if [[ -e "$release_dir" || -L "$release_dir" ]]; then
     echo "Release $revision is already deployed and healthy"; exit 0
   fi
 fi
-# Keep staging, selected and fallback releases safe. Don't prune before checking a candidate.
-python3 -I "$cleanup_script"
+# Do not prune usable releases/backups to make a capacity check pass.
+guard_database() {
+  systemd-run --quiet --wait --pipe --collect --property="EnvironmentFile=$env_file" \
+    /usr/bin/python3 -I "$capacity_script" database "$@"
+}
+if (( needs_migration )); then
+  budget=$(guard_database deploy --backup "$backup_root") || die "Backup/init preflight refused before stopping services"
+  IFS=$'\t' read -r database_target dump_budget <<< "$budget"
+  [[ "$dump_budget" =~ ^[1-9][0-9]*$ && "$database_target" == host=/* ]] || die "Invalid backup budget or target"
+fi
 snapshot=$(mktemp -d "$backup_root/deploy-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
 services=(worker web api)
 files=(ip-list-worker.service ip-list-web.service ip-list-worker.service.d/release.conf ip-list-web.service.d/release.conf)
@@ -230,14 +244,15 @@ for file in "${files[@]}"; do
 done
 
 if (( needs_migration )); then
-  database_name=$(systemd-run --quiet --wait --pipe --collect --property="EnvironmentFile=$env_file" \
-    /usr/bin/python3 -c 'import os, urllib.parse; print(urllib.parse.unquote(urllib.parse.urlsplit(os.environ["DATABASE_URL"]).path[1:]))')
-  [[ -n "$database_name" ]] || die "Missing database name"
-  runuser -u postgres -- pg_dump --format=custom --dbname="$database_name" > "$snapshot/database.dump.partial"
+  runuser -u postgres -- pg_dump --format=custom --dbname="$database_target" \
+    | python3 -I "$capacity_script" dump-stream "$snapshot/database.dump.partial" "$dump_budget"
   pg_restore --list "$snapshot/database.dump.partial" >/dev/null
   chmod 0600 "$snapshot/database.dump.partial"; mv "$snapshot/database.dump.partial" "$snapshot/database.dump"
 else
   echo "Trusted database fingerprint unchanged; skipping backup and migration"
+fi
+if (( needs_migration )); then
+  guard_database init || die "Post-backup database space check refused before stopping services"
 fi
 if [[ ! -d "$release_dir" ]]; then
   chown -R root:root -- "$staging"
@@ -246,7 +261,7 @@ if [[ ! -d "$release_dir" ]]; then
 fi
 
 # Only application units are changed. Keep original files plus enablement and running state.
-transaction=0; committed=0; switched=0
+transaction=0; committed=0; switched=0; capacity_blocked=0
 rollback() {
   local status=$? unit service file rollback_failed=0
   trap - EXIT
@@ -296,7 +311,7 @@ rollback() {
     if [[ -f "$snapshot/database.dump" ]]; then echo "Database backup (not restored): $snapshot/database.dump" >&2; fi
   fi
   rm -rf -- "$staging"
-  if (( ! rollback_failed )); then
+  if (( ! rollback_failed && ! capacity_blocked )); then
     python3 -I "$cleanup_script" || echo "Retention cleanup failed; inspect server storage" >&2
   fi
   exit "$status"
@@ -312,6 +327,7 @@ for service in web worker api; do
 done
 if [[ "${enabled[api]}" == enabled ]]; then systemctl disable ip-list-api.service >/dev/null; fi
 if (( needs_migration )); then
+  if ! guard_database init; then capacity_blocked=1; die "Final database space check refused before initialization"; fi
   systemd-run --quiet --wait --pipe --collect --property="EnvironmentFile=$env_file" \
     --property=User=ipguard --property=Group=ipguard --property="WorkingDirectory=$release_dir" \
     "$release_dir/bin/ipguard-worker" -init
@@ -376,7 +392,9 @@ fi
 if systemctl cat ip-list-daily-scan.service >/dev/null 2>&1; then
   systemctl stop ip-list-daily-scan.service || echo "Warning: could not stop legacy scan service" >&2
 fi
-if ! (install -m 0755 "$release_dir/scripts/daily-maintenance.sh" /usr/local/sbin/ip-list-daily-maintenance.next \
+if ! (install -m 0644 "$release_dir/scripts/capacity_guard.py" /usr/local/sbin/ip-list-capacity-guard.next \
+  && mv -fT -- /usr/local/sbin/ip-list-capacity-guard.next /usr/local/sbin/ip-list-capacity-guard \
+  && install -m 0755 "$release_dir/scripts/daily-maintenance.sh" /usr/local/sbin/ip-list-daily-maintenance.next \
   && mv -fT -- /usr/local/sbin/ip-list-daily-maintenance.next /usr/local/sbin/ip-list-daily-maintenance); then
   echo "Warning: daily maintenance setup failed after application commit" >&2
 fi

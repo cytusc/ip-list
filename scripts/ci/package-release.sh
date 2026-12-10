@@ -21,7 +21,7 @@ for name in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64 windows-amd64.exe 
     install -m 0644 "$file" "$stage/$file"
   done
 done
-for file in scripts/latency-probe/install.{sh,ps1} scripts/{deploy-release.sh,daily-maintenance.sh,cleanup-deployments.py,db-diagnostics.py,install-nightly.py} scripts/systemd/{ip-list-web,ip-list-worker,ip-list-db-diagnostics}.service; do
+for file in scripts/latency-probe/install.{sh,ps1} scripts/{deploy-release.sh,daily-maintenance.sh,capacity_guard.py,cleanup-deployments.py,db-diagnostics.py,install-nightly.py} scripts/systemd/{ip-list-web,ip-list-worker,ip-list-db-diagnostics}.service; do
   install -m 0644 "$file" "$stage/$file"
 done
 printf '%s\n' "$revision" > "$stage/REVISION"

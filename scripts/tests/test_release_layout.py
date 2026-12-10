@@ -43,7 +43,7 @@ class ReleaseLayoutTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         for name in ("scripts/ci/package-release.sh", "scripts/deploy-release.sh", "scripts/daily-maintenance.sh",
-                     "scripts/cleanup-deployments.py", "scripts/install-nightly.py", "scripts/db-diagnostics.py",
+                     "scripts/cleanup-deployments.py", "scripts/capacity_guard.py", "scripts/install-nightly.py", "scripts/db-diagnostics.py",
                      "scripts/latency-probe/install.sh", "scripts/latency-probe/install.ps1",
                      "scripts/systemd/ip-list-web.service", "scripts/systemd/ip-list-worker.service",
                      "scripts/systemd/ip-list-db-diagnostics.service"):

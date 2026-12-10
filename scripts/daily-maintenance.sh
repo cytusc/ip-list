@@ -6,6 +6,13 @@ export PGDATABASE="${PGDATABASE:-ipguard}"
 export PGCONNECT_TIMEOUT=10
 export PGOPTIONS='-c lock_timeout=2s -c statement_timeout=120s'
 psql_cmd=(psql -X -v ON_ERROR_STOP=1)
+here=$(dirname "$(realpath -e -- "$0")")
+guard="$here/capacity_guard.py"
+[[ -f "$guard" ]] || guard="$here/ip-list-capacity-guard"
+shared_lock=$(python3 -I "$guard" lock-dir)
+exec 8<"$shared_lock"; flock -xn 8 || { echo "Release/backup/maintenance lock busy" >&2; exit 1; }
+# Fail before retention DELETE, ordinary VACUUM, extension creation or FULL/dump writes.
+python3 -I "$guard" database retention
 
 "${psql_cmd[@]}" <<'SQL'
 BEGIN;
@@ -27,20 +34,24 @@ SELECT c.relname FROM pg_class c
 CROSS JOIN LATERAL pgstattuple_approx(c.oid::regclass) s
 WHERE c.oid IN ('node_ip_pool'::regclass,'cf_ip_pool'::regclass,'cf_results'::regclass)
  AND pg_relation_size(c.oid)>=64*1024*1024 AND s.approx_free_percent>=50
-ORDER BY c.relname;
+ORDER BY pg_total_relation_size(c.oid) DESC, c.relname;
 SQL
 )
 if [[ -n "$tables" ]]; then
   backup_dir=${MAINTENANCE_BACKUP_DIR:-/var/lib/postgresql/ip-list-maintenance}
+  largest=${tables%%$'\n'*}
+  dump_budget=$(python3 -I "$guard" database backup --backup "$backup_dir" --table "$largest")
+  [[ "$dump_budget" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid backup estimate" >&2; exit 1; }
   mkdir -p "$backup_dir"
   backup="$backup_dir/maintenance-$(date -u +%Y%m%dT%H%M%SZ).dump"
-  pg_dump -Fc > "$backup.partial"
+  pg_dump -Fc | python3 -I "$guard" dump-stream "$backup.partial" "$dump_budget"
   pg_restore --list "$backup.partial" >/dev/null
   mv "$backup.partial" "$backup"
   echo "Database backup: $backup"
   while IFS= read -r table; do
     case "$table" in
       node_ip_pool|cf_ip_pool|cf_results)
+        python3 -I "$guard" database full --table "$table"
         echo "Reclaiming disk space: $table"
         "${psql_cmd[@]}" -c "VACUUM (FULL, ANALYZE) $table;" ;;
       *) echo "Unexpected table: $table" >&2; exit 1 ;;

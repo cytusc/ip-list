@@ -53,7 +53,7 @@
 
 首次部署前的 `/opt/ip-list` 源码安装保留；第一次部署失败可直接恢复原服务。自动恢复只切回应用版本，**不会自动还原数据库**。数据库变更需要兼容旧版应用；不兼容的迁移应安排维护和人工恢复。数据库备份包含敏感数据，目录仅允许 root 访问。
 
-每次部署前后自动清理：
+在部署成功或应用回退完成后按原有策略清理；不会为通过[容量门槛](capacity-guard.md)而删除文件：
 
 - 发布目录只保留 `/opt/ip-list-current` 和 `/opt/ip-list-previous` 指向的当前及上一版；失败的新版本在恢复旧版后删除。
 - CI/CD 数据库备份只保留最近 3 份完整备份，残缺备份自动删除；其他目录中的历史备份不受此规则影响。
@@ -67,7 +67,7 @@
 bash scripts/deploy-release.sh <完整提交SHA> /path/to/ip-list-<完整提交SHA>.tar.gz
 ```
 
-`deploy-release.sh` 和同目录的 `cleanup-deployments.py` 必须从已认证的发布来源一起获取，放在 root 独占写入的目录。切勿以 root 身份运行旧 `ipguard` 可写发布目录内的脚本。手动回退会比较数据库指纹，变化时执行初始化/迁移，需先确认版本兼容。
+`deploy-release.sh`、`cleanup-deployments.py`、`capacity_guard.py` 必须从已认证的发布来源一起获取并放在同一个只允许 root 写入的目录。切勿以 root 身份运行旧 `ipguard` 可写发布目录内的脚本。手动回退会比较数据库指纹，变化时执行初始化/迁移，需先确认版本兼容。
 
 查看当前版本及运行状态：
 

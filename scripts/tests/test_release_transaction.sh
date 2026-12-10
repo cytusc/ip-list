@@ -31,8 +31,8 @@ unshare --user --map-root-user --mount --propagation private --net --fork bash -
 set -euo pipefail
 tmp=$1; here=$2; jail="$tmp/jail"
 mkdir "$jail"
-mount -t tmpfs -o size=128m tmpfs "$jail"
-mkdir -p "$jail"/{usr,etc/systemd/system,opt,run/lock,var/tmp/ip-list-cicd/1-1,sim/bin,sim/state,tmp,dev}
+mount -t tmpfs -o size=2g tmpfs "$jail"
+mkdir -p "$jail"/{usr,etc/systemd/system,opt,run/lock,var/lib,var/tmp/ip-list-cicd/1-1,sim/bin,sim/state,tmp,dev}
 # Only tool directories are imported, read-only. Never bind the host root, /etc, /opt or /var.
 for dir in /usr/bin /usr/lib /usr/lib64 /lib /lib64 /bin /sbin /usr/sbin /usr/share; do
   [[ -e "$dir" ]] || continue
@@ -46,7 +46,8 @@ touch "$jail/dev/null"; mount --bind /dev/null "$jail/dev/null"
 printf 'root:x:0:0::/root:/bin/bash\nipguard:x:999:999::/tmp:/bin/false\npostgres:x:998:998::/tmp:/bin/false\n' > "$jail/etc/passwd"
 printf 'root:x:0:\nipguard:x:999:\npostgres:x:998:\n' > "$jail/etc/group"
 printf 'CONTROL_INTERNAL_TOKEN=dummy\n' > "$jail/etc/ip-list.env"
-cp "$here"/scripts/{deploy-release.sh,cleanup-deployments.py} "$tmp"/ip-list-*.tar.gz* "$jail/var/tmp/ip-list-cicd/1-1/"
+printf 'RESERVE_MIB=64\nRESERVE_PERCENT=1\n' > "$jail/etc/ip-list-capacity.conf"
+cp "$here"/scripts/{deploy-release.sh,cleanup-deployments.py,capacity_guard.py} "$tmp"/ip-list-*.tar.gz* "$jail/var/tmp/ip-list-cicd/1-1/"
 cat > "$jail/sim/bin/systemctl" <<'MOCK'
 #!/bin/bash
 set -eu
@@ -85,11 +86,17 @@ esac
 MOCK
 cat > "$jail/sim/bin/systemd-run" <<'MOCK'
 #!/bin/bash
-if [[ "${@: -1}" == -init ]]; then echo init >> /sim/inits; else echo fixture; fi
+case "$*" in
+  *"capacity_guard.py database deploy"*) printf 'host=/run/postgresql port=5432 dbname=fixture user=postgres\t67108864\n';;
+  *"capacity_guard.py database init"*) [[ ! -e /sim/fail-capacity ]];;
+  *"-init") echo init >> /sim/inits;;
+  *) exit 3;;
+esac
 MOCK
 printf '#!/bin/bash\necho fake-dump\n' > "$jail/sim/bin/runuser"
 printf '#!/bin/bash\ntest -s "${@: -1}"\n' > "$jail/sim/bin/pg_restore"
 printf '#!/bin/bash\nexit 1\n' > "$jail/sim/bin/pg_dump"
+printf '#!/bin/bash\nexit 2\n' > "$jail/sim/bin/psql"
 printf '#!/bin/bash\nexit 0\n' > "$jail/sim/bin/sleep"
 chmod +x "$jail"/sim/bin/*
 # All fixed production paths below exist only inside the private filesystem.
@@ -98,6 +105,10 @@ set -euo pipefail
 cd /var/tmp/ip-list-cicd/1-1
 a=$(printf 'a%.0s' {1..40}); b=$(printf 'b%.0s' {1..40})
 deploy() { bash ./deploy-release.sh "$1" "./ip-list-$1.tar.gz"; }
+touch /sim/fail-capacity
+if deploy "$a"; then echo "capacity-denied deployment unexpectedly succeeded"; exit 1; fi
+test ! -e /opt/ip-list-current; test ! -e /sim/inits; test ! -e /sim/state/ip-list-worker.active
+rm /sim/fail-capacity
 touch /sim/fail-health
 if deploy "$a"; then echo "fresh deployment unexpectedly succeeded"; exit 1; fi
 test ! -e /opt/ip-list-current && test ! -L /opt/ip-list-current
