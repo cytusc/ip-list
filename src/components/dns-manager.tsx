@@ -88,7 +88,7 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
           <div className="hidden size-12 shrink-0 items-center justify-center rounded-2xl border border-blue-100 bg-white text-blue-600 shadow-sm sm:flex"><Globe className="size-6" /></div>
           <div><div className="mb-2 flex flex-wrap items-center gap-2"><span className="text-[11px] font-semibold tracking-widest text-blue-700">DNS CONTROL</span><Badge variant="outline" className={cn("gap-1 border-0 text-[11px]", status.credentials_ready ? "bg-emerald-50 text-emerald-700" : "bg-amber-50 text-amber-800")}><ShieldCheck className="size-3" />{status.credentials_ready ? `${dnsProviderLabel(status.config.provider)} 凭据已配置` : `待配置 ${dnsProviderLabel(status.config.provider)}`}</Badge></div>
             <h1 className="text-2xl font-semibold tracking-tight">域名解析</h1>
-            <p className="mt-2 max-w-xl text-sm leading-6 text-muted-foreground">复用连通性检测结果，筛选符合延迟与网速要求的 IP，按地区同步解析。</p>
+            <p className="mt-2 max-w-xl text-sm leading-6 text-muted-foreground">普通节点按地区、线路和下载速度筛选；SaaS 网站单独验证业务地址的 HTTPS 可用性。</p>
           </div>
         </div>
         <div className="flex gap-2 self-center"><Button variant="outline" className="bg-white" disabled={pending || busy || dirty || !status.credentials_ready} onClick={() => run("preview")}><Search />预览变化</Button><Button disabled={pending || busy || dirty || !status.credentials_ready} onClick={() => run("sync")}><RefreshCw className={cn(busy && "animate-spin motion-reduce:animate-none")} />立即同步</Button></div>
@@ -157,11 +157,11 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
       </fieldset>
       <fieldset disabled={pending || busy} className="space-y-4 rounded-lg border bg-slate-50/50 p-4">
         <div className="flex items-center justify-between gap-4"><div><Label htmlFor="dns-website-enabled">SaaS 网站优选</Label><p className="mt-1 text-xs text-muted-foreground">向 url.{config.domain || "托管域名"} 发布符合地区要求的 HTTPS 可用 IP。</p></div><Switch id="dns-website-enabled" checked={!!config.website_enabled} onCheckedChange={v => update("website_enabled", v)} /></div>
-        {config.website_enabled && <div className="space-y-2"><Label htmlFor="dns-website-url">实际业务 HTTPS 检测地址</Label><Input id="dns-website-url" type="url" required value={config.website_url || ""} placeholder="https://status.icu.im/" onChange={e => update("website_url", e.target.value)} /><p className="text-xs leading-5 text-muted-foreground">复用各地区探针近期真实 HTTPS 结果：指定候选 IP，保留业务域名 Host/SNI，验证证书及 HTTP 200–399 响应。所有启用探针持续通过且覆盖至少两个地区后，按 HTTPS 延迟最多选 3 个 IP。请先升级探针并填写实际地区；证书错误停止准入，超时复测、持续失败后退出；探针离线或证据不足保留原解析。</p></div>}
-        <p className="text-xs leading-5 text-muted-foreground">使用香港、日本、新加坡已通过该地址检测的 IP，按每组数量上限同步；没有合格替代 IP 时保留已有解析。</p>
+        {config.website_enabled && <div className="space-y-2"><Label htmlFor="dns-website-url">实际业务 HTTPS 检测地址</Label><Input id="dns-website-url" type="url" required value={config.website_url || ""} placeholder="https://status.icu.im/" onChange={e => update("website_url", e.target.value)} /><p className="text-xs leading-5 text-muted-foreground">探针连接候选 IP，保留业务域名 Host/SNI，验证证书并检查 HTTP 200–399 响应。所有启用探针都须持续通过，且覆盖至少两个地区。证书错误不通过；离线、样本不足或过期不能算通过。</p></div>}
+        <p className="text-xs leading-5 text-muted-foreground">网站候选仅限香港、日本、新加坡，不使用普通节点的下载速度门槛。每组最多发布 3 个 IP；没有合格替代 IP 时保留原解析。</p>
       </fieldset>
-      <p className="text-xs leading-6 text-muted-foreground">普通地区子域名复用已通过证书验证的连通性结果，直接按可用 IP 列表地区归组，并按每组数量上限同步。同步不再按测速和延迟门槛二次筛选，不等待探针采样、重复连通性检测或恢复观察。</p>
-      <p className="text-xs leading-6 text-muted-foreground">{config.provider === "huawei" ? "华为云：国家/地区和 URL 子域名的默认线路最多发布 3 个 T1 IP；T2 按达标探针分别发布到电信、联通线路，运营商线路使用每组 IP 上限，不新增移动线路。默认记录不会在专线 IP 故障时自动接替专线记录。" : "接管对应国家或地区的默认解析，保留其他线路和其他子域名。"}没有合格替代 IP 时保留已有解析。关闭定时同步会保留当前解析。</p>
+      <p className="text-xs leading-6 text-muted-foreground">普通节点须通过连通性和线路筛选，且下载测速成功：新加坡至少 3 MiB/s，其他地区至少 5 MiB/s。「可用 IP」页的速度标记与 DNS 发布门槛不同。</p>
+      <p className="text-xs leading-6 text-muted-foreground">{config.provider === "huawei" ? "华为云：默认线路最多发布 3 个 T1；电信、联通按每组上限分别发布本线路的 T2，不新增移动线路。已有运营商记录没有合格 T2 时，优先用同地区合格 T1；仍无本地替代时，已有地区 A 记录可依次使用香港、日本的合格 IP 兜底。已发布的本地 T1 正在复查时，优先保留，不切到外区。" : "Cloudflare：普通节点须为 T1，并通过同地区的延迟筛选；只更新默认线路，保留其他线路和非托管子域名。"}没有合格替代 IP 时保留原解析；关闭定时同步不会删除记录。</p>
       <div className="flex flex-wrap items-center justify-between gap-3"><span className="text-xs text-muted-foreground">{dirty ? "配置有修改，请先保存再预览或同步。" : config.enabled ? `下次同步：${timeText(status.next_run_at)}` : "定时同步已关闭，可手动预览或同步。"}</span>
         <Button type="submit" disabled={pending || busy || !dirty}>{pending && <Loader2 className="animate-spin" />}保存策略</Button>
       </div>
