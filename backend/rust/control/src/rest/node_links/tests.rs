@@ -4,6 +4,22 @@ const IP: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 7);
 const SOURCE: &str = "original.example";
 const ID: &str = "11111111-1111-4111-8111-111111111111"; // same synthetic fixture as Go
 
+#[tokio::test]
+async fn blacklist_vetoes_node_cf_and_combined_export_paths() {
+    let Ok(dsn) = std::env::var("TEST_DATABASE_URL") else {
+        return;
+    };
+    let config: tokio_postgres::Config = dsn.parse().unwrap();
+    assert!(config
+        .get_dbname()
+        .is_some_and(|name| name.ends_with("_test")));
+    let (client, connection) = config.connect(tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let fixture =
+        include_str!("exportable_ip_test.sql").replace("/* EXPORTABLE_IP */", EXPORTABLE_IP);
+    client.batch_execute(&fixture).await.unwrap();
+}
+
 fn fields(uri: &Url) -> BTreeMap<String, String> {
     uri.query_pairs().into_owned().collect()
 }

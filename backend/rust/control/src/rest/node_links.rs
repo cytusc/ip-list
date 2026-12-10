@@ -1,6 +1,9 @@
 use std::{collections::BTreeMap, net::Ipv4Addr};
 use url::Url;
 
+// The blacklist is live policy, not evidence from the last successful probe or snapshot.
+pub(super) const EXPORTABLE_IP: &str = include_str!("node_links/exportable_ip.sql");
+
 // Unlike query values, userinfo and host strings treat '+' and '&' literally.
 fn decode_component(value: &str) -> String {
     super::url_decode(&value.replace('+', "%2B").replace('&', "%26"))

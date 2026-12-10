@@ -3370,7 +3370,7 @@ async fn available_ip_links(
     };
     let available: bool = match client
         .query_one(
-            "SELECT EXISTS(SELECT 1 FROM available_node_ip_pool WHERE ip=$1::text::inet) OR EXISTS(SELECT 1 FROM cf_ip_pool WHERE available AND ip=$1::text::inet)",
+            node_links::EXPORTABLE_IP,
             &[&ip.to_string()],
         )
         .await
