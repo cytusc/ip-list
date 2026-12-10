@@ -143,7 +143,7 @@ func TestDNSNodeRegionalRecheckOrder(t *testing.T) {
 }
 
 func TestDNSNodeRenewsLiveRegionalProof(t *testing.T) {
-	now := time.Now()
+	now := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	const live, expired = "1.1.1.1", "1.0.0.1"
 	history := map[string]nodeCheckHistory{
 		live:    {now.Add(-13 * time.Minute), true},
@@ -167,8 +167,16 @@ func TestDNSNodeRenewsLiveRegionalProof(t *testing.T) {
 			}
 		}
 	}
-	// Fill a worker batch with slow alternatives. Only the live entrance can finish in time.
-	items := []dnsCandidate{{IP: expired}, {IP: "8.8.8.1"}, {IP: "8.8.8.2"}, {IP: "8.8.8.3"}, {IP: "8.8.8.4"}, {IP: live}}
+	// A failed peer must not push HK's only live proof behind a full batch of slow regions.
+	const failed = "1.0.0.2"
+	regions[failed] = "HK"
+	history[failed] = nodeCheckHistory{now.Add(-time.Minute), false}
+	items := []dnsCandidate{{IP: expired}, {IP: failed}, {IP: live}}
+	for i, region := range []string{"DE", "GB", "NL", "JP"} {
+		ip := fmt.Sprintf("8.8.8.%d", i+1)
+		regions[ip] = region
+		items = append(items, dnsCandidate{IP: ip})
+	}
 	orderNodeChecks(items, history, map[string]bool{expired: true}, regions, now)
 	states, completed, _ := dnsCheckNodesBudget(context.Background(), make([]map[string]any, nodeIPChecks+1), items,
 		func(ctx context.Context, _ map[string]any, ip netip.Addr) (*certificateCheck, error) {

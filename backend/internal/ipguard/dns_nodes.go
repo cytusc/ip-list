@@ -91,6 +91,14 @@ func orderNodeChecks(candidates []dnsCandidate, history map[string]nodeCheckHist
 	}
 	sort.Slice(priority, func(i, j int) bool {
 		a, b := priority[i], priority[j]
+		ha, hb := history[candidates[a].IP], history[candidates[b].IP]
+		liveA, liveB := ha.passed && ha.at.After(expiresBefore), hb.passed && hb.at.After(expiresBefore)
+		if liveA != liveB {
+			return liveA
+		}
+		if liveA && !ha.at.Equal(hb.at) {
+			return ha.at.Before(hb.at)
+		}
 		x, y := lastAttempt[regions[candidates[a].IP]], lastAttempt[regions[candidates[b].IP]]
 		if x.Equal(y) {
 			return a < b
