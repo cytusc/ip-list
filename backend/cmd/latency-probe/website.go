@@ -31,6 +31,15 @@ func websiteLoop(client *http.Client, base, token string) {
 	}
 }
 
+func checkWebsiteWithRetry(check func() websiteprobe.Result) websiteprobe.Result {
+	first := check()
+	if first.ErrorKind != "timeout" && first.ErrorKind != "connection" {
+		return first
+	}
+	time.Sleep(time.Second)
+	return check()
+}
+
 func reportWebsite(client *http.Client, base, token string, cfg settings, iface net.Interface) error {
 	source := interfaceAddress(iface, false)
 	if source == "" {
@@ -43,16 +52,11 @@ func reportWebsite(client *http.Client, base, token string, cfg settings, iface 
 	for range min(max(cfg.Concurrency, 1), 32) {
 		group.Go(func() {
 			for ip := range jobs {
-				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-				item := websiteprobe.Check(ctx, ip, cfg.Website.URL, dialer, nil)
-				cancel()
-				if !item.Success && item.ErrorKind != "certificate" {
-					time.Sleep(time.Second)
-					ctx, cancel = context.WithTimeout(context.Background(), 4*time.Second)
-					item = websiteprobe.Check(ctx, ip, cfg.Website.URL, dialer, nil)
-					cancel()
-				}
-				results <- item
+				results <- checkWebsiteWithRetry(func() websiteprobe.Result {
+					ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+					defer cancel()
+					return websiteprobe.Check(ctx, ip, cfg.Website.URL, dialer, nil)
+				})
 			}
 		})
 	}
