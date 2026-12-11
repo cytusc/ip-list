@@ -101,10 +101,12 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/ipguard_test?sslmode=disable
         run: go -C backend test ./internal/ipguard -run 'TestDNS|TestWebsiteProbeTaskResultsAndDNSAdmission|TestAvailableIPSpeedSurvivesOutageAndRetries|TestCFLatencyPersistence' -count=1
-      - name: Check paired probe totals in PostgreSQL
+      - name: Check paired probe totals and available-IP visibility in PostgreSQL
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/ipguard_test?sslmode=disable
-        run: cargo test --manifest-path backend/rust/Cargo.toml -p control --release counts_all_filtered_ips_with_fixed_roles_across_pages
+        run: |
+          cargo test --manifest-path backend/rust/Cargo.toml -p control --release counts_all_filtered_ips_with_fixed_roles_across_pages
+          cargo test --manifest-path backend/rust/Cargo.toml -p control --release four_probe_visibility_counts_before_list_pagination
       - name: Require all six snapshot and Rust blacklist cases against this job's database
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/ipguard_test?sslmode=disable

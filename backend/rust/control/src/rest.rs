@@ -10,6 +10,8 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
 mod node_links;
+#[cfg(test)]
+mod available_ip_visibility_tests;
 
 const DEFAULT_PAGE_SIZE: i64 = 50;
 const PING_US_REGIONS: &str = include_str!("../../../internal/ipguard/latency-us-regions.json");
@@ -972,7 +974,7 @@ pub async fn list_payload(state: &AppState, kind: &str, uri: &str) -> Option<Res
 }
 
 async fn list_payload_inner(state: &AppState, kind: &str, uri: &str) -> Option<Response> {
-    let client = match database(state).await {
+    let mut client = match database(state).await {
         Ok(value) => value,
         Err(response) => return Some(response),
     };
@@ -1004,7 +1006,7 @@ async fn list_payload_inner(state: &AppState, kind: &str, uri: &str) -> Option<R
             Ok((items, total, page, size)) => Some(Json(page_object(items, total, page, size)).into_response()),
             Err(response) => Some(response),
         },
-        "available-ips" => match available_ip_data(&client, uri).await {
+        "available-ips" => match available_ip_data(&mut client, uri).await {
             Ok((items, total, page, size, meta)) => {
                 let mut object = page_object(items, total, page, size);
                 if let (Value::Object(map), Value::Object(extra)) = (&mut object, meta) {
@@ -1793,12 +1795,28 @@ async fn certificate_issues(
     }
 }
 
+// Both the displayed strips and their visibility decision use this exact
+// bounded raw history. The browser compares timestamps at millisecond precision.
+const STRIP_SAMPLES: &str = r#"SELECT id,host(ip) AS ip,delay_ms,success,checked_at
+    FROM latency_probe_results
+    WHERE probe_id=p.id AND ip=t.ip AND mode=p.mode
+      AND tcp_port=CASE WHEN p.mode='tcp' THEN p.tcp_port ELSE 0 END
+      AND checked_at >= date_trunc('minute',now()) - make_interval(secs=>p.sample_window*3)
+    ORDER BY checked_at DESC,id DESC LIMIT 128"#;
+
 async fn available_ip_data(
-    client: &tokio_postgres::Client,
+    client: &mut tokio_postgres::Client,
     uri: &str,
 ) -> Result<(Value, i64, i64, i64, Value), Response> {
     let (primary, secondary) = ping_tier_probe_ids();
-    available_ip_data_for_pair(client, uri, &primary, &secondary).await
+    // A minute rollover or arriving probe report between the visibility, count
+    // and strip queries must not produce a page with contradictory totals/cells.
+    let tx = client.build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .read_only(true).start().await.map_err(db_failure)?;
+    let result = available_ip_data_for_pair(tx.client(), uri, &primary, &secondary).await?;
+    tx.commit().await.map_err(db_failure)?;
+    Ok(result)
 }
 
 async fn available_ip_data_for_pair(
@@ -1829,13 +1847,21 @@ async fn available_ip_data_for_pair(
     // The worker keeps available_ip_snapshot current (schema.sql builds it from
     // available_node_ip_pool plus network/DNS metadata). Reading it here keeps
     // the list independent of the multi-million-row connectivity table.
-    let base = r#"WITH filtered AS (
+    // Compute one hidden set per list request. Never remove these IPs from
+    // the worker's snapshot: DNS, exports and future probes still need them.
+    let visibility_sql = format!(include_str!("rest/available_ip_hidden.sql"),
+        PROBE_WINDOW=PROBE_WINDOW, PROBE_ONLINE=PROBE_ONLINE, STRIP_SAMPLES=STRIP_SAMPLES);
+    let hidden: Vec<String> = client.query_one(&visibility_sql, &[]).await
+        .map_err(db_failure)?.get(0);
+    let base = r#"WITH visible AS (
+         SELECT * FROM available_ip_snapshot WHERE ip NOT IN (SELECT unnest($1::text[]::inet[]))
+       ), filtered AS (
          SELECT s.ip,s.asn,s.provider,s.country,s.protocols,s.checks,s.last_checked_at
-         FROM available_ip_snapshot s WHERE
-         ($1='' OR position(lower($1) in lower(host(s.ip)||' '||s.asn||' '||s.provider||' 协议共用 IP 池'))>0)
-         AND ($2='' OR $2='all' OR s.protocols @> ARRAY[$2::text])
-         AND ($3='' OR $3='all' OR ($3='unknown' AND s.country='') OR s.country=$3)
-         AND ($4='' OR $4='all' OR ($4='missing' AND s.provider='') OR s.provider=substring($4 from 10))
+         FROM visible s WHERE
+         ($2='' OR position(lower($2) in lower(host(s.ip)||' '||s.asn||' '||s.provider||' 协议共用 IP 池'))>0)
+         AND ($3='' OR $3='all' OR s.protocols @> ARRAY[$3::text])
+         AND ($4='' OR $4='all' OR ($4='unknown' AND s.country='') OR s.country=$4)
+         AND ($5='' OR $5='all' OR ($5='missing' AND s.provider='') OR s.provider=substring($5 from 10))
        )"#;
     let direction = if query_value(uri, "direction") == "desc" {
         "DESC"
@@ -1878,7 +1904,7 @@ async fn available_ip_data_for_pair(
         let rows = client
             .query(
                 &format!("{base} SELECT host(ip) FROM filtered"),
-                &[&search, &protocol, &region, &provider],
+                &[&hidden, &search, &protocol, &region, &provider],
             )
             .await
             .map_err(db_failure)?;
@@ -1910,17 +1936,17 @@ async fn available_ip_data_for_pair(
     let filtered_sql = format!(
         r#"{base}, dns_filtered AS (
          SELECT c.* FROM filtered c
-         WHERE ($5='' OR position(','||host(c.ip)||',' in ','||$5||',')>0)
+         WHERE ($6='' OR position(','||host(c.ip)||',' in ','||$6||',')>0)
        )"#
     );
     let summary_sql = format!(
         "{filtered_sql} SELECT (SELECT count(*) FROM dns_filtered), json_build_object(\
-         'allTotal',(SELECT count(*) FROM available_ip_snapshot),\
-         'countries',(SELECT COALESCE(json_agg(country ORDER BY country),'[]') FROM (SELECT DISTINCT country FROM available_ip_snapshot WHERE country<>'') c),\
-         'providers',(SELECT COALESCE(json_agg(provider ORDER BY provider),'[]') FROM (SELECT DISTINCT provider FROM available_ip_snapshot WHERE provider<>'') c))::text"
+         'allTotal',(SELECT count(*) FROM visible),\
+         'countries',(SELECT COALESCE(json_agg(country ORDER BY country),'[]') FROM (SELECT DISTINCT country FROM visible WHERE country<>'') c),\
+         'providers',(SELECT COALESCE(json_agg(provider ORDER BY provider),'[]') FROM (SELECT DISTINCT provider FROM visible WHERE provider<>'') c))::text"
     );
     let summary = client
-        .query_one(&summary_sql, &[&search, &protocol, &region, &provider, &dns_csv])
+        .query_one(&summary_sql, &[&hidden, &search, &protocol, &region, &provider, &dns_csv])
         .await
         .map_err(db_failure)?;
     let total: i64 = summary.get(0);
@@ -1929,7 +1955,7 @@ async fn available_ip_data_for_pair(
     let data_sql = format!(
         r#"{filtered_sql}, selected AS MATERIALIZED (
          SELECT info.*,row_number() OVER (ORDER BY {order}) AS position
-         FROM dns_filtered info {ranking} ORDER BY {order} LIMIT $6 OFFSET $7)
+         FROM dns_filtered info {ranking} ORDER BY {order} LIMIT $7 OFFSET $8)
        SELECT COALESCE(json_agg(t),'[]'::json)::text FROM (
          SELECT host(c.ip) AS ip,c.asn,c.provider,c.country,c.checks,
            '[]'::json AS probe_delays,
@@ -1949,6 +1975,7 @@ async fn available_ip_data_for_pair(
         client,
         &data_sql,
         &[
+            &hidden,
             &search,
             &protocol,
             &region,
@@ -2000,14 +2027,7 @@ async fn available_ip_data_for_pair(
                    ) l ON true
                    LEFT JOIN LATERAL (
                      SELECT jsonb_agg(sample ORDER BY sample.checked_at, sample.id) AS samples
-                     FROM (
-                       SELECT id, host(ip) AS ip, delay_ms, success, checked_at
-                       FROM latency_probe_results
-                       WHERE probe_id=p.id AND ip=t.ip AND mode=p.mode
-                         AND tcp_port=CASE WHEN p.mode='tcp' THEN p.tcp_port ELSE 0 END
-                         AND checked_at >= date_trunc('minute', now()) - make_interval(secs => p.sample_window * 3)
-                       ORDER BY checked_at DESC, id DESC LIMIT 128
-                     ) sample
+                     FROM ({STRIP_SAMPLES}) sample
                    ) recent ON true
                  ) x GROUP BY host(x.ip)
                ) grouped"#
@@ -2059,7 +2079,7 @@ async fn available_ip_data_for_pair(
     let roles = json_rows(client, &role_sql, &[&primary, &secondary]).await?;
     let mut counts = json!({"t1": 0, "t2": 0, "unreachable": 0, "slow": 0, "unknown": total});
     if total > 0 {
-        let tiers = paired_ip_tiers(client, &filtered_sql, &[&search, &protocol, &region, &provider, &dns_csv], primary, secondary).await?;
+        let tiers = paired_ip_tiers(client, &filtered_sql, &[&hidden, &search, &protocol, &region, &provider, &dns_csv], primary, secondary).await?;
         for &tier in tiers.values() {
             if tier != "unknown" {
                 counts[tier] = json!(counts[tier].as_i64().unwrap_or(0) + 1);
@@ -2420,11 +2440,11 @@ async fn available_ips(
     if let Err(response) = authenticate(&state, &headers).await {
         return response;
     }
-    let client = match database(&state).await {
+    let mut client = match database(&state).await {
         Ok(value) => value,
         Err(response) => return response,
     };
-    match available_ip_data(&client, uri.query().unwrap_or("")).await {
+    match available_ip_data(&mut client, uri.query().unwrap_or("")).await {
         Ok((items, total, page, size, meta)) => {
             let mut response = page_headers(Json(items), total, page, size);
             if let Ok(value) = HeaderValue::from_str(&BASE64.encode(meta.to_string())) {
