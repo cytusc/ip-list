@@ -161,7 +161,7 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
         <p className="text-xs leading-5 text-muted-foreground">网站候选仅限香港、日本、新加坡，不使用普通节点的下载速度门槛。三地共用一个 url 记录，每条线路最多 5 个 IP；先按原延迟排序确定各地名额，再在同地区优先选择服务商。</p>
       </fieldset>
       <p className="text-xs leading-6 text-muted-foreground">普通节点须通过连通性和线路筛选，且下载测速成功：新加坡至少 3 MiB/s，其他地区至少 5 MiB/s。「可用 IP」页的速度标记与 DNS 发布门槛不同。</p>
-      <p className="text-xs leading-6 text-muted-foreground">只在合格候选中优选：香港按 Gomami → DMIT → 腾讯 → ISIF → 阿里 → 其他；日本、新加坡按 xTom → 腾讯 → Gomami → DMIT → ISIF → 阿里 → 其他。同级按延迟，其他地区仍按原延迟排序。每条线路最多发布 5 个不同 IPv4，若设置更小则按设置。DNS 回答不保证地址顺序。合格数不足时可纯增补；需要移除旧地址则保留整组，除非每个待移除地址都有黑名单或本用途证书失败的明确依据，且已有健康替代。</p>
+      <p className="text-xs leading-6 text-muted-foreground">只在合格候选中优选：香港按 Gomami → DMIT → 腾讯 → ISIF → 阿里 → 其他；日本、新加坡按 xTom → 腾讯 → Gomami → DMIT → ISIF → 阿里 → 其他。同级按延迟，其他地区仍按原延迟排序。每条线路有 1 个合格 IP 就可以发布，最多 5 个不同 IPv4，若设置更小则按设置。DNS 回答不保证地址顺序。合格候选少于上限时，可在原线路安全增补。未确认失效的旧 IP 仅保留，不计为合格；此时只增不删。超出上限、需要同时剔除已知坏地址或不能保持原设置时保留整组。只有黑名单或本用途证书失败有明确依据，才从这样的记录中移除对应旧 IP。</p>
       <p className="text-xs leading-6 text-muted-foreground">{config.provider === "huawei" ? "华为云：默认线路发布 T1；电信、联通分别发布本线路的 T2，不新增移动线路。已有运营商记录没有合格 T2 时，优先用同地区合格 T1；仍无本地替代时，已有地区 A 记录可依次使用香港、日本的合格 IP 兜底。已发布的本地 T1 正在复查时，优先保留，不切到外区。" : "Cloudflare：普通节点须为 T1，并通过同地区的延迟筛选；只更新默认线路，保留其他线路和非托管子域名。"}没有合格替代 IP 时保留原解析；关闭定时同步不会删除记录。</p>
       <div className="flex flex-wrap items-center justify-between gap-3"><span className="text-xs text-muted-foreground">{dirty ? "配置有修改，请先保存再预览或同步。" : config.enabled ? `下次同步：${timeText(status.next_run_at)}` : "定时同步已关闭，可手动预览或同步。"}</span>
         <Button type="submit" disabled={pending || busy || !dirty}>{pending && <Loader2 className="animate-spin" />}保存策略</Button>

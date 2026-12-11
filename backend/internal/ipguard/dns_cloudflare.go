@@ -233,6 +233,7 @@ func cloudflareRemoteRecords(items []cloudflareDNSRecord) []dnsRemoteRecord {
 				group = &dnsRemoteRecord{ID: item.ID, Name: name, Type: strings.ToUpper(item.Type), Line: "default_view", Status: "ACTIVE", TTL: item.TTL, Values: []string{}}
 				groups[key] = group
 			}
+			group.unsafeCarry = group.unsafeCarry || item.Proxied || item.TTL != group.TTL
 			group.Values = append(group.Values, item.Content)
 			if item.TTL < group.TTL {
 				group.TTL = item.TTL
@@ -358,6 +359,12 @@ func (c *cloudflareDNS) Apply(ctx context.Context, zone string, r dnsPlanRecord,
 	byContent := map[string][]string{}
 	current := make([]string, 0, len(expected))
 	for id, record := range expected {
+		// Recheck the raw cloud records before the first write as the grouped
+		// preview may now be stale. No PATCH or duplicate cleanup is allowed
+		// as a side effect of carrying forward an unverified address.
+		if len(r.RetainedIPs) != 0 && (record.Proxied || record.TTL != ttl || len(byContent[record.Content]) != 0) {
+			return fmt.Errorf("Cloudflare 现有记录无法原样保留，请重新预览")
+		}
 		byContent[record.Content] = append(byContent[record.Content], id)
 		current = append(current, record.Content)
 	}
@@ -373,6 +380,13 @@ func (c *cloudflareDNS) Apply(ctx context.Context, zone string, r dnsPlanRecord,
 	sort.Strings(planned)
 	if !slices.Equal(current, planned) || (r.Action == "create" && len(current) != 0) {
 		return fmt.Errorf("Cloudflare 当前记录与计划不符，请重新预览")
+	}
+	if len(r.RetainedIPs) != 0 {
+		for addr := range byContent {
+			if !desired[addr] {
+				return fmt.Errorf("Cloudflare 受保护的增补计划不能移除现有地址")
+			}
+		}
 	}
 	path := "/zones/" + url.PathEscape(zone) + "/dns_records"
 	// Duplicate desired IPs are sent only once. Prefer an existing record already

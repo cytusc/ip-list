@@ -192,6 +192,7 @@ type dnsPlanRecord struct {
 	Country          string   `json:"country"`
 	Current          []string `json:"current"`
 	Desired          []string `json:"desired"`
+	RetainedIPs      []string `json:"retained_ips,omitempty"` // already published; not newly eligible
 	Action           string   `json:"action"`
 	Applied          bool     `json:"applied"`
 	Reason           string   `json:"reason"`

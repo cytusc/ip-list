@@ -3,6 +3,7 @@ package ipguard
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"reflect"
 	"slices"
@@ -22,6 +23,7 @@ type dnsRemoteRecord struct {
 	ID, Name, Type, Line, Status string
 	TTL                          int32
 	Values                       []string
+	unsafeCarry                  bool // provider metadata cannot be preserved by an ordinary membership update
 }
 
 type dnsProvider interface {
@@ -136,27 +138,64 @@ func (h *huaweiDNS) Apply(ctx context.Context, zone string, r dnsPlanRecord, ttl
 }
 
 const dnsNoReplacement = "本记录暂无健康替代 IP，保留全部原解析，等待恢复或人工核查"
-const dnsShortReplacement = "候选未达到目标数量，本轮不缩减或部分替换现有解析"
+const dnsProtectedRecord = "保留原解析："
 
-// A partial set can add proven addresses, but cannot evict any published
-// address without explicit blacklist/current TLS failure proof for this use.
-// Hold the whole existing RRset rather than mixing it with unknown addresses.
-func dnsProtectShortReplacement(r *dnsPlanRecord, configured int, website bool, bad dnsBadAddresses) {
-	target := min(configured, dnsMaxAnswerIPs)
-	if r.Action != "update" || len(r.Desired) >= target {
+// Desired contains only eligible selections on entry. A newly confirmed IP may
+// join a partially revalidated record; retain-only values come exclusively from
+// this same ACTIVE RRset, and never feed ranking, fallback or another line.
+func dnsProtectPublishedIPs(r *dnsPlanRecord, c dnsConfig, existing []dnsRemoteRecord, bad dnsBadAddresses) {
+	limit := min(c.MaxIPs, dnsMaxAnswerIPs)
+	if r.Type != "A" || r.Action != "update" || len(r.Desired) == 0 || len(r.Desired) >= limit || len(existing) != 1 {
 		return
 	}
+	hold := func(why string) {
+		r.Action, r.Reason, r.RetainedIPs = "hold", dnsProtectedRecord+why, nil
+		r.Desired = slices.Clone(r.Current)
+	}
+	var keep []string
 	removedBad := false
+	website := r.Name == "url."+c.Domain
 	for _, old := range r.Current {
-		if !slices.Contains(r.Desired, old) && !bad[dnsBadIP{website, old}] {
-			r.Action = "hold"
-			r.Reason = fmt.Sprintf("%s（%d/%d），保留整组原解析", dnsShortReplacement, len(r.Desired), target)
-			r.Desired = append([]string{}, r.Current...)
+		if slices.Contains(r.Desired, old) {
+			continue
+		}
+		if bad[dnsBadIP{website, old}] {
+			removedBad = true
+		} else {
+			keep = append(keep, old)
+		}
+	}
+	if len(keep) > 0 {
+		if removedBad {
+			hold("旧 IP 同时包含已确认失效和未确认失效的地址，本轮不混合增删")
 			return
 		}
-		if !slices.Contains(r.Desired, old) {
-			removedBad = true
+		if existing[0].TTL != c.TTL || existing[0].unsafeCarry {
+			hold("增补时不能保持现有记录的 TTL 或代理设置")
+			return
 		}
+		// Do not use an update to normalize duplicate, private or malformed
+		// cloud records that were never admitted by this worker.
+		for i, value := range r.Current { // sorted by dnsBuildLinePlan
+			ip, err := netip.ParseAddr(value)
+			if err != nil || !ip.Is4() || !publicMetadataPrefix(netip.PrefixFrom(ip, 32)) || (i > 0 && value == r.Current[i-1]) {
+				hold("已有地址不是唯一的公网 IPv4，需人工核对")
+				return
+			}
+		}
+		n := len(r.Desired)
+		if n+len(keep) > limit {
+			hold(fmt.Sprintf("同时保留 %d 个未确认失效的旧 IP、纳入 %d 个合格 IP 会超过上限 %d", len(keep), n, limit))
+			return
+		}
+		merged := append(slices.Clone(r.Desired), keep...)
+		sort.Strings(merged)
+		if slices.Equal(merged, r.Current) {
+			hold(fmt.Sprintf("%d 个 IP 已合格，另 %d 个旧 IP 未确认失效，没有可安全变更的地址", n, len(keep)))
+			return
+		}
+		r.Desired, r.RetainedIPs = merged, keep
+		r.Reason = strings.TrimPrefix(r.Reason+fmt.Sprintf("；本轮 %d 个合格 IP；另保留 %d 个未确认失效的旧 IP（不计入合格数）", n, len(keep)), "；")
 	}
 	if removedBad {
 		r.Reason = strings.TrimPrefix(r.Reason+"；拟移出的地址均有黑名单或本用途证书失败的明确依据", "；")
@@ -235,6 +274,7 @@ func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemo
 					// Never rewrite a partial/oversize RRset containing only
 					// rechecking members, even if another old member is bad.
 					record.Action = "hold"
+					record.RetainedIPs = nil
 					record.Desired = append([]string{}, record.Current...)
 					record.Reason = "本地 T1 等待代理复查，保留整组原解析，不切到外区"
 					break
@@ -326,7 +366,7 @@ func dnsBuildLinePlan(c dnsConfig, desired map[string]dnsPlanRecord, remote []dn
 		default:
 			r.Action = "update"
 		}
-		dnsProtectShortReplacement(&r, c.MaxIPs, r.Name == "url."+c.Domain, bad)
+		dnsProtectPublishedIPs(&r, c, existing, bad)
 		result = append(result, r)
 	}
 	sort.Slice(result, func(i, j int) bool {

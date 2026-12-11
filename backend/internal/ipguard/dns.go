@@ -707,8 +707,8 @@ func (a *app) executeDNSWithFence(ctx context.Context, c dnsConfig, report *dnsR
 		if report.Warning == "" && r.Action == "hold" && len(r.Current) > 0 && r.Reason == dnsNoReplacement {
 			report.Warning = "部分解析暂无健康替代 IP，已保留原解析，等待恢复或人工核查"
 		}
-		if report.Warning == "" && r.Action == "hold" && strings.HasPrefix(r.Reason, dnsShortReplacement) {
-			report.Warning = "部分解析的合格 IP 不足目标数量，为避免部分替换或缩减，已保留整组原解析"
+		if report.Warning == "" && r.Action == "hold" && strings.HasPrefix(r.Reason, dnsProtectedRecord) {
+			report.Warning = "部分线路保留原解析，具体保护原因见每条线路的记录"
 		}
 	}
 	if uncertain {

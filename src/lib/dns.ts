@@ -15,7 +15,7 @@ export type DNSConfig = {
 export type DNSRecord = {
   line?: string;
   name: string; type: string; country: string; current: string[]; desired: string[];
-  action: string; reason: string; applied: boolean;
+  action: string; reason: string; applied: boolean; retained_ips?: string[];
 };
 export type DNSReport = {
   candidate_count?: number;

@@ -234,25 +234,24 @@ func TestDNSPartialSetDistinguishesPureAdditionUnknownAndConfirmedSafetyEvidence
 		one, two, old := "1.1.1.1", "1.1.1.2", "1.1.1.3"
 		items := []dnsCandidate{{IP: one, Pool: pool, Country: "JP", State: "healthy", HTTPSURL: c.WebsiteURL, HTTPSState: "healthy"}, {IP: two, Pool: pool, Country: "JP", State: "healthy", HTTPSURL: c.WebsiteURL, HTTPSState: "healthy"}}
 		for _, tc := range []struct {
-			current []string
-			proof   dnsBadAddresses
-			want    string
+			current, want, retained []string
+			proof                   dnsBadAddresses
 		}{
-			{[]string{one}, nil, "update"},                                  // pure addition
-			{[]string{one, old}, nil, "hold"},                               // same cardinality, but a mixed replacement
-			{[]string{old}, dnsBadAddresses{{!website, old}: true}, "hold"}, // node TLS isn't website TLS
-			{[]string{old}, dnsBadAddresses{{website, old}: true}, "update"},
-			{[]string{old, "1.1.1.4"}, dnsBadAddresses{{website, old}: true}, "hold"},
+			{[]string{one}, []string{one, two}, nil, nil},
+			{[]string{one, old}, []string{one, two, old}, []string{old}, nil},
+			{[]string{old}, []string{one, two, old}, []string{old}, dnsBadAddresses{{!website, old}: true}},
+			{[]string{old}, []string{one, two}, nil, dnsBadAddresses{{website, old}: true}},
+			{[]string{old, "1.1.1.4"}, []string{old, "1.1.1.4"}, nil, dnsBadAddresses{{website, old}: true}},
 		} {
 			remote := []dnsRemoteRecord{{Name: name, Type: "A", Line: "default_view", TTL: c.TTL, Status: "ACTIVE", Values: tc.current}}
 			p := dnsBuildPlan(c, items, remote, nil, false, tc.proof)
 			r := p[slices.IndexFunc(p, func(r dnsPlanRecord) bool { return r.Name == name })]
-			want := []string{one, two}
-			if tc.want == "hold" {
-				want = tc.current
+			action := "update"
+			if sameSet(tc.current, tc.want) {
+				action = "hold"
 			}
-			if r.Action != tc.want || !sameSet(r.Desired, want) {
-				t.Fatalf("website=%v current=%v: %+v", website, tc.current, r)
+			if r.Action != action || !sameSet(r.Desired, tc.want) || !sameSet(r.RetainedIPs, tc.retained) {
+				t.Fatalf("website=%v current=%v want=%v retained=%v: %+v", website, tc.current, tc.want, tc.retained, r)
 			}
 		}
 	}

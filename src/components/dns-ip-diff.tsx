@@ -27,7 +27,7 @@ export function DNSIPList({ record }: { record: DNSRecord }) {
     {changed && <div className="flex flex-wrap items-center gap-1">
       <span className="text-[11px] font-medium text-blue-700">计划</span>
       {desired.length
-        ? desired.map(ip => <span key={ip} className={cn(chip, current.includes(ip) ? "bg-slate-100 text-slate-600" : "bg-emerald-50 text-emerald-800")}>{ip}</span>)
+        ? desired.map(ip => <span key={ip} className={cn(chip, current.includes(ip) ? "bg-slate-100 text-slate-600" : "bg-emerald-50 text-emerald-800")}>{ip}{record.retained_ips?.includes(ip) && "（仅保留）"}</span>)
         : <span className="text-[11px] text-rose-700">移除全部</span>}
     </div>}
   </div>;
@@ -92,7 +92,7 @@ export function DNSIPDiff({ record, preview, timestamp }: { record: DNSRecord; p
             {[row.left, row.right].map((ip, side) => <div key={side} className={cn("flex min-h-10 items-start gap-1 px-2 py-2.5 sm:gap-3 sm:px-3", !side && "border-r border-slate-200", row.changed && ip ? side ? "bg-emerald-50 text-emerald-900" : "bg-rose-50 text-rose-900" : "text-slate-600", !ip && "bg-slate-50/80")}>
               <span aria-hidden="true" className="w-5 shrink-0 select-none text-right text-[11px] text-slate-400">{ip ? row.changed ? index + 1 : index - Math.max(removed.length, added.length) + (side ? added.length : removed.length) + 1 : ""}</span>
               <span className="w-3 shrink-0 select-none" aria-label={ip ? row.changed ? side ? "仅计划" : "仅云端" : "两侧共有" : undefined}>{ip ? row.changed ? side ? "+" : "−" : " " : ""}</span>
-              <span className="break-all leading-5">{ip || " "}</span>
+              <span className="break-all leading-5">{ip || " "}{side === 1 && r.retained_ips?.includes(ip) && "（仅保留）"}</span>
             </div>)}
           </div>)}
           {!rows.length && <div className="px-6 py-12 text-center text-sm text-slate-500"><Check className="mx-auto mb-3 size-7 text-emerald-600" />{current.length || desired.length ? "两侧 IP 完全一致，没有差异。" : "云端与计划均无 IP。"}</div>}
