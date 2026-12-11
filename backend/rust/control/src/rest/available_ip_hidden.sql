@@ -4,10 +4,24 @@ WITH probes AS MATERIALIZED (
     SELECT p.id,p.mode,CASE WHEN p.mode='tcp' THEN p.tcp_port ELSE 0 END AS port,
            make_interval(secs=>2.0*{PROBE_WINDOW}) AS max_gap, {PROBE_ONLINE} AS online
     FROM latency_probes p WHERE p.enabled
+), policy AS (
+    SELECT count(*)>=4 AND bool_and(online) AS ready,max(max_gap) AS widest FROM probes
 )
 SELECT COALESCE(array_agg(host(s.ip)), ARRAY[]::text[])
 FROM available_ip_snapshot s
-WHERE (SELECT count(*) >= 4 AND bool_and(online) FROM probes)
+WHERE (
+    SELECT CASE WHEN NOT ready THEN false
+        -- This is a read-cost limit, NOT a freshness limit. For unusually
+        -- long windows, use the indexed per-IP check rather than search
+        -- hours of healthy reports for one failure.
+        WHEN widest>interval '5 minutes' THEN true
+        -- No fresh failure anywhere implies no IP can have a failed quorum.
+        -- A match is only a hint; it does not have to belong to this snapshot.
+        ELSE (SELECT r.checked_at FROM latency_probe_results r
+              WHERE NOT r.success AND r.checked_at>now()-policy.widest AND r.checked_at<=now()
+              ORDER BY r.checked_at DESC LIMIT 1) IS NOT NULL
+        END FROM policy
+)
 AND NOT EXISTS (
     SELECT 1 FROM probes p
     WHERE NOT (

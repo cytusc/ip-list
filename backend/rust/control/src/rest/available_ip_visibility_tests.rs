@@ -153,4 +153,32 @@ async fn four_probe_visibility_counts_before_list_pagination() {
     assert_eq!((total, page), (3, 1));
     assert_eq!(ips(&items), ["198.19.83.2", "198.19.83.3", "198.19.83.6"]);
     assert_eq!(meta["allTotal"], 25);
+
+    // Test the global necessary condition in isolation from all other IPs.
+    // These temp-table probes have a 126s freshness window. A future failure
+    // cannot make an exactly-expired quorum fresh, but 1us inside can.
+    db.batch_execute(
+        "TRUNCATE latency_probe_results;
+         UPDATE latency_probes SET interval_seconds=30 WHERE enabled;
+         INSERT INTO latency_probe_results(probe_id,ip,mode,tcp_port,success,checked_at)
+         SELECT id,'198.19.83.1',mode,CASE WHEN mode='tcp' THEN tcp_port ELSE 0 END,false,
+                now()-age*interval '1 us' FROM latency_probes
+                CROSS JOIN unnest(ARRAY[-1,126000000,146000000,166000000,186000000])age WHERE enabled",
+    )
+    .await
+    .unwrap();
+    assert_eq!(list("search=198.19.83.1").await.unwrap().1, 1);
+    db.batch_execute("UPDATE latency_probe_results SET checked_at=checked_at+interval '1 us' WHERE checked_at<=now()")
+        .await.unwrap();
+    assert_eq!(list("search=198.19.83.1").await.unwrap().1, 0);
+
+    // A large configured window bypasses the cheap precheck. A complete run
+    // older than five minutes is still confirmed by the original per-IP rule.
+    db.batch_execute(
+        "UPDATE latency_probes SET interval_seconds=600 WHERE enabled;
+         UPDATE latency_probe_results SET checked_at=checked_at-interval '10 minutes' WHERE checked_at<=now()",
+    )
+    .await
+    .unwrap();
+    assert_eq!(list("search=198.19.83.1").await.unwrap().1, 0);
 }
