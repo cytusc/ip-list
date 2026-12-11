@@ -269,7 +269,7 @@ export function AvailableIPList({
               </span>
             </h2>
             <p className="mt-1 text-xs leading-5 text-muted-foreground">
-              色条每格代表 1 分钟的平均延迟，忽略偶发超时；左旧右新，显示最近 16 分钟。当前分钟持续更新，悬停查看详情。
+              色条显示最近 16 个自然分钟的成功采样均值；灰格不等于失败。只有启用至少 4 个探针，且全部在线、每个探针的最新采样均未过期、末尾均连续失败至少 4 次并跨满 60 秒，列表才隐藏该 IP。各探针无需在同一分钟上报；任一探针最新成功、离线、缺测或过期时保留显示。
             </p>
           </div>
           <div className="flex gap-2">

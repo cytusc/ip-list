@@ -1798,8 +1798,8 @@ async fn certificate_issues(
     }
 }
 
-// Both the displayed strips and their visibility decision use this exact
-// bounded raw history. The browser compares timestamps at millisecond precision.
+// The colored strips show calendar-minute history; list visibility uses a
+// separate rolling window anchored on each probe's latest evidence.
 const STRIP_SAMPLES: &str = r#"SELECT id,host(ip) AS ip,delay_ms,success,checked_at
     FROM latency_probe_results
     WHERE probe_id=p.id AND ip=t.ip AND mode=p.mode
@@ -1853,7 +1853,7 @@ async fn available_ip_data_for_pair(
     // Compute one hidden set per list request. Never remove these IPs from
     // the worker's snapshot: DNS, exports and future probes still need them.
     let visibility_sql = format!(include_str!("rest/available_ip_hidden.sql"),
-        PROBE_WINDOW=PROBE_WINDOW, PROBE_ONLINE=PROBE_ONLINE, STRIP_SAMPLES=STRIP_SAMPLES);
+        PROBE_WINDOW=PROBE_WINDOW, PROBE_ONLINE=PROBE_ONLINE);
     let hidden: Vec<String> = client.query_one(&visibility_sql, &[]).await
         .map_err(db_failure)?.get(0);
     let base = r#"WITH visible AS (
