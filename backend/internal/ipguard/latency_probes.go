@@ -411,6 +411,9 @@ GROUP BY p.ip ORDER BY p.ip`)
 			return
 		}
 	}
+	if website != nil {
+		website.Diagnostics = websiteprobe.SupportsDiagnostics(r.Header.Get("X-Probe-Features"))
+	}
 	respond(w, http.StatusOK, map[string]any{"probe_id": id, "ips": ips, "interval_seconds": interval,
 		"timeout_ms": timeout, "concurrency": concurrency, "interface_name": interfaceName,
 		"mode": mode, "tcp_port": port, "website": website, "retention_days": 1, "raw_retention_hours": 2, "history_bucket_seconds": 900})

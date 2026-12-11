@@ -59,16 +59,20 @@ func reportWebsite(client *http.Client, base, token string, cfg settings, iface 
 		return fmt.Errorf("HTTPS 检测出口没有 IPv4 地址")
 	}
 	dialer := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(source)}, Control: func(_, _ string, raw syscall.RawConn) error { return bindSocket(raw, iface, false) }}
+	check := websiteprobe.Check
+	if cfg.Website.Diagnostics {
+		check = websiteprobe.CheckWithDiagnostics
+	}
 	return runWebsiteRound(context.Background(), client, base, token, cfg, func(ctx context.Context, ip string) websiteprobe.Result {
 		return checkWebsiteWithRetry(ctx, func() websiteprobe.Result {
 			checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 			defer cancel()
-			return websiteprobe.Check(checkCtx, ip, cfg.Website.URL, dialer, nil)
+			return check(checkCtx, ip, cfg.Website.URL, dialer, nil)
 		})
 	})
 }
 
-const websiteBatchSize = 32
+const websiteBatchSize = websiteprobe.DiagnosticsBatchLimit
 
 func runWebsiteRound(parent context.Context, client *http.Client, base, token string, cfg settings, check func(context.Context, string) websiteprobe.Result) error {
 	ctx, cancel := context.WithCancel(parent)
@@ -117,7 +121,7 @@ func runWebsiteRound(parent context.Context, client *http.Client, base, token st
 		}
 		batches++
 		attempted += len(batch)
-		saved, reason, fatal := postWebsiteBatch(ctx, client, base, token, batch)
+		saved, reason, fatal := postWebsiteBatch(ctx, client, base, token, batch, cfg.Website.Diagnostics)
 		confirmed += saved
 		if reason != "" {
 			failures[reason]++
@@ -154,7 +158,7 @@ func runWebsiteRound(parent context.Context, client *http.Client, base, token st
 // Returned reasons and errors are safe for logs: never include the target, token,
 // raw HTTP/transport error, or response body. "saved" is a server acknowledgement,
 // not proof of newly inserted rows (the endpoint can de-duplicate measurements).
-func postWebsiteBatch(ctx context.Context, client *http.Client, base, token string, batch []websiteprobe.Result) (saved int, reason string, stop error) {
+func postWebsiteBatch(ctx context.Context, client *http.Client, base, token string, batch []websiteprobe.Result, diagnostics bool) (saved int, reason string, stop error) {
 	payload, err := json.Marshal(map[string]any{"website_results": batch})
 	if err != nil {
 		return 0, "payload", nil
@@ -166,6 +170,11 @@ func postWebsiteBatch(ctx context.Context, client *http.Client, base, token stri
 		return 0, "request", nil
 	}
 	req.Header.Set("X-Probe-Features", "tcp-ping-v1,website-https-v1")
+	if diagnostics {
+		if header := websiteprobe.EncodeDiagnostics(batch); header != "" {
+			req.Header.Set(websiteprobe.DiagnosticsHeader, header)
+		}
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")

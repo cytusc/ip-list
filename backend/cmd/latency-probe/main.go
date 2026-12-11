@@ -334,7 +334,11 @@ func requestJSON(client *http.Client, method, url, token string, body, output an
 	if err != nil {
 		return err
 	}
-	req.Header.Set("X-Probe-Features", "tcp-ping-v1,website-https-v1")
+	features := "tcp-ping-v1,website-https-v1"
+	if method == http.MethodGet {
+		features += "," + websiteprobe.DiagnosticsFeature
+	}
+	req.Header.Set("X-Probe-Features", features)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Accept", "application/json")
 	if body != nil {

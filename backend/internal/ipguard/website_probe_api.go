@@ -94,5 +94,6 @@ func (a *app) reportWebsiteProbeResults(w http.ResponseWriter, r *http.Request, 
 		dbError(w, err)
 		return
 	}
+	a.websiteDiagnostics.record(items, r.Header.Get(websiteprobe.DiagnosticsHeader))
 	respond(w, 200, map[string]int{"saved": len(items)})
 }
