@@ -3,6 +3,7 @@ package ipguard
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,9 @@ CASE WHEN heartbeat_at IS NOT NULL THEN 90 ELSE GREATEST(90,interval_seconds*3) 
 // measurements; shared_node_ip_pool is empty on most deployments, which used to
 // leave the available-IP list without any probe latency.
 const probeTargetPoolSQL = `SELECT ip FROM shared_node_ip_pool WHERE available AND family(ip)=4 UNION SELECT ip FROM available_node_ip_pool WHERE family(ip)=4 UNION SELECT ip FROM cf_ip_pool WHERE available AND family(ip)=4`
+
+//go:embed probe_result_members.sql
+var probeResultMembersSQL string
 
 // Account for worker batches and the system-ping deadline when aging samples.
 const probeSampleWindowSQL = `(interval_seconds + CEIL((SELECT count(*) FROM (` + probeTargetPoolSQL + `) targets)::numeric / concurrency)::integer * (CEIL(timeout_ms::numeric/1000)::integer+2) + 30)`
@@ -513,19 +517,16 @@ func (a *app) reportProbeResults(w http.ResponseWriter, r *http.Request) {
 	var savedIPs []string
 	unicom, telecom := pingTierProbeIDs()
 	trackT1 := mode == "icmp" && unicom != "" && telecom != "" && unicom != telecom && (id == unicom || id == telecom)
-	err = tx.QueryRow(r.Context(), `WITH target_ips AS MATERIALIZED (
-SELECT ip FROM (`+probeTargetPoolSQL+`) pool
-), received AS (
+	err = tx.QueryRow(r.Context(), `WITH received AS MATERIALIZED (
 SELECT r.ip::inet AS ip,r.delay_ms,r.success,r.checked_at
 FROM jsonb_to_recordset($2::jsonb) AS r(ip text,delay_ms double precision,success boolean,checked_at timestamptz)
-), claimed AS (
+), target_ips AS MATERIALIZED (`+probeResultMembersSQL+`), claimed AS (
 INSERT INTO latency_probe_batches(probe_id,batch_id) SELECT $1,$5::text WHERE $5<>''
 ON CONFLICT DO NOTHING RETURNING 1
 ), inserted AS (
 INSERT INTO latency_probe_results(probe_id,ip,delay_ms,success,checked_at,mode,tcp_port)
 SELECT $1,p.ip,p.delay_ms,p.success,p.checked_at,$3,$4 FROM received p
 JOIN target_ips pool ON pool.ip=p.ip
-AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)
 WHERE $5='' OR (p.checked_at>=now()-interval '24 hours' AND EXISTS(SELECT 1 FROM claimed))
 RETURNING ip
 ), seen AS (

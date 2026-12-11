@@ -12,10 +12,13 @@ use tokio_postgres::types::ToSql;
 mod node_links;
 #[cfg(test)]
 mod available_ip_visibility_tests;
+#[cfg(test)]
+mod probe_result_members_tests;
 
 const DEFAULT_PAGE_SIZE: i64 = 50;
 const PING_US_REGIONS: &str = include_str!("../../../internal/ipguard/latency-us-regions.json");
 const DNS_IP_TARGETS: &str = "WITH dns_filtered AS (SELECT unnest($1::text[]::inet[]) AS ip)";
+const PROBE_RESULT_MEMBERS: &str = include_str!("../../../internal/ipguard/probe_result_members.sql");
 const REFRESH_PING_T1: &str = "SELECT refresh_ping_t1($1,$2,$3::text[]::inet[],$4::text::jsonb)";
 
 fn ping_tier_probe_ids() -> (String, String) {
@@ -1641,11 +1644,11 @@ async fn agent_results(State(state): State<AppState>, headers: HeaderMap, body: 
         Err(_) => return error(StatusCode::BAD_REQUEST, "上报数据格式错误"),
     };
     let sql = format!(
-        "WITH target_ips AS MATERIALIZED (SELECT ip FROM ({PROBE_TARGET_POOL}) pool),
-         received AS (SELECT r.ip::inet AS ip,CASE WHEN r.success AND r.delay_ms=0 THEN 0.01 ELSE r.delay_ms END AS delay_ms,r.success,r.checked_at::timestamptz AS checked_at FROM jsonb_to_recordset($2::text::jsonb) AS r(ip text,delay_ms double precision,success boolean,checked_at text)),
+        "WITH received AS MATERIALIZED (SELECT r.ip::inet AS ip,CASE WHEN r.success AND r.delay_ms=0 THEN 0.01 ELSE r.delay_ms END AS delay_ms,r.success,r.checked_at FROM jsonb_to_recordset($2::text::jsonb) AS r(ip text,delay_ms double precision,success boolean,checked_at text)),
+         target_ips AS MATERIALIZED ({PROBE_RESULT_MEMBERS}),
          claimed AS (INSERT INTO latency_probe_batches(probe_id,batch_id) SELECT $1::text::uuid,$5::text WHERE $5<>'' ON CONFLICT DO NOTHING RETURNING 1),
-         inserted AS (INSERT INTO latency_probe_results(probe_id,ip,delay_ms,success,checked_at,mode,tcp_port) SELECT $1::text::uuid,received.ip,received.delay_ms,received.success,received.checked_at,$3,$4 FROM received JOIN target_ips pool ON pool.ip=received.ip AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=received.ip)
-         WHERE $5='' OR (received.checked_at>=now()-interval '24 hours' AND EXISTS(SELECT 1 FROM claimed)) RETURNING ip),
+         inserted AS (INSERT INTO latency_probe_results(probe_id,ip,delay_ms,success,checked_at,mode,tcp_port) SELECT $1::text::uuid,received.ip,received.delay_ms,received.success,received.checked_at::timestamptz,$3,$4 FROM received JOIN target_ips pool ON pool.ip=received.ip
+         WHERE $5='' OR (received.checked_at::timestamptz>=now()-interval '24 hours' AND EXISTS(SELECT 1 FROM claimed)) RETURNING ip),
          seen AS (UPDATE latency_probes SET last_seen=now() WHERE id=$1::text::uuid RETURNING id)
          SELECT count(*),array_agg(host(ip)) FILTER (WHERE $6::bool) FROM inserted"
     );

@@ -11,11 +11,36 @@ import (
 	"ipguard/backend/internal/websiteprobe"
 )
 
-const websiteProbeIPsSQL = `SELECT ip FROM available_ip_snapshot WHERE family(ip)=4
- UNION SELECT address.value::inet FROM dns_settings,
+const websiteProbeDNSIPsSQL = `SELECT address.value::inet AS ip FROM dns_settings,
  jsonb_array_elements(COALESCE(report->'records','[]'::jsonb)) record,
  jsonb_array_elements_text(COALESCE(record->'current','[]'::jsonb)||COALESCE(record->'desired','[]'::jsonb)) address
  WHERE record->>'name'='url.'||(config->>'domain') AND record->>'type'='A'`
+
+const websiteProbeIPsSQL = `SELECT ip FROM available_ip_snapshot WHERE family(ip)=4 UNION ` + websiteProbeDNSIPsSQL
+
+// A website batch is all-or-nothing. Check normal /32s as a set, then stop at
+// the first host outside both DNS and the snapshot. The feed uses host(ip):
+// check up to 32 legacy mask variants only for an otherwise missing host.
+// Blacklist against the original inet; preserve errors for malformed DNS data.
+const websiteProbeResultMembersSQL = `WITH dns_ips AS MATERIALIZED (` + websiteProbeDNSIPsSQL + `),
+published AS MATERIALIZED (
+ SELECT host(d.ip) AS ip FROM dns_ips d WHERE NOT EXISTS (SELECT 1 FROM ip_blacklist b WHERE b.ip=d.ip)
+), exact AS MATERIALIZED (
+ SELECT s.ip FROM available_ip_snapshot s WHERE s.ip=ANY($1::text[]::inet[])
+ AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
+), unresolved AS MATERIALIZED (
+ SELECT r.ip FROM unnest($1::text[]::inet[]) r(ip)
+ WHERE NOT EXISTS(SELECT 1 FROM exact e WHERE e.ip=r.ip)
+ AND NOT EXISTS(SELECT 1 FROM published p WHERE p.ip=host(r.ip))
+)
+SELECT CASE WHEN EXISTS(SELECT 1 FROM published WHERE ip IS NULL) THEN NULL::boolean
+ELSE NOT EXISTS (
+ SELECT 1 FROM unresolved r WHERE NOT EXISTS (
+  SELECT 1 FROM available_ip_snapshot s
+  WHERE s.ip=ANY(ARRAY(SELECT set_masklen(r.ip,bits) FROM generate_series(0,31) bits))
+  AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip) OFFSET 0
+ )
+) END`
 
 func (a *app) websiteProbeTask(ctx context.Context) (*websiteprobe.Task, error) {
 	c, err := a.loadDNSConfig(ctx)
@@ -53,29 +78,54 @@ func (a *app) websiteProbeIPs(ctx context.Context) ([]string, error) {
 	return ips, rows.Err()
 }
 
+func (a *app) websiteProbeResultMembers(ctx context.Context, items []websiteprobe.Result) (bool, error) {
+	seen := make(map[string]struct{}, len(items))
+	ips := make([]string, 0, len(items))
+	allPublic := true
+	for _, item := range items {
+		if _, known := seen[item.IP]; known {
+			continue
+		}
+		seen[item.IP] = struct{}{}
+		// The original whitelist compared exact strings from host(ip). Never
+		// normalize invalid input into an accepted member or cast it in SQL.
+		addr, err := netip.ParseAddr(item.IP)
+		if err != nil || !publicMetadataPrefix(netip.PrefixFrom(addr, addr.BitLen())) || addr.String() != item.IP {
+			allPublic = false
+			continue
+		}
+		ips = append(ips, item.IP)
+	}
+	// A configuration/database error still precedes an invalid report.
+	var members bool
+	err := a.db.QueryRow(ctx, websiteProbeResultMembersSQL, ips).Scan(&members)
+	return allPublic && members, err
+}
+
 func (a *app) reportWebsiteProbeResults(w http.ResponseWriter, r *http.Request, id string, items []websiteprobe.Result, diagnostics *websiteDiagnosticLog) {
 	if len(items) > 10000 {
 		apiError(w, 422, "每批最多 10000 条 HTTPS 结果", nil)
 		return
 	}
-	task, err := a.websiteProbeTask(r.Context())
+	c, err := a.loadDNSConfig(r.Context())
 	if err != nil {
 		dbError(w, err)
 		return
 	}
-	if task == nil {
+	if !c.WebsiteEnabled || c.WebsiteURL == "" {
 		apiError(w, 409, "网站检测已停用", nil)
 		return
 	}
-	allowed := map[string]bool{}
-	for _, ip := range task.IPs {
-		allowed[ip] = true
+	allowed, err := a.websiteProbeResultMembers(r.Context(), items)
+	if err != nil {
+		dbError(w, err)
+		return
 	}
 	seen := map[string]bool{}
 	for _, item := range items {
 		validKind := item.ErrorKind == "certificate" || item.ErrorKind == "timeout" || item.ErrorKind == "connection" || item.ErrorKind == "http"
 		validOutcome := (!item.Success && validKind) || (item.Success && item.ErrorKind == "" && item.HTTPStatus >= 200 && item.HTTPStatus < 400)
-		if item.URL != task.URL || !allowed[item.IP] || seen[item.IP] || !validOutcome || item.HTTPStatus < 0 || item.HTTPStatus > 599 || math.IsNaN(item.DelayMS) || math.IsInf(item.DelayMS, 0) || item.DelayMS < 0 || item.DelayMS > 60000 || item.CheckedAt.After(time.Now().Add(5*time.Second)) || item.CheckedAt.Before(time.Now().Add(-10*time.Minute)) {
+		if item.URL != c.WebsiteURL || !allowed || seen[item.IP] || !validOutcome || item.HTTPStatus < 0 || item.HTTPStatus > 599 || math.IsNaN(item.DelayMS) || math.IsInf(item.DelayMS, 0) || item.DelayMS < 0 || item.DelayMS > 60000 || item.CheckedAt.After(time.Now().Add(5*time.Second)) || item.CheckedAt.Before(time.Now().Add(-10*time.Minute)) {
 			apiError(w, 422, "HTTPS 结果包含无效目标、状态、时间或延迟", nil)
 			return
 		}
