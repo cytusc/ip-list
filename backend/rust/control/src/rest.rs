@@ -2643,7 +2643,7 @@ async fn get_dns(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let summary = query_value(uri.query().unwrap_or(""), "summary") == "1";
+    let summary = crate::read_timing::dns_summary_requested(uri.query().unwrap_or(""));
     let row = client
         .query_one(if summary { DNS_STATUS_SUMMARY_SQL } else { DNS_STATUS_DETAIL_SQL }, &[])
         .await;

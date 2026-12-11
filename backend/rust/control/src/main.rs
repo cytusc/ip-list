@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod asn;
+mod read_timing;
 mod rest;
 
 use axum::body::{Body, Bytes};
@@ -154,7 +155,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/internal/dns-routes", post(rest::dns_routes))
         .route("/internal/dns-url-latency", post(rest::dns_url_latency))
         .route("/probe-downloads/:file", get(probe_download))
-        .nest("/api", api)
+        .nest("/api", read_timing::instrument(api))
         .fallback_service(ServeDir::new(&state.web).append_index_html_on_directories(true))
         .with_state(state);
 
