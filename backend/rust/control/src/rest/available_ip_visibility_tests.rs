@@ -143,4 +143,14 @@ async fn four_probe_visibility_counts_before_list_pagination() {
             .get::<_, i64>(0),
         28
     );
+
+    // Exercise the short prefix and the bounded exact path through the list
+    // reader, including a 128/129 split and a late sub-millisecond boundary.
+    db.batch_execute(include_str!("available_ip_visibility_prefix_fixture.sql"))
+        .await
+        .unwrap();
+    let (items, total, page, _, meta) = list("search=198.19.83.&page=1&size=20").await.unwrap();
+    assert_eq!((total, page), (3, 1));
+    assert_eq!(ips(&items), ["198.19.83.2", "198.19.83.3", "198.19.83.6"]);
+    assert_eq!(meta["allTotal"], 25);
 }

@@ -1,53 +1,75 @@
--- Page-only visibility. Recent failures are candidates, not a verdict.
+-- Page-only visibility. Start from the actual snapshot: the measurement index
+-- can answer per probe/IP without scanning every IP's recent time range.
 WITH probes AS MATERIALIZED (
     SELECT p.id,p.mode,CASE WHEN p.mode='tcp' THEN p.tcp_port ELSE 0 END AS port,
            make_interval(secs=>2.0*{PROBE_WINDOW}) AS max_gap, {PROBE_ONLINE} AS online
     FROM latency_probes p WHERE p.enabled
-), quorum AS (
-    SELECT count(*) AS needed,max(max_gap) AS longest_gap FROM probes
-    HAVING count(*) >= 4 AND bool_and(online)
-), candidates AS MATERIALIZED (
-    -- One bounded time-index range. An older success does not veto a later
-    -- confirmed outage; the per-probe check below starts at the NEWEST sample.
-    SELECT r.ip
-    FROM quorum q
-    JOIN latency_probe_results r ON r.checked_at > now()-q.longest_gap AND r.checked_at <= now()
-    JOIN probes p ON p.id=r.probe_id AND p.mode=r.mode AND p.port=r.tcp_port
-    WHERE NOT r.success AND r.checked_at > now()-p.max_gap
-    GROUP BY r.ip,q.needed HAVING count(DISTINCT p.id)=q.needed
 )
-SELECT COALESCE(array_agg(host(t.ip)), ARRAY[]::text[])
-FROM candidates t JOIN available_ip_snapshot s ON s.ip=t.ip
-WHERE NOT EXISTS (
+SELECT COALESCE(array_agg(host(s.ip)), ARRAY[]::text[])
+FROM available_ip_snapshot s
+WHERE (SELECT count(*) >= 4 AND bool_and(online) FROM probes)
+AND NOT EXISTS (
     SELECT 1 FROM probes p
     WHERE NOT (
-        SELECT count(*) >= 4 AND COALESCE(max(event_at)-min(event_at) >= interval '60 seconds',false)
-        FROM (
-            SELECT event_at,bool_or(any_success OR newer_count>1 OR newer-event_at>p.max_gap OR seen>128)
-                OVER (ORDER BY ts DESC) AS stopped
-            FROM (
-                SELECT ts,event_at,any_success,lag(event_at) OVER newest AS newer,
-                       lag(n) OVER newest AS newer_count,sum(n) OVER newest AS seen
+        SELECT CASE
+            -- A success among the first four raw reports precludes four newer
+            -- failed instants. A repeated millisecond there ends the streak
+            -- before four distinct instants; it cannot be repaired by history.
+            WHEN cardinality(h.at) IS NULL OR cardinality(h.at)<4
+              OR h.at[1] <= now()-p.max_gap OR true=ANY(h.ok[1:4])
+              OR date_trunc('milliseconds',h.at[1])=date_trunc('milliseconds',h.at[2])
+              OR date_trunc('milliseconds',h.at[2])=date_trunc('milliseconds',h.at[3])
+              OR date_trunc('milliseconds',h.at[3])=date_trunc('milliseconds',h.at[4])
+              OR h.at[1]-h.at[2]>p.max_gap OR h.at[2]-h.at[3]>p.max_gap
+              OR h.at[3]-h.at[4]>p.max_gap THEN false
+            -- The fifth row is lookahead, not evidence. A different bucket
+            -- proves that no tied success (or cap-split bucket) was omitted.
+            WHEN h.at[1]-h.at[4] >= interval '60 seconds'
+              AND date_trunc('milliseconds',h.at[4]) IS DISTINCT FROM date_trunc('milliseconds',h.at[5])
+              THEN true
+            ELSE (
+                -- Dense/duplicate histories: the first possible endpoint is
+                -- the older of the fourth report and the one-minute mark.
+                -- Include its entire millisecond. If this bucket straddles the
+                -- mark it is a duplicate, so it also cuts off all older runs.
+                -- No earlier prefix could have qualified. Check this one in
+                -- full instead of computing a running verdict on every row.
+                SELECT count(*) >= 4 AND sum(n)<=128 AND max(event_at)-min(event_at)>=interval '60 seconds'
+                   AND bool_and(NOT any_success AND (newer IS NULL OR (newer_n=1 AND newer-event_at<=p.max_gap)))
                 FROM (
-                    -- A tied success wins irrespective of arrival order. An
-                    -- all-failed duplicate may start a run, not extend one.
-                    -- Compare raw instants for duration and gaps, never rounded milliseconds.
-                    SELECT ts,max(checked_at) AS event_at,bool_or(success) AS any_success,count(*) AS n
+                    SELECT *,lag(event_at) OVER newest AS newer,lag(n) OVER newest AS newer_n
                     FROM (
-                        SELECT checked_at,date_trunc('milliseconds',checked_at) AS ts,success
-                        FROM latency_probe_results
-                        WHERE probe_id=p.id AND ip=t.ip AND mode=p.mode AND tcp_port=p.port
-                          AND checked_at <= now()
-                          -- A fresh latest plus three allowed gaps suffices
-                          -- (each configured max_gap is greater than 60s).
-                          AND checked_at >= date_trunc('milliseconds',now()-4*p.max_gap)
-                        -- Inspect 128 reports; one sentinel disqualifies a
-                        -- millisecond split by the cap, never proves failure.
-                        ORDER BY checked_at DESC,id DESC LIMIT 129
-                    ) raw GROUP BY ts
-                ) millis
-                WINDOW newest AS (ORDER BY ts DESC)
-            ) adjacent
-        ) streak WHERE stopped IS NOT TRUE
+                        SELECT ts,max(checked_at) AS event_at,bool_or(success) AS any_success,count(*) AS n
+                        FROM (
+                            SELECT checked_at,date_trunc('milliseconds',checked_at) AS ts,success
+                            FROM latency_probe_results
+                            WHERE probe_id=p.id AND ip=s.ip AND mode=p.mode AND tcp_port=p.port
+                              AND checked_at <= now()
+                              AND checked_at >= (
+                                  SELECT date_trunc('milliseconds',checked_at) FROM latency_probe_results
+                                  WHERE probe_id=p.id AND ip=s.ip AND mode=p.mode AND tcp_port=p.port
+                                    AND checked_at <= LEAST(h.at[4],h.at[1]-interval '60 seconds')
+                                    AND checked_at >= date_trunc('milliseconds',now()-4*p.max_gap)
+                                  ORDER BY checked_at DESC LIMIT 1
+                              )
+                            -- A 129th row disqualifies this prefix even if it
+                            -- shares its exact timestamp with a failed row.
+                            ORDER BY checked_at DESC LIMIT 129
+                        ) raw GROUP BY ts
+                    ) millis
+                    WINDOW newest AS (ORDER BY ts DESC)
+                ) adjacent
+            )
+        END
+        FROM (
+            SELECT array_agg(checked_at ORDER BY checked_at DESC) AS at,
+                   array_agg(success ORDER BY checked_at DESC) AS ok
+            FROM (
+                SELECT checked_at,success FROM latency_probe_results
+                WHERE probe_id=p.id AND ip=s.ip AND mode=p.mode AND tcp_port=p.port
+                  AND checked_at <= now() AND checked_at >= date_trunc('milliseconds',now()-4*p.max_gap)
+                ORDER BY checked_at DESC LIMIT 5
+            ) head
+        ) h
     )
 )
