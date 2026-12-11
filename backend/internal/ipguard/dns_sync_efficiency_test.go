@@ -120,7 +120,7 @@ func TestDNSHuaweiRoutesQueryUsesFreshNodeProof(t *testing.T) {
 		}
 		fake := &dnsFakeProvider{records: []dnsRemoteRecord{old}}
 		report := dnsReport{Mode: "sync"}
-		if err := a.executeDNS(ctx, dnsTestConfig(), &report, fake); err != nil {
+		if err := a.executeDNS(ctx, dnsSingleIPTestConfig(), &report, fake); err != nil {
 			t.Fatal(err)
 		}
 		if !sameSet(queried, want) {
@@ -175,7 +175,7 @@ func TestDNSSyncPublishedLocalT1DuringRecheck(t *testing.T) {
 				{ID: "de-u", Name: name, Type: "A", Line: "Liantong", TTL: 300, Status: "ACTIVE", Values: []string{fallback}},
 			}}
 			report := dnsReport{Mode: "sync"}
-			if err := a.executeDNS(ctx, dnsTestConfig(), &report, fake); err != nil {
+			if err := a.executeDNS(ctx, dnsSingleIPTestConfig(), &report, fake); err != nil {
 				t.Fatal(err)
 			}
 			idx := slices.IndexFunc(report.Candidates, func(c dnsCandidate) bool { return c.IP == local })
@@ -208,7 +208,7 @@ func TestDNSSyncReplacesNonT1WithRegionalFallback(t *testing.T) {
 	remote := dnsRemoteRecord{ID: "my", Name: "my.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", Values: []string{"8.8.8.8"}}
 	fake := &dnsFakeProvider{records: []dnsRemoteRecord{remote}}
 	report := dnsReport{Mode: "sync"}
-	if err := a.executeDNS(ctx, dnsTestConfig(), &report, fake); err != nil {
+	if err := a.executeDNS(ctx, dnsSingleIPTestConfig(), &report, fake); err != nil {
 		t.Fatal(err)
 	}
 	if len(fake.writes) != 3 || fake.writes[1].Name != remote.Name || fake.writes[1].Action != "update" {
@@ -222,7 +222,7 @@ func TestDNSSyncReplacesNonT1WithRegionalFallback(t *testing.T) {
 	outage := &dnsFakeProvider{records: []dnsRemoteRecord{remote}}
 	t.Setenv("CONTROL_INTERNAL_TOKEN", "wrong-token")
 	report = dnsReport{Mode: "sync"}
-	if err := a.executeDNS(ctx, dnsTestConfig(), &report, outage); err != nil {
+	if err := a.executeDNS(ctx, dnsSingleIPTestConfig(), &report, outage); err != nil {
 		t.Fatal(err)
 	}
 	if len(outage.writes) != 0 || len(report.Records) != 1 || report.Records[0].Action != "hold" || !sameSet(report.Records[0].Desired, remote.Values) {
@@ -395,7 +395,7 @@ func TestDNSSkipsUnchangedRecordRechecks(t *testing.T) {
 				}
 			}
 			report := dnsReport{Mode: "sync"}
-			if err := a.executeDNS(context.Background(), dnsTestConfig(), &report, fake); err != nil {
+			if err := a.executeDNS(context.Background(), dnsSingleIPTestConfig(), &report, fake); err != nil {
 				t.Fatal(err)
 			}
 			if reads != 2 || len(report.Records) != 2 {
@@ -579,7 +579,7 @@ func TestDNSRejectsStaleSnapshotCertificateAndPreservesEmptyGroup(t *testing.T) 
 	a := dnsEfficiencyApp(t)
 	ctx := context.Background()
 	if _, err := a.db.Exec(ctx, `UPDATE available_ip_snapshot SET country='HK';
- UPDATE node_ip_pool SET certificate='{"status":"invalid"}' WHERE ip='8.8.8.8'`); err != nil {
+ UPDATE node_ip_pool SET certificate=jsonb_build_object('status','invalid','server_name','sample.invalid','attempts',1,'sha256',repeat('a2',32),'checked_at',now()) WHERE ip='8.8.8.8'`); err != nil {
 		t.Fatal(err)
 	}
 	for _, replacement := range []bool{true, false} {

@@ -53,6 +53,7 @@ func TestDNSSingaporeFallback(t *testing.T) {
 	if _, exists := v6["sg.reiiv.com/AAAA"]; exists || !slices.Equal(v6[key].Desired, []string{"103.26.8.38"}) {
 		t.Fatalf("address families: %+v", v6)
 	}
+	c.MaxIPs = 4 // complete four-address fallback
 	remote := []dnsRemoteRecord{{ID: "sg", Name: "sg.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", TTL: 300, Values: []string{"103.26.8.38"}}}
 	for _, uncertain := range []bool{false, true} {
 		for _, r := range dnsBuildPlan(c, hk, remote, map[string]bool{key: true}, uncertain) {
@@ -68,6 +69,7 @@ func TestDNSSingaporeFallback(t *testing.T) {
 	if len(fewer.Desired) != 2 {
 		t.Fatalf("fewer than three: %+v", fewer)
 	}
+	c.MaxIPs = 1 // complete local recovery at a cap of one
 	for _, r := range dnsBuildPlan(c, recovered, []dnsRemoteRecord{{ID: "sg", Name: "sg.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", TTL: 300, Values: want}}, nil, false) {
 		if r.Name == "sg.reiiv.com" && (r.Action != "update" || !slices.Equal(r.Desired, []string{"103.26.8.38"})) {
 			t.Fatalf("recover plan: %+v", r)
@@ -76,7 +78,7 @@ func TestDNSSingaporeFallback(t *testing.T) {
 }
 
 func TestDNSCountryT1Fallbacks(t *testing.T) {
-	c := dnsTestConfig()
+	c := dnsSingleIPTestConfig()
 	var remote []dnsRemoteRecord
 	for _, country := range []string{"my", "sg", "us", "ca", "de", "jp"} {
 		remote = append(remote, dnsRemoteRecord{Name: country + "." + c.Domain, Type: "A", Line: "default_view", Status: "ACTIVE", Values: []string{"9.9.9.9"}})

@@ -92,8 +92,8 @@ func TestDNSHuaweiRoutesAdmissionAndPlan(t *testing.T) {
 		}
 		switch record.Line {
 		case "default_view":
-			if !sameSet(record.Desired, []string{"1.1.1.1", "1.0.0.1", "8.8.8.8"}) {
-				t.Fatalf("default is not three best T1: %+v", record)
+			if !sameSet(record.Desired, []string{"1.1.1.1"}) {
+				t.Fatalf("default did not respect the configured one-address limit: %+v", record)
 			}
 		case "Dianxin":
 			if !sameSet(record.Desired, []string{"9.9.9.9"}) || strings.HasPrefix(record.Name, "sg.") {
@@ -126,7 +126,7 @@ func TestDNSHuaweiRoutesAdmissionAndPlan(t *testing.T) {
 }
 
 func TestDNSHuaweiLineIsolation(t *testing.T) {
-	c := dnsTestConfig()
+	c := dnsSingleIPTestConfig()
 	items := []dnsCandidate{{IP: "1.1.1.1", Country: "HK", State: "healthy", Line: "Dianxin"}}
 	remote := []dnsRemoteRecord{
 		{ID: "default", Name: "hk." + c.Domain, Type: "A", Line: "default_view", Status: "ACTIVE", Values: []string{"8.8.8.8"}},
@@ -189,7 +189,7 @@ func TestDNSHuaweiUsesFreshProxyHealthWithoutReplacingProbeLatency(t *testing.T)
 }
 
 func TestDNSHuaweiUnavailableCarrierUsesHealthyT1(t *testing.T) {
-	c := dnsTestConfig()
+	c := dnsSingleIPTestConfig()
 	items := []dnsCandidate{{IP: "1.1.1.1", Country: "HK", State: "healthy", Line: "default_view", Delay: 300}}
 	remote := []dnsRemoteRecord{
 		{ID: "telecom", Name: "hk." + c.Domain, Type: "A", Line: "Dianxin", Status: "ACTIVE", Values: []string{"8.8.8.8"}},
@@ -208,7 +208,7 @@ func TestDNSHuaweiUnavailableCarrierUsesHealthyT1(t *testing.T) {
 }
 
 func TestDNSHuaweiCountryFallbackOrderAndIsolation(t *testing.T) {
-	c := dnsTestConfig()
+	c := dnsSingleIPTestConfig()
 	remote := []dnsRemoteRecord{}
 	for _, line := range []string{"default_view", "Dianxin", "Liantong"} {
 		remote = append(remote, dnsRemoteRecord{ID: line, Name: "us." + c.Domain, Type: "A", Line: line, Status: "ACTIVE", Values: []string{"8.8.8.8"}})
@@ -240,7 +240,7 @@ func TestDNSHuaweiCountryFallbackOrderAndIsolation(t *testing.T) {
 }
 
 func TestDNSHuaweiCarrierPrefersLocalT1BeforeRegionalFallback(t *testing.T) {
-	c := dnsTestConfig()
+	c := dnsSingleIPTestConfig()
 	name := "nl." + c.Domain
 	items := []dnsCandidate{
 		{IP: "1.1.1.1", Country: "NL", State: "healthy", Line: "default_view"},
@@ -267,7 +267,7 @@ func TestDNSHuaweiCarrierPrefersLocalT1BeforeRegionalFallback(t *testing.T) {
 }
 
 func TestDNSHuaweiPublishedLocalT1DuringRecheck(t *testing.T) {
-	c := dnsTestConfig()
+	c := dnsSingleIPTestConfig()
 	const current, local, fallback = "82.139.215.161", "1.1.1.1", "8.211.133.100"
 	for _, country := range []string{"DE", "SG"} {
 		name := strings.ToLower(country) + "." + c.Domain

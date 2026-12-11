@@ -32,6 +32,10 @@ test("DNS 策略区分普通节点与网站，并随服务商展示对应兜底�
   await expect(policy).toContainText("新加坡至少 3 MiB/s，其他地区至少 5 MiB/s");
   await expect(policy).toContainText("不使用普通节点的下载速度门槛");
   await expect(policy).toContainText("已有运营商记录没有合格 T2 时，优先用同地区合格 T1");
+  await expect(policy).toContainText("Gomami → DMIT → 腾讯 → ISIF → 阿里 → 其他");
+  await expect(policy).toContainText("每条线路最多发布 5 个不同 IPv4");
+  await expect(policy).toContainText("需要移除旧地址则保留整组");
+  await expect(policy.getByRole("spinbutton", { name: "每个托管 A 记录每条线路最多 IP 数" })).toHaveAttribute("max", "5");
 
   await policy.getByRole("combobox", { name: "DNS 服务商" }).click();
   await page.getByRole("option", { name: "Cloudflare DNS" }).click();

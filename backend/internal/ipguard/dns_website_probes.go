@@ -149,6 +149,7 @@ func (a *app) checkDNSWebsite(ctx context.Context, c dnsConfig, candidates []dns
 			continue
 		}
 		if blacklisted[item.IP] {
+			item.explicitFailure = true
 			summary.add(item.Country, websiteBlacklisted)
 			item.State, item.HTTPSState, item.Reason = "failed", "failed", "IP 已列入黑名单"
 			continue
@@ -159,6 +160,7 @@ func (a *app) checkDNSWebsite(ctx context.Context, c dnsConfig, candidates []dns
 			checks = append(checks, probe)
 		}
 		verdict, delay := dnsWebsiteProbeVerdict(checks, time.Now(), c)
+		item.explicitFailure = verdict == websiteCertificateOnly || verdict == websiteBoth
 		summary.add(item.Country, verdict)
 		state := verdict.state()
 		item.HTTPSURL, item.HTTPSState = c.WebsiteURL, state

@@ -2640,7 +2640,10 @@ async fn get_dns(
             Ok(row) => (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)),
             Err(err) => return db_failure(err),
         };
-    let config: Value = serde_json::from_str(&config).unwrap_or_else(|_| json!({}));
+    let mut config: Value = serde_json::from_str(&config).unwrap_or_else(|_| json!({}));
+    // Reflect the worker's effective limit without changing the stored policy
+    // (and, in particular, its run/claim fingerprint or scheduling state).
+    normalize_dns_answer_limit(&mut config);
     let mut report: Value = serde_json::from_str(&report).unwrap_or_else(|_| json!({}));
     if query_value(uri.query().unwrap_or(""), "summary") == "1" {
         if let Value::Object(map) = &mut report {
@@ -2678,11 +2681,37 @@ async fn get_dns(
 
 const SAVE_DNS_CONFIG_SQL: &str = "UPDATE dns_settings SET config=$1::text::jsonb,requested='',next_run_at=now()+make_interval(secs=>$2::bigint::double precision) WHERE id";
 
+fn normalize_dns_answer_limit(config: &mut Value) -> bool {
+    match config.get("max_ips").and_then(Value::as_i64) {
+        Some(1..=5) => true,
+        Some(6..=50) => {
+            config["max_ips"] = json!(5); // legacy configuration
+            true
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn dns_effective_answer_limit_keeps_lower_limits_and_does_not_rewrite_history() {
+    for (raw, effective, ok) in [
+        (1, 1, true), (3, 3, true), (5, 5, true), (10, 5, true),
+        (50, 5, true), (0, 0, false), (51, 51, false),
+    ] {
+        let original = json!({"max_ips":raw,"enabled":true,"domain":"example.invalid"});
+        let mut view = original.clone();
+        assert_eq!(normalize_dns_answer_limit(&mut view), ok);
+        assert_eq!(view["max_ips"], effective);
+        assert_eq!(original["max_ips"], raw);
+        assert_eq!(view["enabled"], true);
+    }
+}
+
 async fn save_dns(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     if let Err(response) = authenticate(&state, &headers).await {
         return response;
     }
-    let config: Value = match serde_json::from_slice(&body) {
+    let mut config: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(_) => return error(StatusCode::BAD_REQUEST, "请求格式错误，请检查字段类型和内容"),
     };
@@ -2694,6 +2723,9 @@ async fn save_dns(State(state): State<AppState>, headers: HeaderMap, body: Bytes
             StatusCode::UNPROCESSABLE_ENTITY,
             "DNS 服务商只能是 huawei 或 cloudflare",
         );
+    }
+    if !normalize_dns_answer_limit(&mut config) {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "每组最多 IP 数须为 1–5");
     }
     let interval = config
         .get("interval_seconds")

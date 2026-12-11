@@ -152,16 +152,17 @@ export function DNSManager({ initialStatus }: { initialStatus: DNSStatus }) {
         <div className="space-y-2"><Label htmlFor="dns-domain">托管域名</Label><Input id="dns-domain" value={config.domain} required placeholder="cdn.951106.xyz" onChange={e => update("domain", e.target.value)} /></div>
         {([
           ["interval_seconds", "更新间隔（秒）", 60, 86400], ["ttl", "TTL（秒）", 60, 86400],
-          ["max_ips", "每个地区每种记录最多 IP 数", 1, 50],
+          ["max_ips", "每个托管 A 记录每条线路最多 IP 数", 1, 5],
         ] as const).map(([key, label, min, max]) => <div key={key} className="space-y-2"><Label htmlFor={`dns-${key}`}>{label}</Label><Input id={`dns-${key}`} type="number" required min={min} max={max} value={config[key]} onChange={e => update(key, Number(e.target.value))} /></div>)}
       </fieldset>
       <fieldset disabled={pending || busy} className="space-y-4 rounded-lg border bg-slate-50/50 p-4">
         <div className="flex items-center justify-between gap-4"><div><Label htmlFor="dns-website-enabled">SaaS 网站优选</Label><p className="mt-1 text-xs text-muted-foreground">向 url.{config.domain || "托管域名"} 发布符合地区要求的 HTTPS 可用 IP。</p></div><Switch id="dns-website-enabled" checked={!!config.website_enabled} onCheckedChange={v => update("website_enabled", v)} /></div>
         {config.website_enabled && <div className="space-y-2"><Label htmlFor="dns-website-url">实际业务 HTTPS 检测地址</Label><Input id="dns-website-url" type="url" required value={config.website_url || ""} placeholder="https://status.icu.im/" onChange={e => update("website_url", e.target.value)} /><p className="text-xs leading-5 text-muted-foreground">探针连接候选 IP，保留业务域名 Host/SNI，验证证书并检查 HTTP 200–399 响应。所有启用探针都须持续通过，且覆盖至少两个地区。证书错误不通过；离线、样本不足或过期不能算通过。</p></div>}
-        <p className="text-xs leading-5 text-muted-foreground">网站候选仅限香港、日本、新加坡，不使用普通节点的下载速度门槛。每组最多发布 3 个 IP；没有合格替代 IP 时保留原解析。</p>
+        <p className="text-xs leading-5 text-muted-foreground">网站候选仅限香港、日本、新加坡，不使用普通节点的下载速度门槛。三地共用一个 url 记录，每条线路最多 5 个 IP；先按原延迟排序确定各地名额，再在同地区优先选择服务商。</p>
       </fieldset>
       <p className="text-xs leading-6 text-muted-foreground">普通节点须通过连通性和线路筛选，且下载测速成功：新加坡至少 3 MiB/s，其他地区至少 5 MiB/s。「可用 IP」页的速度标记与 DNS 发布门槛不同。</p>
-      <p className="text-xs leading-6 text-muted-foreground">{config.provider === "huawei" ? "华为云：默认线路最多发布 3 个 T1；电信、联通按每组上限分别发布本线路的 T2，不新增移动线路。已有运营商记录没有合格 T2 时，优先用同地区合格 T1；仍无本地替代时，已有地区 A 记录可依次使用香港、日本的合格 IP 兜底。已发布的本地 T1 正在复查时，优先保留，不切到外区。" : "Cloudflare：普通节点须为 T1，并通过同地区的延迟筛选；只更新默认线路，保留其他线路和非托管子域名。"}没有合格替代 IP 时保留原解析；关闭定时同步不会删除记录。</p>
+      <p className="text-xs leading-6 text-muted-foreground">香港、日本、新加坡只在合格候选中按 Gomami → DMIT → 腾讯 → ISIF → 阿里 → 其他排序；同级按延迟，其他地区仍按原延迟排序。每条线路最多发布 5 个不同 IPv4，若设置更小则按设置。DNS 回答不保证地址顺序。合格数不足时可纯增补；需要移除旧地址则保留整组，除非每个待移除地址都有黑名单或本用途证书失败的明确依据，且已有健康替代。</p>
+      <p className="text-xs leading-6 text-muted-foreground">{config.provider === "huawei" ? "华为云：默认线路发布 T1；电信、联通分别发布本线路的 T2，不新增移动线路。已有运营商记录没有合格 T2 时，优先用同地区合格 T1；仍无本地替代时，已有地区 A 记录可依次使用香港、日本的合格 IP 兜底。已发布的本地 T1 正在复查时，优先保留，不切到外区。" : "Cloudflare：普通节点须为 T1，并通过同地区的延迟筛选；只更新默认线路，保留其他线路和非托管子域名。"}没有合格替代 IP 时保留原解析；关闭定时同步不会删除记录。</p>
       <div className="flex flex-wrap items-center justify-between gap-3"><span className="text-xs text-muted-foreground">{dirty ? "配置有修改，请先保存再预览或同步。" : config.enabled ? `下次同步：${timeText(status.next_run_at)}` : "定时同步已关闭，可手动预览或同步。"}</span>
         <Button type="submit" disabled={pending || busy || !dirty}>{pending && <Loader2 className="animate-spin" />}保存策略</Button>
       </div>

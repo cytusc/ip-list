@@ -63,21 +63,23 @@ func TestWebsiteHTTPSPlanIsolation(t *testing.T) {
 	remote := []dnsRemoteRecord{{ID: "url", Name: "url.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", TTL: 300, Values: []string{"1.1.1.1", "8.8.8.8", "9.9.9.9"}}}
 	items := []dnsCandidate{
 		{IP: "1.1.1.1", Pool: "cf", State: "healthy", Country: "HK", Delay: 10, HTTPSState: "healthy", HTTPSURL: c.WebsiteURL},
-		{IP: "8.8.8.8", Pool: "cf", State: "failed", HTTPSState: "failed", HTTPSURL: c.WebsiteURL},
+		{IP: "8.8.8.8", Pool: "cf", State: "failed", HTTPSState: "failed", HTTPSURL: c.WebsiteURL, explicitFailure: true},
 		{IP: "9.9.9.9", Pool: "cf", State: "unknown"},
 		{IP: "1.0.0.1", Pool: "cf", State: "healthy", Country: "HK", Delay: 5, HTTPSState: "healthy", HTTPSURL: c.WebsiteURL},
 	}
 	for _, outage := range []bool{false, true} {
 		plan := dnsBuildPlan(c, items, remote, map[string]bool{"url.reiiv.com/A": true}, outage)
-		want := []string{"1.0.0.1", "1.1.1.1"}
-		action := "update"
-		if outage {
-			want = remote[0].Values
-			action = "hold"
-		}
+		// Only one of the removed addresses has a confirmed TLS failure; an
+		// underfull replacement must not evict the other, unknown address.
+		want := remote[0].Values
+		action := "hold"
 		if len(plan) != 1 || plan[0].Action != action || !slices.Equal(plan[0].Desired, want) {
 			t.Fatalf("outage=%v plan=%+v", outage, plan)
 		}
+	}
+	items[2].State, items[2].HTTPSState, items[2].HTTPSURL, items[2].explicitFailure = "failed", "failed", c.WebsiteURL, true
+	if p := dnsBuildPlan(c, items, remote, nil, false); p[0].Action != "update" || !sameSet(p[0].Desired, []string{"1.0.0.1", "1.1.1.1"}) {
+		t.Fatal("both confirmed website TLS failures should be removed in favor of healthy replacements", p)
 	}
 	// Conflicting or inactive cloud records must still never be overwritten.
 	remote[0].Status = "DISABLE"

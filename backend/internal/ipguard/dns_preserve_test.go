@@ -6,7 +6,7 @@ import (
 )
 
 func TestDNSPreservesEachRecordWithoutReplacement(t *testing.T) {
-	c := dnsTestConfig()
+	c := dnsSingleIPTestConfig()
 	c.WebsiteEnabled = true
 	for _, state := range []string{"missing", "pending", "unknown", "failed"} {
 		t.Run(state, func(t *testing.T) {

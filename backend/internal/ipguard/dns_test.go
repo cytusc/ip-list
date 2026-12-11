@@ -17,6 +17,14 @@ func dnsTestConfig() dnsConfig {
 	return dnsConfig{Domain: "reiiv.com", Provider: "huawei", Interval: 300, TTL: 300, MaxIPs: 10, Window: 5, MinSuccess: 80}
 }
 
+// Single-IP route/transport fixtures model a complete replacement at a cap
+// of one; short-pool protections at cap five are exercised separately.
+func dnsSingleIPTestConfig() dnsConfig {
+	c := dnsTestConfig()
+	c.MaxIPs = 1
+	return c
+}
+
 func TestDNSCandidateProvider(t *testing.T) {
 	a := paginationApp(t)
 	ctx := context.Background()
@@ -222,17 +230,18 @@ func TestDNSContinuousFailurePolicy(t *testing.T) {
 	}
 }
 
-func TestDNSPublishesEveryHealthyJapaneseIP(t *testing.T) {
+func TestDNSJapaneseIPSelectionCapsAtFiveAfterTieBreak(t *testing.T) {
 	ips := []string{"45.66.129.24", "45.66.129.48", "45.66.129.225", "45.66.129.247", "45.153.245.217", "152.175.34.232", "152.175.36.150", "191.222.212.167", "191.222.214.71"}
 	candidates := []dnsCandidate{{IP: "103.135.251.114", Country: "JP", State: "failed"}}
 	for _, ip := range ips {
 		candidates = append(candidates, dnsCandidate{IP: ip, Country: "JP", State: "healthy", Delay: 70})
 	}
 	plan := dnsBuildPlan(dnsTestConfig(), candidates, nil, nil, false)
-	if len(plan) != 1 || plan[0].Name != "jp.reiiv.com" || len(plan[0].Desired) != len(ips) {
-		t.Fatalf("expected all nine healthy IPs in Japan record: %+v", plan)
+	if len(plan) != 1 || plan[0].Name != "jp.reiiv.com" || len(plan[0].Desired) != 5 {
+		t.Fatalf("expected five distinct healthy IPs in Japan record: %+v", plan)
 	}
-	for _, ip := range ips {
+	slices.Sort(ips)
+	for _, ip := range ips[:5] {
 		if !slices.Contains(plan[0].Desired, ip) {
 			t.Fatalf("healthy IP missing: %s", ip)
 		}
@@ -244,7 +253,7 @@ func TestDNSPlans(t *testing.T) {
 	hk := dnsRemoteRecord{ID: "hk", Name: "hk.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", TTL: 300, Values: []string{"103.135.251.114", "191.222.220.126"}}
 	healthy := []dnsCandidate{{IP: "191.222.220.126", Country: "HK", State: "healthy"}, {IP: "8.8.8.8", Country: "US", State: "healthy"}, {IP: "103.135.251.114", Country: "HK", State: "failed"}}
 	p := dnsBuildPlan(c, healthy, []dnsRemoteRecord{hk}, nil, false)
-	if len(p) != 3 || p[0].Action != "update" || !slices.Equal(p[0].Desired, []string{"191.222.220.126"}) || p[2].Name != "us.reiiv.com" || p[2].Action != "create" {
+	if len(p) != 3 || p[0].Action != "hold" || !sameSet(p[0].Desired, hk.Values) || p[2].Name != "us.reiiv.com" || p[2].Action != "create" {
 		t.Fatal(p)
 	}
 	for _, tc := range []struct {
@@ -256,7 +265,7 @@ func TestDNSPlans(t *testing.T) {
 		want      string
 	}{
 		{"monitor outage", healthy, []dnsRemoteRecord{hk}, nil, true, "hold"},
-		{"unknown country sample", append(healthy, dnsCandidate{IP: "47.243.107.190", Country: "HK", State: "unknown"}), []dnsRemoteRecord{hk}, nil, false, "update"},
+		{"unknown country sample", append(healthy, dnsCandidate{IP: "47.243.107.190", Country: "HK", State: "unknown"}), []dnsRemoteRecord{hk}, nil, false, "hold"},
 		{"owned empty", nil, []dnsRemoteRecord{hk}, map[string]bool{"hk.reiiv.com/A": true}, false, "hold"},
 		{"unowned empty", nil, []dnsRemoteRecord{hk}, nil, false, "hold"},
 		{"duplicate line", healthy, []dnsRemoteRecord{hk, hk}, nil, false, "hold"},
@@ -270,8 +279,8 @@ func TestDNSPlans(t *testing.T) {
 		})
 	}
 	filtered := dnsBuildPlan(c, append(healthy, dnsCandidate{IP: "103.135.251.114", Country: "HK", State: "unknown"}), []dnsRemoteRecord{hk}, nil, false)
-	if !slices.Equal(filtered[0].Desired, []string{"191.222.220.126"}) {
-		t.Fatal("uncertain published IP survived healthy replacement", filtered)
+	if filtered[0].Action != "hold" || !sameSet(filtered[0].Desired, hk.Values) {
+		t.Fatal("partial set evicted a published IP without explicit safety proof", filtered)
 	}
 	preserved := dnsBuildPlan(c, []dnsCandidate{{IP: "103.135.251.114", Country: "HK", State: "unknown"}, {IP: "191.222.220.126", Country: "HK", State: "failed"}, {IP: "8.8.8.8", Country: "US", State: "healthy"}}, []dnsRemoteRecord{hk}, nil, false)
 	if !slices.Equal(preserved[0].Desired, hk.Values) {
@@ -383,7 +392,7 @@ func TestDNSIntegration(t *testing.T) {
 	}
 	execute := a.executeDNS
 	seedDNSProxyHealth(t, a)
-	c := dnsTestConfig()
+	c := dnsSingleIPTestConfig() // complete one-address replacements for the sync/queue error-path checks below
 	c.Protocol = "vless/grpc"
 	c.ProbeID = probe
 	fake := &dnsFakeProvider{records: []dnsRemoteRecord{{ID: "hk", Name: "hk.reiiv.com", Type: "A", Line: "default_view", Status: "ACTIVE", TTL: 300, Values: []string{"191.222.220.126", "103.135.251.114"}}}}

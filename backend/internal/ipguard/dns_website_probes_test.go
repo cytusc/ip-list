@@ -59,7 +59,7 @@ func TestWebsiteDNSSelectsFewHTTPSVerifiedIPs(t *testing.T) {
 	items[0].HTTPSState = "failed"
 	items[1].HTTPSState = "unknown"
 	got := dnsDesired(c, items)["url."+c.Domain+"/A"].Desired
-	if fmt.Sprint(got) != "[1.1.1.3 1.1.1.4 1.1.1.5]" {
+	if fmt.Sprint(got) != "[1.1.1.3 1.1.1.4 1.1.1.5 1.1.1.6 1.1.1.7]" {
 		t.Fatalf("unexpected website selection: %v", got)
 	}
 	items[2].State = "failed"

@@ -96,6 +96,7 @@ func (a *app) loadDNSConfig(ctx context.Context) (dnsConfig, error) {
 	err := a.db.QueryRow(ctx, "SELECT config FROM dns_settings WHERE id").Scan(&raw)
 	if err == nil {
 		err = json.Unmarshal(raw, &c)
+		c.normalizeAnswerLimit()
 	}
 	// Upgrade legacy website policies using their existing scan target. The
 	// effective URL is returned to the UI and stored in subsequent reports.
@@ -490,18 +491,18 @@ func (a *app) dnsPoolCandidates(ctx context.Context, c dnsConfig, website bool) 
 }
 
 func (a *app) dnsCandidatesForPools(ctx context.Context, c dnsConfig, node, website bool) ([]dnsCandidate, bool, error) {
-	poolSQL := `SELECT ip,''::text AS pool,true AS available,
- COALESCE((SELECT min((entry->>'delay_ms')::float8) FROM jsonb_array_elements(checks) entry),0) AS delay_ms
- FROM available_ip_snapshot WHERE true`
-	if !node {
-		poolSQL += ` AND false`
-	}
-	if website {
-		poolSQL += ` UNION ALL SELECT ip,'cf'::text,true,0::float8 FROM available_ip_snapshot WHERE family(ip)=4`
-	}
-
-	rows, err := a.db.Query(ctx, `SELECT host(s.ip),COALESCE(info.provider,''),s.pool,min(s.delay_ms) FROM (`+poolSQL+`) s `+networkInfoJoin+` WHERE s.available
- AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip) GROUP BY s.ip,info.provider,s.pool ORDER BY host(s.ip),s.pool`)
+	// Resolve ownership once per snapshot IP, before expanding the node and
+	// website pools. No WHOIS/network calls or per-IP database round trips.
+	rows, err := a.db.Query(ctx, `WITH resolved AS MATERIALIZED (
+ SELECT s.ip,`+dnsProviderColumn+` AS provider,
+ CASE WHEN $1::boolean THEN COALESCE((SELECT min((entry->>'delay_ms')::float8)
+ FROM jsonb_array_elements(s.checks) entry),0) ELSE 0 END AS delay_ms
+ FROM available_ip_snapshot s `+dnsProviderJoin+`
+ WHERE ($1 OR ($2::boolean AND family(s.ip)=4)) AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
+) SELECT host(r.ip),r.provider,v.pool,CASE WHEN v.pool='' THEN r.delay_ms ELSE 0 END
+ FROM resolved r CROSS JOIN (VALUES (''::text),('cf')) v(pool)
+ WHERE (v.pool='' AND $1) OR (v.pool='cf' AND $2 AND family(r.ip)=4)
+ ORDER BY host(r.ip),v.pool`, node, website)
 	if err != nil {
 		return nil, false, err
 	}
@@ -591,6 +592,19 @@ func (a *app) executeDNSWithFence(ctx context.Context, c dnsConfig, report *dnsR
 		return fmt.Errorf("读取连通性检测结果失败: %w", err)
 	}
 	report.Candidates = candidates
+	publishedFacts, err := a.dnsPublishedFacts(ctx, c, remote)
+	if err != nil {
+		return fmt.Errorf("读取已发布地址的归属与安全证据失败: %w", err)
+	}
+	bad := dnsBadAddresses{}
+	for ip, fact := range publishedFacts {
+		if fact.blacklisted || fact.invalidNodeCert {
+			bad[dnsBadIP{false, ip}] = true
+		}
+		if fact.blacklisted {
+			bad[dnsBadIP{true, ip}] = true
+		}
+	}
 	if c.WebsiteEnabled {
 		known := map[string]bool{}
 		for _, item := range candidates {
@@ -599,12 +613,12 @@ func (a *app) executeDNSWithFence(ctx context.Context, c dnsConfig, report *dnsR
 			}
 		}
 		for _, record := range remote {
-			if record.Name != "url."+c.Domain || record.Type != "A" {
+			if record.Name != "url."+c.Domain || !dnsManagedPublishedA(c, record) {
 				continue
 			}
 			for _, ip := range record.Values {
-				if !known[ip] {
-					candidates = append(candidates, dnsCandidate{IP: ip, Pool: "cf", State: "healthy"})
+				if fact, managed := publishedFacts[ip]; !known[ip] && managed {
+					candidates = append(candidates, dnsCandidate{IP: ip, Pool: "cf", State: "healthy", Provider: fact.provider})
 					known[ip] = true
 				}
 			}
@@ -685,13 +699,16 @@ func (a *app) executeDNSWithFence(ctx context.Context, c dnsConfig, report *dnsR
 	}
 	report.Candidates = candidates
 	if dnsProviderName(c.Provider) == "huawei" {
-		report.Records = dnsBuildHuaweiPlan(c, candidates, remote, uncertain)
+		report.Records = dnsBuildHuaweiPlan(c, candidates, remote, uncertain, bad)
 	} else {
-		report.Records = dnsBuildPlan(c, candidates, remote, nil, uncertain)
+		report.Records = dnsBuildPlan(c, candidates, remote, nil, uncertain, bad)
 	}
 	for _, r := range report.Records {
 		if report.Warning == "" && r.Action == "hold" && len(r.Current) > 0 && r.Reason == dnsNoReplacement {
 			report.Warning = "部分解析暂无健康替代 IP，已保留原解析，等待恢复或人工核查"
+		}
+		if report.Warning == "" && r.Action == "hold" && strings.HasPrefix(r.Reason, dnsShortReplacement) {
+			report.Warning = "部分解析的合格 IP 不足目标数量，为避免部分替换或缩减，已保留整组原解析"
 		}
 	}
 	if uncertain {

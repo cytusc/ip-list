@@ -24,7 +24,7 @@ func TestCloudflareRemoteRecordsCollapse(t *testing.T) {
 }
 
 func TestCloudflareAdoptsCountryAndProtectsNonCountryNames(t *testing.T) {
-	c := dnsTestConfig()
+	c := dnsSingleIPTestConfig()
 	c.Domain = "9929.kdns.fr"
 	c.Provider = "cloudflare"
 	remote := []dnsRemoteRecord{
@@ -59,7 +59,7 @@ func TestCloudflareAdoptsCountryAndProtectsNonCountryNames(t *testing.T) {
 }
 
 func TestCloudflareAggregatedRecordDoesNotLookWeighted(t *testing.T) {
-	c := dnsTestConfig()
+	c := dnsSingleIPTestConfig()
 	c.Domain = "9929.kdns.fr"
 	remote := cloudflareRemoteRecords([]cloudflareDNSRecord{
 		{ID: "1", Name: "hk.9929.kdns.fr", Type: "A", Content: "9.9.9.9", TTL: 300},

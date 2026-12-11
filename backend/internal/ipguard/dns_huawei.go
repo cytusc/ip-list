@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -135,6 +136,32 @@ func (h *huaweiDNS) Apply(ctx context.Context, zone string, r dnsPlanRecord, ttl
 }
 
 const dnsNoReplacement = "本记录暂无健康替代 IP，保留全部原解析，等待恢复或人工核查"
+const dnsShortReplacement = "候选未达到目标数量，本轮不缩减或部分替换现有解析"
+
+// A partial set can add proven addresses, but cannot evict any published
+// address without explicit blacklist/current TLS failure proof for this use.
+// Hold the whole existing RRset rather than mixing it with unknown addresses.
+func dnsProtectShortReplacement(r *dnsPlanRecord, configured int, website bool, bad dnsBadAddresses) {
+	target := min(configured, dnsMaxAnswerIPs)
+	if r.Action != "update" || len(r.Desired) >= target {
+		return
+	}
+	removedBad := false
+	for _, old := range r.Current {
+		if !slices.Contains(r.Desired, old) && !bad[dnsBadIP{website, old}] {
+			r.Action = "hold"
+			r.Reason = fmt.Sprintf("%s（%d/%d），保留整组原解析", dnsShortReplacement, len(r.Desired), target)
+			r.Desired = append([]string{}, r.Current...)
+			return
+		}
+		if !slices.Contains(r.Desired, old) {
+			removedBad = true
+		}
+	}
+	if removedBad {
+		r.Reason = strings.TrimPrefix(r.Reason+"；拟移出的地址均有黑名单或本用途证书失败的明确依据", "；")
+	}
+}
 
 func dnsSelectHuaweiLatency(items []dnsCandidate) {
 	var websites []dnsCandidate
@@ -153,11 +180,12 @@ func dnsSelectHuaweiLatency(items []dnsCandidate) {
 
 // Manage country names and the optional website name on the default line.
 // Existing country records are adopted; weighted duplicates or CNAME conflicts are blocked.
-func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, _ map[string]bool, uncertain bool) []dnsPlanRecord {
-	return dnsBuildLinePlan(c, dnsDesired(c, candidates), remote, uncertain, "default_view")
+func dnsBuildPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, _ map[string]bool, uncertain bool, extra ...dnsBadAddresses) []dnsPlanRecord {
+	return dnsBuildLinePlan(c, dnsDesired(c, candidates), remote, uncertain, "default_view", dnsExplicitFailures(c, candidates, extra))
 }
 
-func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, uncertain bool) []dnsPlanRecord {
+func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemoteRecord, uncertain bool, extra ...dnsBadAddresses) []dnsPlanRecord {
+	bad := dnsExplicitFailures(c, candidates, extra)
 	result := []dnsPlanRecord{}
 	var defaults []dnsCandidate
 	rechecking := map[string]string{}
@@ -169,6 +197,7 @@ func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemo
 			rechecking[item.IP] = dnsCountry(item.Country) + "." + c.Domain
 		}
 	}
+	localT1 := dnsDesiredGroups(c, defaults) // no synthetic SG fallback: this must be same-region T1
 	for _, line := range []string{"default_view", "Dianxin", "Liantong"} {
 		items := []dnsCandidate{}
 		for _, item := range candidates {
@@ -176,24 +205,16 @@ func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemo
 				items = append(items, item)
 			}
 		}
-		policy := c
-		if line == "default_view" {
-			policy.MaxIPs = 3
-		}
-		lineDesired := dnsDesiredForLine(policy, items, line)
-		defaultDesired := dnsDesiredForLine(policy, defaults, "default_view")
+		lineDesired := dnsDesiredForLine(c, items, line)
 		fallbacks := map[string]dnsPlanRecord{}
 		for _, country := range []string{"hk", "jp"} {
 			key := dnsRecordKey(country+"."+c.Domain, "A")
 			fallbacks[country] = lineDesired[key]
 			if len(fallbacks[country].Desired) == 0 {
-				fallbacks[country] = defaultDesired[key]
+				fallbacks[country] = localT1[key]
 			}
 		}
 		if line != "default_view" {
-			fallbackConfig := policy
-			fallbackConfig.MaxIPs = 3
-			localT1 := dnsDesiredForLine(fallbackConfig, defaults, line)
 			for _, record := range remote {
 				key := dnsRecordKey(record.Name, record.Type)
 				if replacement, ok := localT1[key]; ok && record.Line == line && len(lineDesired[key].Desired) == 0 {
@@ -202,7 +223,7 @@ func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemo
 				}
 			}
 		}
-		plan := dnsBuildLinePlan(policy, lineDesired, remote, uncertain, line, fallbacks)
+		plan := dnsBuildLinePlan(c, lineDesired, remote, uncertain, line, bad, fallbacks)
 		for i := range plan {
 			record := &plan[i]
 			if !record.regionalFallback || record.Action != "update" {
@@ -217,9 +238,11 @@ func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemo
 			if len(keep) != 0 {
 				record.Desired = keep
 				record.Reason = "本地 T1 等待代理复查，保留此线路已发布的本地地址"
-				if len(keep) == len(record.Current) {
+				if len(keep) == len(record.Current) || len(keep) > min(c.MaxIPs, dnsMaxAnswerIPs) {
 					record.Action = "hold"
+					record.Desired = append([]string{}, record.Current...)
 				}
+				dnsProtectShortReplacement(record, c.MaxIPs, record.Name == "url."+c.Domain, bad)
 			}
 		}
 		result = append(result, plan...)
@@ -227,7 +250,7 @@ func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemo
 	return result
 }
 
-func dnsBuildLinePlan(c dnsConfig, desired map[string]dnsPlanRecord, remote []dnsRemoteRecord, uncertain bool, line string, huaweiFallback ...map[string]dnsPlanRecord) []dnsPlanRecord {
+func dnsBuildLinePlan(c dnsConfig, desired map[string]dnsPlanRecord, remote []dnsRemoteRecord, uncertain bool, line string, bad dnsBadAddresses, huaweiFallback ...map[string]dnsPlanRecord) []dnsPlanRecord {
 	hongKong := desired[dnsRecordKey("hk."+c.Domain, "A")]
 	japan := desired[dnsRecordKey("jp."+c.Domain, "A")]
 	byKey := map[string][]dnsRemoteRecord{}
@@ -307,6 +330,7 @@ func dnsBuildLinePlan(c dnsConfig, desired map[string]dnsPlanRecord, remote []dn
 		default:
 			r.Action = "update"
 		}
+		dnsProtectShortReplacement(&r, c.MaxIPs, r.Name == "url."+c.Domain, bad)
 		result = append(result, r)
 	}
 	sort.Slice(result, func(i, j int) bool {

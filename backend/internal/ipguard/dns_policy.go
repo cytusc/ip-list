@@ -28,7 +28,16 @@ type dnsConfig struct {
 	Protocol       string `json:"protocol"`
 }
 
+// Read legacy (6–50) limits at the new ceiling, without an unsolicited
+// database/configuration write. An explicit lower limit still applies.
+func (c *dnsConfig) normalizeAnswerLimit() {
+	if c.MaxIPs > dnsMaxAnswerIPs && c.MaxIPs <= 50 {
+		c.MaxIPs = dnsMaxAnswerIPs
+	}
+}
+
 func (c *dnsConfig) validate() error {
+	c.normalizeAnswerLimit()
 	c.WebsiteURL = strings.TrimSpace(c.WebsiteURL)
 	if c.WebsiteEnabled || c.WebsiteURL != "" {
 		u, err := url.Parse(c.WebsiteURL)
@@ -50,8 +59,8 @@ func (c *dnsConfig) validate() error {
 	if c.Provider != "huawei" && c.Provider != "cloudflare" {
 		return fmt.Errorf("DNS 服务商只能是 huawei 或 cloudflare")
 	}
-	if c.Interval < 60 || c.Interval > 86400 || c.TTL < 60 || c.TTL > 86400 || c.MaxIPs < 1 || c.MaxIPs > 50 || c.Window < 2 || c.Window > 60 || c.MinSuccess < 1 || c.MinSuccess > 100 {
-		return fmt.Errorf("更新间隔和 TTL 需为 60–86400 秒，每组 1–50 个 IP，观察窗口 2–60 分钟，成功率 1–100%%")
+	if c.Interval < 60 || c.Interval > 86400 || c.TTL < 60 || c.TTL > 86400 || c.MaxIPs < 1 || c.MaxIPs > dnsMaxAnswerIPs || c.Window < 2 || c.Window > 60 || c.MinSuccess < 1 || c.MinSuccess > 100 {
+		return fmt.Errorf("更新间隔和 TTL 需为 60–86400 秒，每组 1–5 个 IP，观察窗口 2–60 分钟，成功率 1–100%%")
 	}
 	if c.ProbeID != "" && validate.Var(c.ProbeID, "uuid") != nil {
 		return fmt.Errorf("请选择有效探针")
@@ -150,20 +159,21 @@ type nodeHealthAttempt struct {
 }
 
 type dnsCandidate struct {
-	Line           string              `json:"line,omitempty"`
-	HealthAttempts []nodeHealthAttempt `json:"health_attempts,omitempty"`
-	HealthControl  bool                `json:"-"`
-	HTTPSAttempts  []string            `json:"https_attempts,omitempty"`
-	HTTPSState     string              `json:"https_state,omitempty"`
-	HTTPSURL       string              `json:"https_url,omitempty"`
-	HTTPSReason    string              `json:"https_reason,omitempty"`
-	Pool           string              `json:"pool,omitempty"`
-	IP             string              `json:"ip"`
-	Provider       string              `json:"provider"`
-	Country        string              `json:"country"`
-	State          string              `json:"state"`
-	Reason         string              `json:"reason"`
-	Delay          float64             `json:"delay_ms"`
+	explicitFailure bool                // current blacklist or verified TLS failure; never inferred from a missing candidate
+	Line            string              `json:"line,omitempty"`
+	HealthAttempts  []nodeHealthAttempt `json:"health_attempts,omitempty"`
+	HealthControl   bool                `json:"-"`
+	HTTPSAttempts   []string            `json:"https_attempts,omitempty"`
+	HTTPSState      string              `json:"https_state,omitempty"`
+	HTTPSURL        string              `json:"https_url,omitempty"`
+	HTTPSReason     string              `json:"https_reason,omitempty"`
+	Pool            string              `json:"pool,omitempty"`
+	IP              string              `json:"ip"`
+	Provider        string              `json:"provider"`
+	Country         string              `json:"country"`
+	State           string              `json:"state"`
+	Reason          string              `json:"reason"`
+	Delay           float64             `json:"delay_ms"`
 }
 
 const dnsProxyRechecking = "rechecking"
@@ -174,6 +184,7 @@ func (item dnsCandidate) needsDNSMeasurements() bool {
 
 type dnsPlanRecord struct {
 	regionalFallback bool
+	latencyOnly      []string // unranked-by-hosting selection for an unrelated fallback destination
 	Line             string   `json:"line,omitempty"`
 	Name             string   `json:"name"`
 	Type             string   `json:"type"`
@@ -195,6 +206,15 @@ func dnsDesired(c dnsConfig, candidates []dnsCandidate) map[string]dnsPlanRecord
 }
 
 func dnsDesiredForLine(c dnsConfig, candidates []dnsCandidate, line string) map[string]dnsPlanRecord {
+	result := dnsDesiredGroups(c, candidates)
+	sg := dnsRecordKey("sg."+c.Domain, "A")
+	if hk := result[dnsRecordKey("hk."+c.Domain, "A")]; line == "default_view" && len(result[sg].Desired) == 0 && len(hk.Desired) != 0 {
+		result[sg] = dnsFallbackRecord("sg."+c.Domain, "sg", hk)
+	}
+	return result
+}
+
+func dnsDesiredGroups(c dnsConfig, candidates []dnsCandidate) map[string]dnsPlanRecord {
 	groups := map[string][]dnsCandidate{}
 	for _, item := range candidates {
 		ip, err := netip.ParseAddr(item.IP)
@@ -214,44 +234,28 @@ func dnsDesiredForLine(c dnsConfig, candidates []dnsCandidate, line string) map[
 			name = "url." + c.Domain
 		}
 		key := dnsRecordKey(name, kind)
+		item.Country = country
 		groups[key] = append(groups[key], item)
 	}
 	result := map[string]dnsPlanRecord{}
 	for key, items := range groups {
-		sort.Slice(items, func(i, j int) bool {
-			if items[i].Delay == items[j].Delay {
-				return items[i].IP < items[j].IP
-			}
-			return items[i].Delay < items[j].Delay
-		})
 		parts := strings.Split(key, "/")
 		r := dnsPlanRecord{Name: parts[0], Type: parts[1], Country: strings.ToUpper(strings.Split(parts[0], ".")[0]), Desired: []string{}, Current: []string{}}
-		limit := c.MaxIPs
-		if parts[0] == "url."+c.Domain {
-			limit = min(limit, 3)
-		}
-		seen := map[string]bool{}
-		for _, item := range items {
-			if !seen[item.IP] && len(r.Desired) < limit {
-				r.Desired = append(r.Desired, item.IP)
-				seen[item.IP] = true
-			}
-		}
-		sort.Strings(r.Desired)
+		r.Desired, r.latencyOnly = dnsSelectAnswer(items, c.MaxIPs, dnsPreferredRegion(r.Country) || r.Name == "url."+c.Domain)
 		result[key] = r
-	}
-	sg := dnsRecordKey("sg."+c.Domain, "A")
-	if hk := result[dnsRecordKey("hk."+c.Domain, "A")]; line == "default_view" && len(result[sg].Desired) == 0 && len(hk.Desired) != 0 {
-		result[sg] = dnsFallbackRecord("sg."+c.Domain, "sg", hk)
 	}
 	return result
 }
 
 func dnsFallbackRecord(name, country string, source dnsPlanRecord) dnsPlanRecord {
+	values := source.Desired
+	if !dnsPreferredRegion(country) && len(source.latencyOnly) > 0 {
+		values = source.latencyOnly
+	}
 	return dnsPlanRecord{
 		regionalFallback: true,
 		Name:             name, Type: "A", Country: strings.ToUpper(country),
-		Desired: append([]string{}, source.Desired...), Current: []string{},
+		Desired: append([]string{}, values...), Current: []string{}, latencyOnly: source.latencyOnly,
 		Reason: fmt.Sprintf("本地区暂无可用 T1 IP，使用 %s T1 IP 兜底", source.Country),
 	}
 }

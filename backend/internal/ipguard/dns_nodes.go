@@ -471,6 +471,12 @@ dispatch:
 		}
 		switch {
 		case invalid:
+			for _, attempt := range item.HealthAttempts {
+				if dnsVerifiedInvalidPeer(attempt.Certificate, time.Now()) {
+					item.explicitFailure = true
+					break
+				}
+			}
 			states[i] = "failed"
 			item.State, item.Reason = "failed", "DNS 发布前复查：节点 SNI 证书验证失败"
 		case failed:

@@ -420,7 +420,7 @@ func TestDNSNodesRequireEachSample(t *testing.T) {
 	// A working sample must not mask a certificate failure for another SNI.
 	dnsCheckNodesWith(context.Background(), templates, items, func(ctx context.Context, template map[string]any, ip netip.Addr) (*certificateCheck, error) {
 		if template["servername"] == "gb.example" && ip.String() == "38.59.225.138" {
-			return &certificateCheck{Status: "invalid"}, errors.New("hostname mismatch")
+			return &certificateCheck{Status: "invalid", ServerName: "gb.example", Attempts: 1, Fingerprint: strings.Repeat("a1", 32), CheckedAt: time.Now()}, errors.New("hostname mismatch")
 		}
 		return &certificateCheck{Status: "passed"}, nil
 	})
@@ -486,7 +486,7 @@ func TestDNSNodePublishGate(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedDNSProxyHealth(t, a)
-	if _, err = a.db.Exec(ctx, `UPDATE node_ip_pool SET certificate='{"status":"invalid"}' WHERE ip='38.59.225.138';
+	if _, err = a.db.Exec(ctx, `UPDATE node_ip_pool SET certificate=jsonb_build_object('status','invalid','server_name','sample.invalid','attempts',1,'sha256',repeat('a1',32),'checked_at',now()) WHERE ip='38.59.225.138';
  INSERT INTO available_ip_snapshot SELECT * FROM available_ip_snapshot_source`); err != nil {
 		t.Fatal(err)
 	}
