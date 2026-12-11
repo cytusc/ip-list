@@ -47,8 +47,6 @@ type app struct {
 	scanContext    context.Context
 	origin         string
 	progressFlight singleflight.Group
-
-	websiteDiagnostics websiteDiagnosticLog
 }
 type user struct {
 	ID       string `json:"id"`

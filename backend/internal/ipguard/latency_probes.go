@@ -444,7 +444,7 @@ func (a *app) reportProbeResults(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 422, "HTTPS 结果需单独上报", nil)
 			return
 		}
-		a.reportWebsiteProbeResults(w, r, id, input.WebsiteResults)
+		a.reportWebsiteProbeResults(w, r, id, input.WebsiteResults, &processWebsiteDiagnostics)
 		return
 	}
 	if len(input.Results) == 0 || len(input.Results) > 10000 {

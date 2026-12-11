@@ -125,10 +125,12 @@ INSERT INTO available_ip_snapshot SELECT inet '1.2.3.0'+i FROM generate_series(1
 		summary.HKJPSG != (websiteVerdictCounts{Total: 2, Healthy: 1, Insufficient: 1}) || items[3].HTTPSState != "" {
 		t.Fatalf("website-only denominator or regional subset changed: %+v", summary)
 	}
+	// Use an isolated, already-open window so tests never share the process timer.
+	diagnostics := &websiteDiagnosticLog{window: &websiteDiagnosticSummary{}}
 	report := websiteprobe.Result{IP: "1.1.1.1", URL: task.URL, DelayMS: 20, ErrorKind: "certificate", CheckedAt: time.Now().UTC()}
 	request := httptest.NewRequest("POST", "/probe-agent/results", nil)
 	response := httptest.NewRecorder()
-	a.reportWebsiteProbeResults(response, request, "00000000-0000-0000-0000-000000000001", []websiteprobe.Result{report})
+	a.reportWebsiteProbeResults(response, request, "00000000-0000-0000-0000-000000000001", []websiteprobe.Result{report}, diagnostics)
 	if response.Code != 200 {
 		t.Fatalf("report: %d %s", response.Code, response.Body.String())
 	}
@@ -148,7 +150,7 @@ INSERT INTO available_ip_snapshot SELECT inet '1.2.3.0'+i FROM generate_series(1
 	for _, header := range []string{`[{"phase":"tls_handshake","ms":4,"x509":"hostname_mismatch"}]`, `not-json`} {
 		request.Header.Set(websiteprobe.DiagnosticsHeader, header)
 		response = httptest.NewRecorder()
-		a.reportWebsiteProbeResults(response, request, "00000000-0000-0000-0000-000000000001", []websiteprobe.Result{report})
+		a.reportWebsiteProbeResults(response, request, "00000000-0000-0000-0000-000000000001", []websiteprobe.Result{report}, diagnostics)
 		if response.Code != 200 || strings.TrimSpace(response.Body.String()) != `{"saved":1}` {
 			t.Fatalf("metadata changed ack: %d %s", response.Code, response.Body.String())
 		}
@@ -163,14 +165,14 @@ INSERT INTO available_ip_snapshot SELECT inet '1.2.3.0'+i FROM generate_series(1
 	}
 	report.IP = "8.8.8.8"
 	response = httptest.NewRecorder()
-	a.reportWebsiteProbeResults(response, request, "00000000-0000-0000-0000-000000000001", []websiteprobe.Result{report})
+	a.reportWebsiteProbeResults(response, request, "00000000-0000-0000-0000-000000000001", []websiteprobe.Result{report}, diagnostics)
 	if response.Code != 422 {
 		t.Fatalf("blacklisted report accepted: %d", response.Code)
 	}
 	// Rejected reports cannot appear in this accepted-failures window.
-	a.websiteDiagnostics.mu.Lock()
-	defer a.websiteDiagnostics.mu.Unlock()
-	s := a.websiteDiagnostics.window
+	diagnostics.mu.Lock()
+	defer diagnostics.mu.Unlock()
+	s := diagnostics.window
 	if s == nil || s.Failures != 3 || s.X509["unknown"] != 2 || s.X509["hostname_mismatch"] != 1 || s.Phases["certificate/tls_handshake"].SumMS != 4 {
 		t.Fatalf("unexpected diagnostic summary: %+v", s)
 	}

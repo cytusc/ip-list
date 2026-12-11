@@ -53,7 +53,7 @@ func (a *app) websiteProbeIPs(ctx context.Context) ([]string, error) {
 	return ips, rows.Err()
 }
 
-func (a *app) reportWebsiteProbeResults(w http.ResponseWriter, r *http.Request, id string, items []websiteprobe.Result) {
+func (a *app) reportWebsiteProbeResults(w http.ResponseWriter, r *http.Request, id string, items []websiteprobe.Result, diagnostics *websiteDiagnosticLog) {
 	if len(items) > 10000 {
 		apiError(w, 422, "每批最多 10000 条 HTTPS 结果", nil)
 		return
@@ -94,6 +94,6 @@ func (a *app) reportWebsiteProbeResults(w http.ResponseWriter, r *http.Request, 
 		dbError(w, err)
 		return
 	}
-	a.websiteDiagnostics.record(items, r.Header.Get(websiteprobe.DiagnosticsHeader))
+	diagnostics.record(items, r.Header.Get(websiteprobe.DiagnosticsHeader))
 	respond(w, 200, map[string]int{"saved": len(items)})
 }

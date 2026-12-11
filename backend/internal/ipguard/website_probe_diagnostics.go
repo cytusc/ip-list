@@ -63,6 +63,9 @@ func (s *websiteDiagnosticSummary) add(item websiteprobe.Result, diag *websitepr
 	s.Phases[key] = stats
 }
 
+// All worker HTTP handlers share one bounded diagnostic window per process.
+var processWebsiteDiagnostics websiteDiagnosticLog
+
 type websiteDiagnosticLog struct {
 	mu     sync.Mutex
 	window *websiteDiagnosticSummary
