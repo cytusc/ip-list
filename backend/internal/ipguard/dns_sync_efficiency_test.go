@@ -188,7 +188,15 @@ func TestDNSSyncPublishedLocalT1DuringRecheck(t *testing.T) {
 					writes[r.Line] = r.Desired
 				}
 			}
-			if !slices.Equal(writes["default_view"], []string{tc.want}) || writes["Liantong"] != nil {
+			wantDefault := []string{tc.want}
+			if tc.state == dnsProxyRechecking {
+				wantDefault = nil
+				idx := slices.IndexFunc(report.Records, func(r dnsPlanRecord) bool { return r.Name == name && r.Line == "default_view" })
+				if idx < 0 || report.Records[idx].Action != "hold" || !sameSet(report.Records[idx].Desired, []string{local, "9.9.9.9"}) {
+					t.Fatalf("recheck-only set was rewritten: %+v", report.Records)
+				}
+			}
+			if !slices.Equal(writes["default_view"], wantDefault) || writes["Liantong"] != nil {
 				t.Fatalf("unexpected default or Unicom change: %v", writes)
 			}
 			if tc.want == local && writes["Dianxin"] != nil || tc.want == fallback && !slices.Equal(writes["Dianxin"], []string{fallback}) {

@@ -15,11 +15,20 @@ func TestDNSHostingRankUsesOnlyExactLabels(t *testing.T) {
 		{"Gomami", " gomami ", "GOMAMI - GoMami Networks"}, {"DMIT", "Dmit", "DMIT - DMIT Cloud Services"},
 		{"腾讯", "腾讯云", "tEnCeNt", "Tencent Cloud", "TENCENT-NET-AP-CN - Tencent Building, Kejizhongyi Avenue"}, {"ISIF", "ISIF-AS ISIF OU"},
 		{"阿里", "阿里云", "Alibaba", "Alibaba Cloud", "Aliyun", "ALIBABA-CN-NET - Alibaba (US) Technology Co., Ltd."},
-		{"", "not-dmit", "ISIF reseller", "Gomami / DMIT", "Tencent routes", "AS906", "via 阿里云", "unlisted", "SAKURA-AS SAKURA LINK LIMITED / ISIF-AS ISIF OU"},
+		{"", "not-dmit", "ISIF reseller", "Gomami / DMIT", "Tencent routes", "AS906", "via 阿里云", "unlisted", "SAKURA-AS SAKURA LINK LIMITED / ISIF-AS ISIF OU", "XTOM xTom Pty Ltd", "XTOM-JAPAN xTom Japan Corporation"},
 	} {
 		for _, alias := range aliases {
-			if rank := dnsHostingRank(alias); rank != want {
+			if rank := dnsHostingRank("HK", alias); rank != want {
 				t.Fatalf("%q: got rank %d, want %d", alias, rank, want)
+			}
+		}
+	}
+	for _, region := range []string{"SG", "JP"} {
+		for want, labels := range [][]string{{"xTom", "XTOM-JAPAN xTom Japan Corporation", "XTOM xTom Pty Ltd"}, {"腾讯", "Tencent Cloud"}, {"GoMami"}, {"DMIT"}, {"ISIF"}, {"阿里云"}, {"AS8888", "AS3258", "xTom Transit", "not xTom / Tencent", "XTOM-JAPAN via reseller", "unknown"}} {
+			for _, label := range labels {
+				if got := dnsHostingRank(region, label); got != want {
+					t.Fatalf("%s %q rank=%d want=%d", region, label, got, want)
+				}
 			}
 		}
 	}
@@ -45,8 +54,10 @@ func TestDNSRegionalSelectionHasFiveDistinctAddressesAfterAllGates(t *testing.T)
 		for _, limit := range []int{10, 5, 2} {
 			c.MaxIPs = limit
 			target := want
-			if limit == 2 && dnsPreferredRegion(country) {
-				target = want[3:] // not one per company: both best-ranked Gomami IPs qualify
+			if limit == 2 && country == "HK" {
+				target = want[3:] // not one per company: both best-ranked HK Gomami IPs qualify
+			} else if limit == 2 && (country == "JP" || country == "SG") {
+				target = []string{"8.8.1.4", "8.8.1.6"} // Tencent before the two Gomami IPs in JP/SG
 			} else if limit == 2 {
 				target = want[:2]
 			}
@@ -95,10 +106,13 @@ func TestDNSRegionalWebsiteKeepsCrossRegionSlotsAndEvidence(t *testing.T) {
 	items[len(items)-1].HTTPSURL = "https://wrong.example/"
 	add("JP", "Gomami", 1)
 	items[len(items)-1].HTTPSState = "unknown"
+	add("HK", "XTOM xTom Pty Ltd", 9)
+	add("JP", "XTOM-JAPAN xTom Japan Corporation", 8)
+	add("SG", "XTOM xTom Pty Ltd", 9)
 	items = append(items, items[0])
 	dnsSelectLatency(items)
 	// Old delay order allocated HK=2, JP=2, SG=1. Prefer hosts only within each.
-	want := []string{"8.8.2.4", "8.8.2.5", "8.8.2.7", "8.8.2.8", "8.8.2.9"}
+	want := []string{"8.8.2.4", "8.8.2.5", "8.8.2.7", "8.8.2.14", "8.8.2.15"}
 	if got := dnsDesired(c, items)["url."+c.Domain+"/A"].Desired; !sameSet(got, want) {
 		t.Fatalf("global slots, URL evidence or deduplication changed: got %v, want %v", got, want)
 	}
@@ -172,6 +186,37 @@ func TestDNSShortPoolKeepsEveryCurrentlyQualifiedAddress(t *testing.T) {
 		want := current
 		if !sameSet(r.Desired, want) || (n < 5 && r.Action != "hold") || (n == 5 && r.Action != "unchanged") {
 			t.Fatalf("eligible=%d: %+v", n, r)
+		}
+	}
+}
+
+func TestDNSFallbackUsesDestinationBrandOrderWithoutChangingSourceCountry(t *testing.T) {
+	c := dnsTestConfig()
+	c.MaxIPs = 2
+	for _, source := range []string{"HK", "JP"} {
+		var items []dnsCandidate
+		for i, provider := range []string{"other", "GoMami", "DMIT", "腾讯", "xTom"} {
+			items = append(items, dnsCandidate{IP: fmt.Sprintf("8.8.6.%d", i+1), Provider: provider, Country: source, Line: "default_view", State: "healthy", Delay: float64(i + 1)})
+		}
+		var remote []dnsRemoteRecord
+		for _, dest := range []string{"hk", "jp", "sg", "de"} {
+			remote = append(remote, dnsRemoteRecord{ID: dest, Name: dest + "." + c.Domain, Type: "A", Line: "default_view", Status: "ACTIVE", Values: []string{"8.8.6.1"}})
+		}
+		p := dnsBuildHuaweiPlan(c, items, remote, false)
+		if len(p) != 4 {
+			t.Fatalf("source=%s unexpected groups %+v", source, p)
+		}
+		for _, r := range p {
+			want := []string{"8.8.6.1", "8.8.6.2"}
+			switch r.Country {
+			case "HK":
+				want = []string{"8.8.6.2", "8.8.6.3"}
+			case "JP", "SG":
+				want = []string{"8.8.6.4", "8.8.6.5"}
+			}
+			if !sameSet(r.Desired, want) || (r.Country != source && !strings.Contains(r.Reason, source)) {
+				t.Fatalf("%s -> %s: %+v expected %v", source, r.Country, r, want)
+			}
 		}
 	}
 }

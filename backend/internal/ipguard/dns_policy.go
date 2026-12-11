@@ -185,6 +185,7 @@ func (item dnsCandidate) needsDNSMeasurements() bool {
 type dnsPlanRecord struct {
 	regionalFallback bool
 	latencyOnly      []string // unranked-by-hosting selection for an unrelated fallback destination
+	forHK, forJPSG   []string // same eligible fallback source, ranked for the destination policy
 	Line             string   `json:"line,omitempty"`
 	Name             string   `json:"name"`
 	Type             string   `json:"type"`
@@ -241,7 +242,19 @@ func dnsDesiredGroups(c dnsConfig, candidates []dnsCandidate) map[string]dnsPlan
 	for key, items := range groups {
 		parts := strings.Split(key, "/")
 		r := dnsPlanRecord{Name: parts[0], Type: parts[1], Country: strings.ToUpper(strings.Split(parts[0], ".")[0]), Desired: []string{}, Current: []string{}}
-		r.Desired, r.latencyOnly = dnsSelectAnswer(items, c.MaxIPs, dnsPreferredRegion(r.Country) || r.Name == "url."+c.Domain)
+		r.Desired, r.latencyOnly = dnsSelectAnswer(items, c.MaxIPs, r.Country)
+		// Only HK and JP are existing sources for regional fallbacks. Do not
+		// let a source's brand order leak into another destination's policy.
+		if r.Country == "HK" || r.Country == "JP" {
+			r.forHK, r.forJPSG = r.Desired, r.Desired
+			if len(items) > min(c.MaxIPs, dnsMaxAnswerIPs) {
+				if r.Country == "HK" {
+					r.forJPSG, _ = dnsSelectAnswer(items, c.MaxIPs, "JP")
+				} else {
+					r.forHK, _ = dnsSelectAnswer(items, c.MaxIPs, "HK")
+				}
+			}
+		}
 		result[key] = r
 	}
 	return result
@@ -249,13 +262,24 @@ func dnsDesiredGroups(c dnsConfig, candidates []dnsCandidate) map[string]dnsPlan
 
 func dnsFallbackRecord(name, country string, source dnsPlanRecord) dnsPlanRecord {
 	values := source.Desired
-	if !dnsPreferredRegion(country) && len(source.latencyOnly) > 0 {
-		values = source.latencyOnly
+	switch strings.ToUpper(country) {
+	case "HK":
+		if len(source.forHK) > 0 {
+			values = source.forHK
+		}
+	case "JP", "SG":
+		if len(source.forJPSG) > 0 {
+			values = source.forJPSG
+		}
+	default:
+		if len(source.latencyOnly) > 0 {
+			values = source.latencyOnly
+		}
 	}
 	return dnsPlanRecord{
 		regionalFallback: true,
 		Name:             name, Type: "A", Country: strings.ToUpper(country),
-		Desired: append([]string{}, values...), Current: []string{}, latencyOnly: source.latencyOnly,
+		Desired: append([]string{}, values...), Current: []string{}, latencyOnly: source.latencyOnly, forHK: source.forHK, forJPSG: source.forJPSG,
 		Reason: fmt.Sprintf("本地区暂无可用 T1 IP，使用 %s T1 IP 兜底", source.Country),
 	}
 }

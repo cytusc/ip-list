@@ -420,7 +420,7 @@ func TestDNSNodesRequireEachSample(t *testing.T) {
 	// A working sample must not mask a certificate failure for another SNI.
 	dnsCheckNodesWith(context.Background(), templates, items, func(ctx context.Context, template map[string]any, ip netip.Addr) (*certificateCheck, error) {
 		if template["servername"] == "gb.example" && ip.String() == "38.59.225.138" {
-			return &certificateCheck{Status: "invalid", ServerName: "gb.example", Attempts: 1, Fingerprint: strings.Repeat("a1", 32), CheckedAt: time.Now()}, errors.New("hostname mismatch")
+			return &certificateCheck{Status: "invalid"}, errors.New("hostname mismatch")
 		}
 		return &certificateCheck{Status: "passed"}, nil
 	})
@@ -454,7 +454,7 @@ func TestDNSNodesRemoveWrongCertificateFromDomain(t *testing.T) {
 	items := []dnsCandidate{{IP: "38.59.225.75", Country: "GB", State: "healthy", Delay: 164}, {IP: "38.59.225.138", Country: "GB", State: "healthy", Delay: 165}}
 	dnsCheckNodesWith(context.Background(), []map[string]any{{"servername": "gb.example"}}, items, func(ctx context.Context, template map[string]any, ip netip.Addr) (*certificateCheck, error) {
 		if ip.String() == "38.59.225.138" {
-			return &certificateCheck{Status: "invalid"}, errors.New("hostname mismatch")
+			return &certificateCheck{Status: "invalid", ServerName: "gb.example", Attempts: 1, Fingerprint: strings.Repeat("a1", 32), CheckedAt: time.Now()}, errors.New("hostname mismatch")
 		}
 		return &certificateCheck{Status: "passed"}, nil
 	})

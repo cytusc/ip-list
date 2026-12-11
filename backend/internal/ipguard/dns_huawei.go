@@ -229,20 +229,16 @@ func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemo
 			if !record.regionalFallback || record.Action != "update" {
 				continue
 			}
-			var keep []string
 			for _, ip := range record.Current {
 				if rechecking[ip] == record.Name {
-					keep = append(keep, ip)
-				}
-			}
-			if len(keep) != 0 {
-				record.Desired = keep
-				record.Reason = "本地 T1 等待代理复查，保留此线路已发布的本地地址"
-				if len(keep) == len(record.Current) || len(keep) > min(c.MaxIPs, dnsMaxAnswerIPs) {
+					// These are retain-only addresses, not healthy replacements.
+					// Never rewrite a partial/oversize RRset containing only
+					// rechecking members, even if another old member is bad.
 					record.Action = "hold"
 					record.Desired = append([]string{}, record.Current...)
+					record.Reason = "本地 T1 等待代理复查，保留整组原解析，不切到外区"
+					break
 				}
-				dnsProtectShortReplacement(record, c.MaxIPs, record.Name == "url."+c.Domain, bad)
 			}
 		}
 		result = append(result, plan...)
