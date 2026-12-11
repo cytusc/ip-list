@@ -2617,6 +2617,20 @@ fn dns_credentials_ready(provider: &str) -> bool {
     }
 }
 
+// Summary is polled by the dashboard. Return the same public report fields as
+// the detailed response, but don't serialize/transfer thousands of unused
+// candidates from PostgreSQL just to count them in the HTTP process.
+const DNS_STATUS_DETAIL_SQL: &str = "SELECT config::text,running,requested,next_run_at::text,report::text FROM dns_settings WHERE id";
+const DNS_STATUS_SUMMARY_SQL: &str = r#"
+    SELECT config::text,running,requested,next_run_at::text,
+           (CASE WHEN jsonb_typeof(report)='object' THEN
+                (report - ARRAY['records','candidates']::text[]) ||
+                jsonb_build_object('candidate_count',
+                    CASE WHEN jsonb_typeof(report->'candidates')='array'
+                         THEN jsonb_array_length(report->'candidates') ELSE 0 END)
+            ELSE report END)::text
+    FROM dns_settings WHERE id"#;
+
 async fn get_dns(
     State(state): State<AppState>,
     OriginalUri(uri): OriginalUri,
@@ -2629,11 +2643,9 @@ async fn get_dns(
         Ok(value) => value,
         Err(response) => return response,
     };
+    let summary = query_value(uri.query().unwrap_or(""), "summary") == "1";
     let row = client
-        .query_one(
-            "SELECT config::text,running,requested,next_run_at::text,report::text FROM dns_settings WHERE id",
-            &[],
-        )
+        .query_one(if summary { DNS_STATUS_SUMMARY_SQL } else { DNS_STATUS_DETAIL_SQL }, &[])
         .await;
     let (config, running, requested, next_run, report): (String, bool, String, String, String) =
         match row {
@@ -2644,20 +2656,8 @@ async fn get_dns(
     // Reflect the worker's effective limit without changing the stored policy
     // (and, in particular, its run/claim fingerprint or scheduling state).
     normalize_dns_answer_limit(&mut config);
-    let mut report: Value = serde_json::from_str(&report).unwrap_or_else(|_| json!({}));
-    if query_value(uri.query().unwrap_or(""), "summary") == "1" {
-        if let Value::Object(map) = &mut report {
-            let count = map
-                .get("candidates")
-                .and_then(Value::as_array)
-                .map(|items| items.len())
-                .unwrap_or(0);
-            map.remove("records");
-            map.remove("candidates");
-            map.insert("candidate_count".into(), json!(count));
-        }
-    }
-    let history = if query_value(uri.query().unwrap_or(""), "summary") == "1" {
+    let report: Value = serde_json::from_str(&report).unwrap_or_else(|_| json!({}));
+    let history = if summary {
         json!([])
     } else {
         let sql = "SELECT COALESCE(json_agg(h),'[]'::json)::text FROM (SELECT id,started_at,report FROM dns_sync_runs ORDER BY id DESC LIMIT 10) h";
@@ -3643,3 +3643,6 @@ mod scan_scope_tests {
         assert_eq!(ranges, ["192.0.2.0/24"]);
     }
 }
+
+#[cfg(test)]
+mod dns_read_projection_tests;

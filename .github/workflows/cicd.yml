@@ -109,6 +109,7 @@ jobs:
           cargo test --manifest-path backend/rust/Cargo.toml -p control --release four_probe_visibility_counts_before_list_pagination
           go -C backend test ./internal/ipguard -run '^(TestProbeResultMembershipContracts|TestWebsiteProbeMasksOnlyForUnresolvedMembers)$' -count=1 -v
           cargo test --manifest-path backend/rust/Cargo.toml -p control --release rest::probe_result_members_tests::agent_results_keeps_rust_batch_semantics -- --exact
+          cargo test --manifest-path backend/rust/Cargo.toml -p control --release rest::dns_read_projection_tests::dns_summary_projection_preserves_report_shape -- --exact
       - name: Require all six snapshot and Rust blacklist cases against this job's database
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/ipguard_test?sslmode=disable
