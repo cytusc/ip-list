@@ -155,6 +155,7 @@ func (a *app) routes() http.Handler {
 	mux.Handle("POST /nodes/import", a.protected(http.HandlerFunc(a.importNodes)))
 	mux.Handle("GET /available-ips/links", a.protected(http.HandlerFunc(a.generateIPLinks)))
 	mux.Handle("POST /available-ips/speed-test", a.protected(http.HandlerFunc(a.speedTestAvailableIP)))
+	a.registerPreferredIPs(mux)
 	mux.Handle("GET /available-ips/location", a.protected(http.HandlerFunc(a.availableIPLocation)))
 	mux.Handle("PUT /available-ips/location", a.protected(http.HandlerFunc(a.saveIPLocationOverride)))
 	mux.Handle("DELETE /available-ips/location", a.protected(http.HandlerFunc(a.deleteIPLocationOverride)))

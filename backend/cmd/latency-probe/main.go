@@ -117,6 +117,7 @@ func main() {
 	if !*once {
 		go heartbeatLoop(client, base, *token)
 		go websiteLoop(client, base, *token)
+		go urlTestLoop(client, base, *token)
 	}
 	var spoolDir string
 	if *configPath == "" {

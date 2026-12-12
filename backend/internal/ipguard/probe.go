@@ -181,7 +181,9 @@ func newProbe(template map[string]any, ip netip.Addr) (C.Proxy, error) {
 	return adapter.ParseProxy(config)
 }
 
-func NewVLESSGRPCProbe(raw, iface string) (func(netip.Addr) (C.Proxy, error), error) {
+type GRPCProbeFactory func(netip.Addr) (C.Proxy, error)
+
+func NewVLESSGRPCProbe(raw, iface string) (GRPCProbeFactory, error) {
 	template, share, err := parseShare(raw)
 	if err != nil {
 		return nil, err

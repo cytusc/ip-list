@@ -178,6 +178,18 @@ ALTER TABLE latency_probes ADD COLUMN IF NOT EXISTS heartbeat_at timestamptz;
 ALTER TABLE latency_probes ADD COLUMN IF NOT EXISTS region varchar(80) NOT NULL DEFAULT '';
 ALTER TABLE latency_probes ADD COLUMN IF NOT EXISTS token_encrypted bytea;
 ALTER TABLE latency_probes ADD COLUMN IF NOT EXISTS deployment_platform text NOT NULL DEFAULT 'darwin';
+CREATE TABLE IF NOT EXISTS urltest_results (
+ probe_id uuid NOT NULL REFERENCES latency_probes(id) ON DELETE CASCADE,
+ ip inet NOT NULL,
+ country varchar(2) NOT NULL,
+ node_hash text NOT NULL,
+ batch uuid,
+ assigned_at timestamptz NOT NULL,
+ measured_at timestamptz,
+ ping_ms double precision,
+ urltest_ms integer,
+ PRIMARY KEY(probe_id,ip)
+);
 CREATE TABLE IF NOT EXISTS latency_probe_results (
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  probe_id uuid NOT NULL REFERENCES latency_probes(id) ON DELETE CASCADE,

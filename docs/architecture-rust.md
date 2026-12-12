@@ -8,7 +8,7 @@
 | --- | --- | --- | --- |
 | `control` | Rust | 3000（生产）/ 8088（开发） | 静态 `out/`、登录/退出/会话、全部 `/api` 鉴权（探针 Bearer 除外）、CRUD、聚合查询、DNS 计划、探针上报、扫描/CF 队列、探针下载 |
 | `ipguard-worker` | Go | 127.0.0.1:8082 | `engine_jobs` 消费、mihomo 扫描/证书复查/健康复查/测速、DNS 同步与定时维护；只监听环回内部接口 |
-| `latency-probe` | Rust | 无 | 物理网卡绑定的 ICMP/TCP 延迟探针 |
+| `latency-probe` | Go（发布包） | 无 | 物理网卡绑定的 ICMP/TCP 延迟探针和 VLESS gRPC 配对测速 |
 
 Rust 控制面是唯一的浏览器入口。它自行校验 Redis 会话，不再把 Cookie 转发给 Go；只有必须调用 mihomo 的少数动作通过环回端口转发，并注入 `X-Internal-Auth`、`X-Internal-User-ID`、`X-Internal-Username`。Go worker 的 `protected` 中间件只信任这组内部断言。
 
@@ -44,6 +44,8 @@ Rust `backend/rust/control/src/rest.rs` 已原生接管：
 Go worker 只保留 mihomo 相关动作：
 
 - `POST /available-ips/speed-test`
+- `GET /available-ips/preferred` 读取各地区电信、联通和双线达标 IP。
+- `POST /probe-agent/urltest/claim` 和 `POST /probe-agent/urltest/results` 由 Go worker 验证探针 Bearer 密钥及线路身份，分发任务并接收结果。
 - `GET /health`
 - `engine_jobs` 消费和全部后台维护；DNS 实际同步仍由 worker 执行。
 

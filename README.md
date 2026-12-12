@@ -78,6 +78,16 @@ Mihomo gRPC 探测使用 `ip-list/1.0` User-Agent：2026-11-17 实测内核默�
 
 ### VLESS gRPC 优选 IP
 
+#### 在线自动测速
+
+在 worker 的 `/etc/ip-list.env` 中按 `.env.example` 设置 `URLTEST_NODES`，用大写国家代码映射已购节点的 TLS SNI，必须包含 `HK`。模板取自 `node_proxy_samples` 中启用的 VLESS gRPC TLS 样本。确认 `PING_TIER_PRIMARY_PROBE_ID` 为联通、`PING_TIER_SECONDARY_PROBE_ID` 为电信，两个 ID 必须不同。仅使用可信探针，两台都会通过 HTTPS 收到含凭据的完整节点链接。配置缺失时停止派发，查询返回 503。
+
+发布时运行 `ipguard-worker -init` 建表并重启 worker。两条线路都要升级到 `npm run probe:build` 生成的 Go 探针，使用 HTTPS 地址并以常驻模式运行。探针从各自物理出口自动测试，每批最多 16 个可用 IPv4，4 个并发，任务过期 3 分钟后可重新领取。优先测未测和最久未测的 IP，已完成的目标至少间隔 30 分钟再调度。失败重测淘汰原结果，超过 24 小时、已拉黑、已退出可用池或模板已变的结果不参与排名。
+
+登录后请求 `GET /api/available-ips/preferred` 获取全部已配置地区，或用 `?country=GB` 查询单个地区。`countries` 中每个地区返回 `telecom`、`unicom`、`all` 三个 IP 数组。单线按 Ping 加绝对差值升序排列，双线取同一 IP 的交集，按较差一侧的分数升序排列。未配置的地区返回 `countries.HK` 和 `fallback=true`。已配置但无达标结果时返回空数组。查询只读，不触发现场测速或 DNS 更新。
+
+#### 手动复核
+
 在实际使用节点的网络上运行。`node.txt` 放一条 VLESS gRPC TLS 分享链接，`ips.txt` 每行放一个候选 IPv4。
 
 ```sh
@@ -207,6 +217,8 @@ Rust 控制面默认 `127.0.0.1:8088`（生产 drop-in 设为 3000），Go worke
 | GET          | `/latency-probes/{id}/history?ip=...&hours=24` | 查看单 IP 的探针延迟历史 |
 | POST         | `/probe-agent/heartbeat` | 独立心跳（Bearer 密钥，每 20 秒；90 秒无连接判定离线） |
 | GET / POST   | `/probe-agent/targets`、`/probe-agent/results` | 探针获取目标并上报结果（Bearer 密钥） |
+| POST         | `/probe-agent/urltest/claim`、`/probe-agent/urltest/results` | 指定探针领取配对任务及回传结果（Bearer 密钥） |
+| GET          | `/available-ips/preferred` | 按国家和线路返回优选 IP，支持 `country` 参数 |
 | GET          | `/health`        | PostgreSQL、Redis 连通性 |
 
 除登录和健康检查外均需登录；写请求需要 `Origin` 与 `APP_ORIGIN` 一致。错误返回 `error`，校验错误另有 `fields`。尚未定义重叠网段的规则优先级，将在实现流量过滤时处理。

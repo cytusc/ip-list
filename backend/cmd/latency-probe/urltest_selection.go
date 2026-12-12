@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"math"
+	"net/http"
 	"net/netip"
 	"os"
 	"slices"
@@ -97,18 +98,9 @@ func runURLTestSelection(args []string, output io.Writer) error {
 	workers.SetLimit(8)
 	for index, ip := range targets {
 		workers.Go(func() error {
-			proxy, err := newProxy(ip)
-			if err != nil {
-				return fmt.Errorf("%s 节点配置加载失败", ip)
-			}
-			defer proxy.Close()
-			median, samples := measureURLTestPairs(ip, func(ip netip.Addr) (float64, bool, error) {
-				return measureTarget(ip, settings{InterfaceName: iface.Name}, time.Second)
-			}, func(ctx context.Context) (int, error) {
-				return ipguard.MeasureProxyURLTest(ctx, proxy, selectionURL)
-			})
+			median, samples, err := measureGRPC(ip, iface.Name, newProxy)
 			results[index] = result{ip: ip, median: median, samples: samples}
-			return nil
+			return err
 		})
 	}
 	if err := workers.Wait(); err != nil {
@@ -141,6 +133,84 @@ func runURLTestSelection(args []string, output io.Writer) error {
 	}
 	log.Printf("入选 %d/%d，Ping 超过 %.0f ms 或差值超过 %.0f ms %d 个，无有效配对 %d 个", selected, len(targets), maxPingMS, maxGapMS, measured-selected, len(targets)-measured)
 	return nil
+}
+
+func measureGRPC(ip netip.Addr, iface string, newProxy ipguard.GRPCProbeFactory) (urlTestPair, int, error) {
+	proxy, err := newProxy(ip)
+	if err != nil {
+		return urlTestPair{}, 0, fmt.Errorf("%s 节点配置加载失败", ip)
+	}
+	defer proxy.Close()
+	pair, samples := measureURLTestPairs(ip, func(ip netip.Addr) (float64, bool, error) {
+		return measureTarget(ip, settings{InterfaceName: iface}, time.Second)
+	}, func(ctx context.Context) (int, error) {
+		return ipguard.MeasureProxyURLTest(ctx, proxy, selectionURL)
+	})
+	return pair, samples, nil
+}
+
+func urlTestLoop(client *http.Client, base, token string) {
+	if !strings.HasPrefix(base, "https://") {
+		return
+	}
+	for {
+		delay, err := runURLTestBatch(client, base+"/api/probe-agent/urltest/", token, measureURLTestTask)
+		if err != nil {
+			log.Printf("优选配对测速失败: %v", err)
+			delay = time.Minute
+		}
+		time.Sleep(delay)
+	}
+}
+
+func runURLTestBatch(client *http.Client, endpoint, token string, measure func(ipguard.URLTestTask) ([]ipguard.URLTestSample, error)) (time.Duration, error) {
+	var task ipguard.URLTestTask
+	if err := requestJSON(client, http.MethodPost, endpoint+"claim", token, nil, &task); err != nil {
+		return 0, err
+	}
+	if len(task.Targets) == 0 {
+		return time.Minute, nil
+	}
+	if len(task.Targets) > 16 || task.Batch == "" {
+		return 0, fmt.Errorf("无效的优选任务")
+	}
+	samples, err := measure(task)
+	if err != nil {
+		return 0, err
+	}
+	report := ipguard.URLTestReport{Batch: task.Batch, Samples: samples}
+	return 5 * time.Second, requestJSON(client, http.MethodPost, endpoint+"results", token, report, nil)
+}
+
+func measureURLTestTask(task ipguard.URLTestTask) ([]ipguard.URLTestSample, error) {
+	iface, err := measurementInterface(task.Interface)
+	if err != nil {
+		return nil, err
+	}
+	samples := make([]ipguard.URLTestSample, len(task.Targets))
+	var workers errgroup.Group
+	workers.SetLimit(4)
+	for index, target := range task.Targets {
+		workers.Go(func() error {
+			ip, err := netip.ParseAddr(target.IP)
+			if err != nil || !ip.Is4() {
+				return fmt.Errorf("优选任务需要 IPv4 地址")
+			}
+			samples[index].IP = target.IP
+			factory, err := ipguard.NewVLESSGRPCProbe(target.Node, iface.Name)
+			if err != nil {
+				log.Printf("%s 优选节点配置无效", ip)
+				return nil
+			}
+			pair, _, err := measureGRPC(ip, iface.Name, factory)
+			if err == nil && pair.pingMS > 0 {
+				samples[index].Ping = pair.pingMS
+				samples[index].Delay = int(pair.urlMS)
+			}
+			return nil
+		})
+	}
+	return samples, workers.Wait()
 }
 
 func measureURLTestPairs(ip netip.Addr, ping func(netip.Addr) (float64, bool, error), urlTest func(context.Context) (int, error)) (urlTestPair, int) {

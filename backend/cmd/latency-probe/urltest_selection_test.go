@@ -2,12 +2,59 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"testing"
+	"time"
 
 	"ipguard/backend/internal/ipguard"
 )
+
+func TestURLTestBatch(t *testing.T) {
+	sample := ipguard.URLTestSample{IP: "192.0.2.1", Ping: 43, Delay: 63}
+	reported := make(chan bool, 1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer test" {
+			w.WriteHeader(401)
+			return
+		}
+		switch r.URL.Path {
+		case "/claim":
+			if len(reported) == 0 {
+				json.NewEncoder(w).Encode(ipguard.URLTestTask{Batch: "batch", Interface: "eth0",
+					Targets: []ipguard.URLTestTarget{{IP: sample.IP, Node: "template"}}})
+			} else {
+				json.NewEncoder(w).Encode(ipguard.URLTestTask{})
+			}
+		case "/results":
+			var report ipguard.URLTestReport
+			if json.NewDecoder(r.Body).Decode(&report) != nil || report.Batch != "batch" ||
+				len(report.Samples) != 1 || report.Samples[0] != sample || len(reported) != 0 {
+				w.WriteHeader(422)
+				return
+			}
+			reported <- true
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer server.Close()
+	measure := func(task ipguard.URLTestTask) ([]ipguard.URLTestSample, error) {
+		if task.Interface != "eth0" || len(task.Targets) != 1 || task.Targets[0].IP != sample.IP || task.Targets[0].Node != "template" {
+			t.Fatal("invalid task")
+		}
+		return []ipguard.URLTestSample{sample}, nil
+	}
+	for _, want := range []time.Duration{5 * time.Second, time.Minute} {
+		delay, err := runURLTestBatch(server.Client(), server.URL+"/", "test", measure)
+		if err != nil || delay != want || len(reported) != 1 {
+			t.Fatalf("delay=%v err=%v reported=%d", delay, err, len(reported))
+		}
+	}
+}
 
 func TestURLTestSelectionPairs(t *testing.T) {
 	ip := netip.MustParseAddr("192.0.2.1")
