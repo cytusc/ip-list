@@ -3,9 +3,11 @@ package ipguard
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -19,6 +21,28 @@ func TestPreferredRanking(t *testing.T) {
 	want := map[string][]string{"telecom": {"a", "c", "b"}, "unicom": {"d", "b", "a"}, "all": {"b", "a"}}
 	if got := scores.lists(); !reflect.DeepEqual(got, want) {
 		t.Fatal(got)
+	}
+}
+
+func vmessFixture(host string) string {
+	return "vmess://" + base64.StdEncoding.EncodeToString([]byte(`{"ps":"test","add":"example.org","id":"01234567-89ab-4cde-8123-456789abcdef","net":"ws","tls":"tls","host":"`+host+`","path":"/ws","port":"443"}`))
+}
+
+func TestVMessProbe(t *testing.T) {
+	if _, err := NewURLTestProbe(vmessFixture(""), ""); err == nil {
+		t.Fatal("missing WS host")
+	}
+	factory, err := NewURLTestProbe(vmessFixture("hk.example.org"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := factory(netip.MustParseAddr("192.0.2.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+	if proxy.Addr() != "192.0.2.1:443" {
+		t.Fatal(proxy.Addr())
 	}
 }
 
@@ -94,6 +118,25 @@ func TestPreferredWorkflow(t *testing.T) {
 	report.Samples[3] = URLTestSample{"1.1.1.4", 0, 0}
 	call("results", tokens[1], report, 200)
 	call("?country=invalid", "", nil, 422)
+	call("?protocol=other", "", nil, 422)
+	call("?protocol=vmess&protocol=vless", "", nil, 422)
+	t.Setenv("URLTEST_VMESS_NODES", `{"HK":"`+vmessFixture("hk.example.org")+`"}`)
+	for index, token := range tokens[:2] {
+		var task URLTestTask
+		if err := json.Unmarshal([]byte(call("claim?protocol=vmess", token, nil, 200)), &task); err != nil || len(task.Targets) != 2 || task.Targets[0].Node != vmessFixture("hk.example.org") {
+			t.Fatal("wrong VMess batch")
+		}
+		vmess := URLTestReport{task.Batch, []URLTestSample{{"1.1.1.1", 50, 251 - index}, {"1.1.1.2", 50, 250}}}
+		call("results", token, vmess, 409)
+		call("results?protocol=vmess", token, vmess, 200)
+	}
+	if got := call("?protocol=vmess", "", nil, 200); !strings.Contains(got, `"HK":{"all":["1.1.1.2"],"telecom":["1.1.1.2"],"unicom":["1.1.1.1","1.1.1.2"]}`) || strings.Contains(got, "vmess://") {
+		t.Fatal(got)
+	}
+	t.Setenv("URLTEST_VMESS_NODES", `{"HK":"`+vmessFixture("new.example.org")+`"}`)
+	if got := call("?protocol=vmess", "", nil, 200); strings.Contains(got, "1.1.1.") {
+		t.Fatal(got)
+	}
 	result := call("?", "", nil, 200)
 	for _, expected := range []string{`"HK":{"all":["1.1.1.1"],"telecom":["1.1.1.1"],"unicom":["1.1.1.2","1.1.1.1"]}`,
 		`"GB":{"all":["1.1.1.3"]`, `"US":{"all":[],"telecom":["1.1.1.4"],"unicom":[]}`, `"SG":{"all":[],"telecom":[],"unicom":[]}`} {

@@ -76,19 +76,35 @@ Mihomo gRPC 探测使用 `ip-list/1.0` User-Agent：2026-11-17 实测内核默�
 
 探针仅测量 IPv4：macOS/Linux 使用系统 `ping`，Windows 使用官方 ICMP API `IcmpSendEcho2Ex`，测量电脑到目标 IP 的往返时间，不经过 HTTP/SOCKS 代理。探针会绑定物理网卡（macOS `ping -b`，Linux `ping -I`，Windows ICMP API 指定该网卡源地址）。网卡留空时自动选择唯一已连接且有 IPv4 的非隧道网卡；多个候选、无可用网卡或指定虚拟隧道时停止本轮检测并记录错误，不回退到默认路由。macOS 例如 `en0`，Linux 例如 `eth0`；Windows 的源地址绑定不能保证绕过所有第三方 VPN/TUN，请关闭 TUN 或为检测目标配置直连规则。日志会输出实际选择的网卡、源地址和检测方式。Windows 本机 API、网卡或资源错误会记录具体错误并跳过上报，不记为目标 IP 不可达；真实超时或远端不可达仍会上报失败。探针需要能访问站点 HTTPS 地址；ICMP 超时可能是目标或网络屏蔽了 ICMP，不代表代理连接一定不可用。服务端使用 SHA-256 哈希验证 Bearer 密钥，并加密保存可恢复的部署密钥；只有已登录管理员可读取部署配置，列表及探针接口不返回密钥；上报只接受当前可用且未列入黑名单的 IPv4。数据库升级需执行 `npm run db:init`，再重启 `ip-list-worker`。
 
-### VLESS gRPC 优选 IP
+### VLESS gRPC 和 VMess WS 优选 IP
 
 #### 在线自动测速
 
 在 worker 的 `/etc/ip-list.env` 中按 `.env.example` 设置 `URLTEST_NODES`，用大写国家代码映射已购节点的 TLS SNI，必须包含 `HK`。模板取自 `node_proxy_samples` 中启用的 VLESS gRPC TLS 样本。确认 `PING_TIER_PRIMARY_PROBE_ID` 为联通、`PING_TIER_SECONDARY_PROBE_ID` 为电信，两个 ID 必须不同。仅使用可信探针，两台都会通过 HTTPS 收到含凭据的完整节点链接。配置缺失时停止派发，查询返回 503。
 
+在仅供 worker 读取的环境文件中设置 `URLTEST_VMESS_NODES`，用大写国家代码映射完整 `vmess://` 分享链接，必须包含 `HK`。使用 WS + TLS 模板，保留 Host、SNI 和路径。文件权限设为 `0600`。模板应使用固定地址和名称，避免入口轮换导致历史测量失效。两个协议独立派单、上报和排名。VMess 三轮至少两轮有效，按绝对差值取中间一对，两轮时取较大差值。香港 VMess 暂用 Ping ≤50 ms、差值 ≤200 ms，其他地区沿用原限制。
+
 发布时运行 `ipguard-worker -init` 建表并重启 worker。两条线路都要升级到 `npm run probe:build` 生成的 Go 探针，使用 HTTPS 地址并以常驻模式运行。探针从各自物理出口自动测试，每批最多 16 个可用 IPv4，4 个并发，任务过期 3 分钟后可重新领取。优先测未测和最久未测的 IP，已完成的目标至少间隔 30 分钟再调度。失败重测淘汰原结果，超过 24 小时、已拉黑、已退出可用池或模板已变的结果不参与排名。
 
-登录后请求 `GET /api/available-ips/preferred` 获取全部已配置地区，或用 `?country=GB` 查询单个地区。`countries` 中每个地区返回 `telecom`、`unicom`、`all` 三个 IP 数组。单线按 Ping 加绝对差值升序排列，双线取同一 IP 的交集，按较差一侧的分数升序排列。未配置的地区返回 `countries.HK` 和 `fallback=true`。已配置但无达标结果时返回空数组。查询只读，不触发现场测速或 DNS 更新。
+请求 `GET /api/available-ips/preferred` 获取全部已配置地区，或用 `?country=GB` 查询单个地区。`countries` 中每个地区返回 `telecom`、`unicom`、`all` 三个 IP 数组。单线按 Ping 加绝对差值升序排列，双线取同一 IP 的交集，按较差一侧的分数升序排列。未配置的地区返回 `countries.HK` 和 `fallback=true`。已配置但无达标结果时返回空数组。查询只读，不触发现场测速或 DNS 更新。
+
+默认 `protocol=vless`，查询 VMess 可用 `?protocol=vmess&country=HK`。响应中的 `protocol` 标明结果来源。网页登录会话仍可使用。脚本可通过 HTTPS 携带独立的 `Authorization: Bearer <token>` 请求头，仅授权此 GET 接口。用 `openssl rand -hex 32` 生成随机密钥，在 `/etc/ip-list.env` 设置 `PREFERRED_IP_TOKEN` 并重启 `ip-list-web`。更换令牌或清空后重启即可轮换或撤销。未设置、少于 32 个字符或含空格及非可见 ASCII 字符时禁用令牌鉴权。显式提供无效令牌返回 401，即使同时存在有效会话。不要将密钥放入 URL。
+
+```sh
+curl -fsS -H "Authorization: Bearer $PREFERRED_IP_TOKEN" "$APP_ORIGIN/api/available-ips/preferred?country=HK"
+```
+
+#### 五地区优选订阅定时更新
+
+`scripts/sync_preferred.py` 只处理香港、英国、新加坡、日本、美国五个名称以「优选」结尾的指定本地订阅。每区原 VLESS 和 VMess 替换成电信、联通各一对，分别取同协议、同运营商排名第一的 IPv4。无候选时保留已有入口，首次缺少时使用香港同协议、同运营商入口。若初次连香港也没有候选，整轮跳过写入。脚本默认预演，传 `--apply` 才会逐个写入并回读。中途失败可能已有部分订阅更新，下次执行会重新比对。
+
+将 `scripts/sync_preferred.py` 和 `scripts/read_preferred_local.py` 安装到 `/usr/local/lib/ip-list-preferred/`，目录和文件由 root 管理。将 `scripts/systemd/ip-list-preferred.service` 与 `scripts/systemd/ip-list-preferred.timer` 安装到 `/etc/systemd/system/`。在权限为 `0600` 的 `/etc/ip-list-preferred.env` 中设置 `SUB_STORE_API` 为 Sub-Store HTTPS 后端完整基址。默认模式还需在该文件中设置与本机网关一致的 `PREFERRED_IP_TOKEN`。
+
+与生产服务同机时可安装 `scripts/systemd/ip-list-preferred-local.conf` 到 `/etc/systemd/system/ip-list-preferred.service.d/`。此时只需在专用环境文件设置 `SUB_STORE_API`。预读取进程从 `/etc/ip-list.env` 读取优选令牌，未设置时通过本机 worker 内部认证查询。只把排名结果交给动态用户，任务结束后清除运行目录。执行 `systemctl daemon-reload`、`systemctl enable --now ip-list-preferred.timer` 启用每小时整点和半点更新。用 `journalctl -u ip-list-preferred.service -n 20` 核对结果。
 
 #### 手动复核
 
-在实际使用节点的网络上运行。`node.txt` 放一条 VLESS gRPC TLS 分享链接，`ips.txt` 每行放一个候选 IPv4。
+在实际使用节点的网络上运行。`node.txt` 放一条 VLESS gRPC 或 VMess WS TLS 分享链接，`ips.txt` 每行放一个候选 IPv4。
 
 ```sh
 go -C backend run ./cmd/latency-probe select-urltest -node-file ../node.txt -ip-file ../ips.txt -country HK

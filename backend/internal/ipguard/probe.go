@@ -183,6 +183,36 @@ func newProbe(template map[string]any, ip netip.Addr) (C.Proxy, error) {
 
 type GRPCProbeFactory func(netip.Addr) (C.Proxy, error)
 
+func NewURLTestProbe(raw, iface string) (GRPCProbeFactory, error) {
+	if !strings.HasPrefix(raw, "vmess://") {
+		return NewVLESSGRPCProbe(raw, iface)
+	}
+	invalid := errors.New("优选测速需要有效的 VMess WS TLS 节点")
+	if len(raw) > 8192 || strings.ContainsAny(raw, "\r\n\t ") {
+		return nil, invalid
+	}
+	configs, err := convert.ConvertsV2Ray([]byte(raw))
+	if err != nil || len(configs) != 1 {
+		return nil, invalid
+	}
+	template := configs[0]
+	opts, _ := template["ws-opts"].(map[string]any)
+	headers, _ := opts["headers"].(map[string]any)
+	host, _ := headers["Host"].(string)
+	path, _ := opts["path"].(string)
+	port, err := strconv.Atoi(fmt.Sprint(template["port"]))
+	if err != nil || port < 1 || port > 65535 || template["type"] != "vmess" ||
+		template["network"] != "ws" || template["tls"] != true || validate.Var(host, "hostname_rfc1123") != nil ||
+		!strings.HasPrefix(path, "/") || validate.Var(template["uuid"], "uuid") != nil ||
+		(template["servername"] != nil && template["servername"] != host) {
+		return nil, invalid
+	}
+	template["name"], template["servername"], template["interface-name"] = "ipguard-probe", host, iface
+	return func(ip netip.Addr) (C.Proxy, error) {
+		return newProbe(template, ip)
+	}, nil
+}
+
 func NewVLESSGRPCProbe(raw, iface string) (GRPCProbeFactory, error) {
 	template, share, err := parseShare(raw)
 	if err != nil {

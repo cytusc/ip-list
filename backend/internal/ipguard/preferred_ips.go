@@ -16,18 +16,41 @@ func (a *app) registerPreferredIPs(mux *http.ServeMux) {
 }
 
 type preferredConfig struct {
-	nodes           map[string]string
-	telecom, unicom string
+	nodes                      map[string]string
+	telecom, unicom            string
+	protocol, table, templates string
 }
 
-func loadPreferredConfig() (preferredConfig, bool) {
-	var cfg preferredConfig
+func loadPreferredConfig(w http.ResponseWriter, r *http.Request) (preferredConfig, bool) {
+	cfg := preferredConfig{protocol: "vless", table: "urltest_results", templates: preferredNodesSQL}
+	query := r.URL.Query()
+	if query.Has("protocol") {
+		cfg.protocol = query.Get("protocol")
+		if len(query["protocol"]) != 1 || (cfg.protocol != "vless" && cfg.protocol != "vmess") {
+			apiError(w, 422, "无效的优选协议", nil)
+			return preferredConfig{}, false
+		}
+	}
+	key := "URLTEST_NODES"
+	if cfg.protocol == "vmess" {
+		key = "URLTEST_VMESS_NODES"
+		cfg.table = "vmess_urltest_results"
+		cfg.templates = `SELECT key AS country,value AS share_uri,encode(sha256(convert_to(value,'UTF8')),'hex') AS node_hash FROM jsonb_each_text($1::jsonb)`
+	}
 	cfg.unicom, cfg.telecom = pingTierProbeIDs()
-	if json.Unmarshal([]byte(os.Getenv("URLTEST_NODES")), &cfg.nodes) != nil || cfg.nodes["HK"] == "" ||
+	if json.Unmarshal([]byte(os.Getenv(key)), &cfg.nodes) != nil || cfg.nodes["HK"] == "" ||
 		cfg.telecom == cfg.unicom || validate.Var(cfg.telecom, "uuid") != nil || validate.Var(cfg.unicom, "uuid") != nil {
 		return cfg, false
 	}
 	for code, name := range cfg.nodes {
+		if cfg.protocol == "vmess" {
+			if !strings.HasPrefix(name, "vmess://") {
+				return cfg, false
+			}
+			if _, err := NewURLTestProbe(name, ""); err != nil {
+				return cfg, false
+			}
+		}
 		if code == "" || strings.ToUpper(dnsCountry(code)) != code || strings.TrimSpace(name) == "" {
 			return cfg, false
 		}
@@ -58,10 +81,13 @@ type URLTestReport struct {
 }
 
 func (a *app) urlTestProbe(w http.ResponseWriter, r *http.Request) (preferredConfig, string) {
-	cfg, enabled := loadPreferredConfig()
 	id, ok := a.authorizeLatencyProbe(r)
 	if !ok {
 		apiError(w, 401, "探针密钥无效或已停用", nil)
+		return preferredConfig{}, ""
+	}
+	cfg, enabled := loadPreferredConfig(w, r)
+	if cfg.protocol == "" {
 		return cfg, ""
 	}
 	if !enabled || (id != cfg.telecom && id != cfg.unicom) {
@@ -88,18 +114,18 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	rows, err := a.db.Query(r.Context(), `
- WITH templates AS MATERIALIZED (`+preferredNodesSQL+`), job AS (
+ WITH templates AS MATERIALIZED (`+cfg.templates+`), job AS (
  SELECT gen_random_uuid() AS batch,interface_name FROM latency_probes WHERE id=$2 AND enabled
  ), candidates AS (
  SELECT s.ip,s.country,n.node_hash FROM available_ip_snapshot s JOIN templates n ON n.country=s.country
- LEFT JOIN urltest_results u ON u.probe_id=$2 AND u.ip=s.ip
+ LEFT JOIN `+cfg.table+` u ON u.probe_id=$2 AND u.ip=s.ip
  WHERE family(s.ip)=4 AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
  AND (u.assigned_at IS NULL OR u.assigned_at < now()-interval '30 minutes'
       OR (u.batch IS NOT NULL AND u.assigned_at < now()-interval '3 minutes')
       OR (u.country,u.node_hash) IS DISTINCT FROM (s.country,n.node_hash))
  ORDER BY u.assigned_at NULLS FIRST,s.ip LIMIT 16
  ), claimed AS (
- INSERT INTO urltest_results AS old(probe_id,ip,country,node_hash,batch,assigned_at)
+ INSERT INTO `+cfg.table+` AS old(probe_id,ip,country,node_hash,batch,assigned_at)
  SELECT $2,c.ip,c.country,c.node_hash,j.batch,now() FROM candidates c CROSS JOIN job j
  ON CONFLICT(probe_id,ip) DO UPDATE SET country=excluded.country,node_hash=excluded.node_hash,
  batch=excluded.batch,assigned_at=now(),
@@ -131,7 +157,7 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
-	_, id := a.urlTestProbe(w, r)
+	cfg, id := a.urlTestProbe(w, r)
 	if id == "" {
 		return
 	}
@@ -155,9 +181,9 @@ func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
 	}
 	result, err := a.db.Exec(r.Context(), `
  WITH samples AS (SELECT * FROM jsonb_to_recordset($3::jsonb) AS x(ip inet,ping_ms float8,urltest_ms int)),
- matched AS (SELECT u.ip,x.ping_ms,x.urltest_ms FROM urltest_results u JOIN samples x ON u.ip=x.ip
+ matched AS (SELECT u.ip,x.ping_ms,x.urltest_ms FROM `+cfg.table+` u JOIN samples x ON u.ip=x.ip
  WHERE u.probe_id=$1 AND u.batch=$2 AND u.assigned_at>now()-interval '3 minutes' FOR UPDATE OF u)
- UPDATE urltest_results u SET batch=NULL,measured_at=now(),ping_ms=m.ping_ms,urltest_ms=m.urltest_ms
+ UPDATE `+cfg.table+` u SET batch=NULL,measured_at=now(),ping_ms=m.ping_ms,urltest_ms=m.urltest_ms
  FROM matched m WHERE u.probe_id=$1 AND u.ip=m.ip AND u.batch=$2
  AND (SELECT count(*) FROM matched)=$4`, id, report.Batch, report.Samples, len(report.Samples))
 	if err != nil {
@@ -201,7 +227,10 @@ func (scores preferredScores) lists() map[string][]string {
 }
 
 func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
-	cfg, enabled := loadPreferredConfig()
+	cfg, enabled := loadPreferredConfig(w, r)
+	if cfg.protocol == "" {
+		return
+	}
 	if !enabled {
 		apiError(w, 503, "请配置优选节点及电信、联通探针", nil)
 		return
@@ -225,10 +254,10 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 		scores[code] = preferredScores{make(map[string]float64), make(map[string]float64)}
 	}
 	rows, err := a.db.Query(r.Context(), `
- WITH templates AS (`+preferredNodesSQL+`)
+ WITH templates AS (`+cfg.templates+`)
  SELECT u.country,u.probe_id::text,host(u.ip),u.ping_ms,u.urltest_ms,
         COALESCE(o.region,l.location->>'region',''),COALESCE(o.city,l.location->>'city','')
- FROM urltest_results u JOIN templates n ON n.country=u.country AND n.node_hash=u.node_hash
+ FROM `+cfg.table+` u JOIN templates n ON n.country=u.country AND n.node_hash=u.node_hash
  JOIN latency_probes p ON p.id=u.probe_id AND p.enabled
  JOIN available_ip_snapshot s ON s.ip=u.ip AND s.country=u.country
  LEFT JOIN ip_location_overrides o ON o.ip=s.ip
@@ -248,7 +277,7 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 			dbError(w, err)
 			return
 		}
-		maxPing, maxGap := URLTestLimits(code, region, city)
+		maxPing, maxGap := ProtocolURLTestLimits(cfg.protocol, code, region, city)
 		gap := math.Abs(url - ping)
 		if ping > maxPing || gap > maxGap {
 			continue
@@ -268,5 +297,5 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 		results[code] = group.lists()
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	respond(w, 200, map[string]any{"requested_country": requested, "fallback": fallback, "countries": results})
+	respond(w, 200, map[string]any{"protocol": cfg.protocol, "requested_country": requested, "fallback": fallback, "countries": results})
 }

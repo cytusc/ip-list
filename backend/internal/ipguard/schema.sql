@@ -190,6 +190,10 @@ CREATE TABLE IF NOT EXISTS urltest_results (
  urltest_ms integer,
  PRIMARY KEY(probe_id,ip)
 );
+CREATE TABLE IF NOT EXISTS vmess_urltest_results (
+ LIKE urltest_results INCLUDING ALL,
+ FOREIGN KEY(probe_id) REFERENCES latency_probes(id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS latency_probe_results (
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  probe_id uuid NOT NULL REFERENCES latency_probes(id) ON DELETE CASCADE,

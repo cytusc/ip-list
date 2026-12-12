@@ -34,7 +34,7 @@ func (pair urlTestPair) closeToPing(maxPingMS, maxGapMS float64) bool {
 
 func runURLTestSelection(args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("select-urltest", flag.ContinueOnError)
-	linkFile := flags.String("node-file", "", "包含一条 VLESS gRPC TLS 链接的文件")
+	linkFile := flags.String("node-file", "", "包含一条 VLESS gRPC 或 VMess WS TLS 链接的文件")
 	ipFile := flags.String("ip-file", "", "IPv4 候选文件，每行一个 IP")
 	country := flags.String("country", "", "候选 IP 所属国家或地区的 ISO 两位代码（例如 HK）")
 	region := flags.String("region", "", "候选 IP 所属州或地区（美国分区使用）")
@@ -51,7 +51,6 @@ func runURLTestSelection(args []string, output io.Writer) error {
 	if *linkFile == "" || *ipFile == "" || len(code) != 2 || code[0] < 'A' || code[0] > 'Z' || code[1] < 'A' || code[1] > 'Z' || flags.NArg() != 0 {
 		return fmt.Errorf("使用 select-urltest -node-file <节点文件> -ip-file <候选文件> -country <国家代码> [-region <州或地区>] [-city <城市>] [-interface <网卡>] [-all]")
 	}
-	maxPingMS, maxGapMS := ipguard.URLTestLimits(code, *region, *city)
 	node, err := os.ReadFile(*linkFile)
 	if err != nil {
 		return err
@@ -83,7 +82,10 @@ func runURLTestSelection(args []string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	newProxy, err := ipguard.NewVLESSGRPCProbe(strings.TrimSpace(strings.TrimPrefix(string(node), "\ufeff")), iface.Name)
+	raw := strings.TrimSpace(strings.TrimPrefix(string(node), "\ufeff"))
+	protocol, _, _ := strings.Cut(raw, "://")
+	maxPingMS, maxGapMS := ipguard.ProtocolURLTestLimits(protocol, code, *region, *city)
+	newProxy, err := ipguard.NewURLTestProbe(raw, iface.Name)
 	if err != nil {
 		return err
 	}
@@ -98,7 +100,7 @@ func runURLTestSelection(args []string, output io.Writer) error {
 	workers.SetLimit(8)
 	for index, ip := range targets {
 		workers.Go(func() error {
-			median, samples, err := measureGRPC(ip, iface.Name, newProxy)
+			median, samples, err := measureProxy(ip, iface.Name, newProxy)
 			results[index] = result{ip: ip, median: median, samples: samples}
 			return err
 		})
@@ -121,7 +123,7 @@ func runURLTestSelection(args []string, output io.Writer) error {
 			continue
 		}
 		measured++
-		matched := item.median.closeToPing(maxPingMS, maxGapMS)
+		matched := (protocol != "vmess" || item.samples >= 2) && item.median.closeToPing(maxPingMS, maxGapMS)
 		if matched {
 			selected++
 		}
@@ -135,7 +137,7 @@ func runURLTestSelection(args []string, output io.Writer) error {
 	return nil
 }
 
-func measureGRPC(ip netip.Addr, iface string, newProxy ipguard.GRPCProbeFactory) (urlTestPair, int, error) {
+func measureProxy(ip netip.Addr, iface string, newProxy ipguard.GRPCProbeFactory) (urlTestPair, int, error) {
 	proxy, err := newProxy(ip)
 	if err != nil {
 		return urlTestPair{}, 0, fmt.Errorf("%s 节点配置加载失败", ip)
@@ -154,18 +156,23 @@ func urlTestLoop(client *http.Client, base, token string) {
 		return
 	}
 	for {
-		delay, err := runURLTestBatch(client, base+"/api/probe-agent/urltest/", token, measureURLTestTask)
-		if err != nil {
-			log.Printf("优选配对测速失败: %v", err)
-			delay = time.Minute
+		delay := time.Minute
+		for _, protocol := range []string{"vmess", "vless"} {
+			wait, err := runURLTestBatch(client, base+"/api/probe-agent/urltest/", token, protocol, measureURLTestTask)
+			if err != nil {
+				log.Printf("%s 优选配对测速失败: %v", protocol, err)
+				continue
+			}
+			delay = min(delay, wait)
 		}
 		time.Sleep(delay)
 	}
 }
 
-func runURLTestBatch(client *http.Client, endpoint, token string, measure func(ipguard.URLTestTask) ([]ipguard.URLTestSample, error)) (time.Duration, error) {
+func runURLTestBatch(client *http.Client, endpoint, token, protocol string, measure func(ipguard.URLTestTask) ([]ipguard.URLTestSample, error)) (time.Duration, error) {
 	var task ipguard.URLTestTask
-	if err := requestJSON(client, http.MethodPost, endpoint+"claim", token, nil, &task); err != nil {
+	query := "?protocol=" + protocol
+	if err := requestJSON(client, http.MethodPost, endpoint+"claim"+query, token, nil, &task); err != nil {
 		return 0, err
 	}
 	if len(task.Targets) == 0 {
@@ -174,12 +181,17 @@ func runURLTestBatch(client *http.Client, endpoint, token string, measure func(i
 	if len(task.Targets) > 16 || task.Batch == "" {
 		return 0, fmt.Errorf("无效的优选任务")
 	}
+	for _, target := range task.Targets {
+		if !strings.HasPrefix(target.Node, protocol+"://") {
+			return 0, fmt.Errorf("优选任务协议不匹配")
+		}
+	}
 	samples, err := measure(task)
 	if err != nil {
 		return 0, err
 	}
 	report := ipguard.URLTestReport{Batch: task.Batch, Samples: samples}
-	return 5 * time.Second, requestJSON(client, http.MethodPost, endpoint+"results", token, report, nil)
+	return 5 * time.Second, requestJSON(client, http.MethodPost, endpoint+"results"+query, token, report, nil)
 }
 
 func measureURLTestTask(task ipguard.URLTestTask) ([]ipguard.URLTestSample, error) {
@@ -197,13 +209,13 @@ func measureURLTestTask(task ipguard.URLTestTask) ([]ipguard.URLTestSample, erro
 				return fmt.Errorf("优选任务需要 IPv4 地址")
 			}
 			samples[index].IP = target.IP
-			factory, err := ipguard.NewVLESSGRPCProbe(target.Node, iface.Name)
+			factory, err := ipguard.NewURLTestProbe(target.Node, iface.Name)
 			if err != nil {
 				log.Printf("%s 优选节点配置无效", ip)
 				return nil
 			}
-			pair, _, err := measureGRPC(ip, iface.Name, factory)
-			if err == nil && pair.pingMS > 0 {
+			pair, count, err := measureProxy(ip, iface.Name, factory)
+			if err == nil && pair.pingMS > 0 && (count >= 2 || !strings.HasPrefix(target.Node, "vmess://")) {
 				samples[index].Ping = pair.pingMS
 				samples[index].Delay = int(pair.urlMS)
 			}
@@ -217,7 +229,7 @@ func measureURLTestPairs(ip netip.Addr, ping func(netip.Addr) (float64, bool, er
 	var pairs []urlTestPair
 	for range 3 {
 		pingMS, success, err := ping(ip)
-		if err != nil || !success || pingMS < 0 || math.IsNaN(pingMS) || math.IsInf(pingMS, 0) {
+		if err != nil || !success || pingMS <= 0 || math.IsNaN(pingMS) || math.IsInf(pingMS, 0) {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

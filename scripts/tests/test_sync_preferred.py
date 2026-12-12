@@ -1,0 +1,62 @@
+import base64
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import sync_preferred as sync
+
+
+class PreferredTest(unittest.TestCase):
+    def setUp(self):
+        vmess = dict(ps="JP-WS", add="example.org", net="ws", tls="tls",
+                     host="tunnel-jp.example.org", path="/test", id="uuid", port=443)
+        self.content = "\n".join([
+            "ss://other",
+            "vless://uuid@example.org:443?type=grpc&security=tls&sni=jp.example.org&serviceName=jp#JP-gRPC",
+            "hysteria2://other",
+            "vmess://" + base64.b64encode(json.dumps(vmess).encode()).decode(),
+        ])
+        self.countries = {"vless": {"JP": {"telecom": ["1.1.1.1"], "unicom": []},
+                                    "HK": {"telecom": [], "unicom": ["8.8.8.8"]}},
+                          "vmess": {"JP": {"telecom": ["1.0.0.1"], "unicom": []},
+                                    "HK": {"telecom": [], "unicom": ["8.8.4.4"]}}}
+
+    def test_replace_keep_and_refresh(self):
+        first, entries = sync.rewrite(self.content, "JP", self.countries)
+        self.assertEqual(entries["vless"]["unicom"], ("8.8.8.8", "HK"))
+        self.assertEqual(entries["vmess"]["unicom"], ("8.8.4.4", "HK"))
+        self.assertEqual(sync.decode(first.splitlines()[4], "JP")[1], "1.0.0.1")
+        self.assertEqual(len(first.splitlines()), 6)
+        self.assertEqual(first.splitlines()[::3], ["ss://other", "hysteria2://other"])
+        self.assertIn("uuid@1.1.1.1:443", first)
+        self.assertIn("serviceName=jp", first)
+        self.countries["vless"]["HK"]["unicom"] = []
+        self.assertEqual(sync.rewrite(first, "JP", self.countries)[0], first)
+        self.countries["vless"]["JP"]["unicom"] = ["9.9.9.9"]
+        second, _ = sync.rewrite(first, "JP", self.countries)
+        for index in (2, 5):
+            name, ip, template = sync.decode(second.splitlines()[index], "JP")
+            self.assertEqual(ip, "9.9.9.9" if index == 2 else "8.8.4.4")
+            self.assertTrue(name.endswith("-联通"))
+            self.assertEqual(template, sync.decode(first.splitlines()[index], "JP")[2])
+
+    def test_fail_closed(self):
+        for value in ([], ["127.0.0.1"], ["bad"]):
+            self.countries["vmess"]["HK"]["unicom"] = value
+            with self.assertRaises(ValueError):
+                sync.rewrite(self.content, "JP", self.countries)
+
+    def test_concurrent_edit(self):
+        original = dict(name="日本优选", source="local", content=self.content)
+        with patch.object(sync, "REGIONS", {"JP": "日本"}), \
+                patch.dict(sync.os.environ, SUB_STORE_API="https://sub.bycn.de/test"), \
+                patch.object(sync, "fetch", side_effect=[
+                    json.dumps(dict(status="success", data=item))
+                    for item in (original, dict(original, content="edited"))
+                ]) as fetch:
+            with self.assertRaisesRegex(ValueError, "changed"):
+                sync.sync(self.countries, True)
+            self.assertEqual(fetch.call_count, 2)

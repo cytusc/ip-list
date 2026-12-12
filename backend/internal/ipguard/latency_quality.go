@@ -28,6 +28,14 @@ var usPingLimits = func() []usPingLimit {
 	return limits
 }()
 
+func ProtocolURLTestLimits(protocol, country, region, city string) (float64, float64) {
+	ping, gap := URLTestLimits(country, region, city)
+	if protocol == "vmess" && strings.EqualFold(strings.TrimSpace(country), "HK") {
+		gap = 200
+	}
+	return ping, gap
+}
+
 func URLTestLimits(country, region, city string) (pingMS, gapMS float64) {
 	switch strings.ToUpper(strings.TrimSpace(country)) {
 	case "HK", "MO":

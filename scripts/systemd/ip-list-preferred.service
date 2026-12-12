@@ -1,0 +1,16 @@
+[Unit]
+Description=Refresh carrier IP entries in five preferred subscriptions
+After=network-online.target ip-list-worker.service ip-list-web.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+EnvironmentFile=/etc/ip-list-preferred.env
+ExecStart=/usr/bin/python3 -I /usr/local/lib/ip-list-preferred/sync_preferred.py --apply
+TimeoutStartSec=6min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+LimitCORE=0

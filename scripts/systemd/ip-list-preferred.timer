@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh preferred carrier IPs every 30 minutes
+
+[Timer]
+OnCalendar=*-*-* *:00,30:00
+Persistent=true
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

@@ -751,14 +751,49 @@ fn header_number_opt(headers: &HeaderMap, name: &str) -> Option<i64> {
         .and_then(|value| value.parse().ok())
 }
 
+fn preferred_token_valid(request: &Request, path: &str, expected: &str) -> bool {
+    use subtle::ConstantTimeEq;
+
+    if request.method() != Method::GET
+        || path != "/available-ips/preferred"
+        || expected.len() < 32
+        || !expected.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return false;
+    }
+    let mut values = request.headers().get_all(header::AUTHORIZATION).iter();
+    let Some((scheme, token)) = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+    else {
+        return false;
+    };
+    values.next().is_none()
+        && scheme.eq_ignore_ascii_case("Bearer")
+        && bool::from(expected.as_bytes().ct_eq(token.as_bytes()))
+}
+
 async fn proxy(
     State(state): State<AppState>,
     OriginalUri(uri): OriginalUri,
-    request: Request,
+    mut request: Request,
 ) -> Response {
     let path = uri.path().strip_prefix("/api").unwrap_or(uri.path());
     let is_probe = path.starts_with("/probe-agent/");
-    let user = if is_probe {
+    let user = if path == "/available-ips/preferred"
+        && request.headers().contains_key(header::AUTHORIZATION)
+    {
+        let token = env::var("PREFERRED_IP_TOKEN").unwrap_or_default();
+        if !preferred_token_valid(&request, path, &token) {
+            return error(StatusCode::UNAUTHORIZED, "优选 IP 令牌无效");
+        }
+        request.headers_mut().remove(header::AUTHORIZATION);
+        Some(User {
+            id: "preferred-reader".into(),
+            username: "preferred-reader".into(),
+        })
+    } else if is_probe {
         if request.headers().get(header::AUTHORIZATION).is_none() {
             return error(StatusCode::UNAUTHORIZED, "缺少探针密钥");
         }
@@ -831,7 +866,9 @@ fn internal_headers(state: &AppState, original: &HeaderMap, with_body: bool) -> 
         ) {
             continue;
         }
-        headers.insert(key, value.clone());
+        if !matches!(name, "x-internal-user-id" | "x-internal-username") {
+            headers.insert(key, value.clone());
+        }
     }
     if !with_body {
         headers.remove(header::CONTENT_TYPE);
@@ -900,6 +937,36 @@ fn error(status: StatusCode, message: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferred_token_is_read_only_and_scoped() {
+        let token = "a".repeat(64);
+        let path = "/available-ips/preferred";
+        let mut request = Request::new(Body::empty());
+        assert!(!preferred_token_valid(&request, path, &token));
+        for value in [
+            "Bearer wrong".into(),
+            format!("Basic {token}"),
+            format!("Bearer {token}x"),
+        ] {
+            request
+                .headers_mut()
+                .insert(header::AUTHORIZATION, value.parse().unwrap());
+            assert!(!preferred_token_valid(&request, path, &token));
+        }
+        let auth = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+        request
+            .headers_mut()
+            .insert(header::AUTHORIZATION, auth.clone());
+        assert!(preferred_token_valid(&request, path, &token));
+        assert!(!preferred_token_valid(&request, "/available-ips", &token));
+        assert!(!preferred_token_valid(&request, path, ""));
+        *request.method_mut() = Method::POST;
+        assert!(!preferred_token_valid(&request, path, &token));
+        *request.method_mut() = Method::GET;
+        request.headers_mut().append(header::AUTHORIZATION, auth);
+        assert!(!preferred_token_valid(&request, path, &token));
+    }
 
     #[test]
     fn parses_session_cookie() {
