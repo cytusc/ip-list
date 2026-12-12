@@ -59,15 +59,11 @@ func reportWebsite(client *http.Client, base, token string, cfg settings, iface 
 		return fmt.Errorf("HTTPS 检测出口没有 IPv4 地址")
 	}
 	dialer := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(source)}, Control: func(_, _ string, raw syscall.RawConn) error { return bindSocket(raw, iface, false) }}
-	check := websiteprobe.Check
-	if cfg.Website.Diagnostics {
-		check = websiteprobe.CheckWithDiagnostics
-	}
 	return runWebsiteRound(context.Background(), client, base, token, cfg, func(ctx context.Context, ip string) websiteprobe.Result {
 		return checkWebsiteWithRetry(ctx, func() websiteprobe.Result {
 			checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 			defer cancel()
-			return check(checkCtx, ip, cfg.Website.URL, dialer, nil)
+			return cfg.Website.Check(checkCtx, ip, dialer, nil)
 		})
 	})
 }

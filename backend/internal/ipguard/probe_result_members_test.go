@@ -133,7 +133,7 @@ func TestWebsiteProbeMasksOnlyForUnresolvedMembers(t *testing.T) {
 					t.Fatal(err)
 				}
 				var raw []byte
-				if err := tx.QueryRow(ctx, "EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) "+websiteProbeResultMembersSQL, keys[:tc.n]).Scan(&raw); err != nil {
+				if err := tx.QueryRow(ctx, "EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) "+websiteProbeResultMembersSQL, keys[:tc.n], "https://example.test/").Scan(&raw); err != nil {
 					t.Fatal(err)
 				}
 				var explain []struct{ Plan node }

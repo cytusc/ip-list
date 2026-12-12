@@ -2,8 +2,44 @@ package ipguard
 
 import (
 	"context"
+	"ipguard/backend/internal/websiteprobe"
 	"testing"
 )
+
+func TestWebsitePoolWithoutProxySnapshot(t *testing.T) {
+	app := paginationApp(t)
+	ctx := context.Background()
+	_, err := app.db.Exec(ctx, `INSERT INTO cf_targets(name,url) VALUES ('site','https://site.example/'),('other','https://other.example/');
+ INSERT INTO cf_ip_pool(ip,available,delay_ms,http_status,checked_at)
+ SELECT ip::inet,true,10,200,now() FROM unnest(ARRAY['1.1.1.1','8.8.8.8','9.9.9.9']) ip;
+ INSERT INTO cf_results(target_id,ip,available,delay_ms,http_status,checked_at)
+ SELECT t.id,p.ip,true,10,200,now() FROM cf_ip_pool p JOIN cf_targets t ON (t.name='other')=(p.ip='9.9.9.9');
+ INSERT INTO ip_blacklist(ip) VALUES ('8.8.8.8')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := dnsTestConfig()
+	config.WebsiteEnabled, config.WebsiteURL = true, "https://site.example/"
+	candidates, _, err := app.dnsCandidates(ctx, config)
+	if err != nil || len(candidates) != 1 || candidates[0].IP != "1.1.1.1" || candidates[0].Pool != "cf" {
+		t.Fatalf("candidates=%+v err=%v", candidates, err)
+	}
+	ips, err := app.websiteProbeIPs(ctx, config.WebsiteURL)
+	if err != nil || len(ips) != 1 || ips[0] != "1.1.1.1" {
+		t.Fatalf("targets=%v err=%v", ips, err)
+	}
+	for _, ip := range []string{"1.1.1.1", "8.8.8.8", "9.9.9.9"} {
+		allowed, err := app.websiteProbeResultMembers(ctx, config.WebsiteURL, []websiteprobe.Result{{IP: ip}})
+		if err != nil || allowed != (ip == "1.1.1.1") {
+			t.Fatalf("ip=%s allowed=%v err=%v", ip, allowed, err)
+		}
+	}
+	config.WebsiteEnabled = false
+	candidates, _, err = app.dnsCandidates(ctx, config)
+	if err != nil || len(candidates) != 0 {
+		t.Fatalf("node candidates=%+v err=%v", candidates, err)
+	}
+}
 
 func TestDNSCandidatesUseMatchingCFTarget(t *testing.T) {
 	a := paginationApp(t)

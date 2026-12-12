@@ -455,6 +455,13 @@ func (a *app) finishDNSRun(parent context.Context, db dnsOutcomeStore, report dn
 			report.Mode, report.StartedAt.Format(time.RFC3339Nano), ack, err)
 		return
 	}
+	if report.Mode != "preview" {
+		for _, record := range report.Records {
+			if record.Name == "url."+report.Domain && record.Action == "hold" && len(record.Current) > 0 && record.Reason == dnsNoReplacement {
+				log.Printf("网站 DNS 无健康替代 IP，保留原解析 domain=%s line=%s", record.Name, record.Line)
+			}
+		}
+	}
 	// Housekeeping is best effort; a slow prune cannot roll back a saved outcome.
 	ctx, cancel := context.WithTimeout(parent, dnsHistoryTimeout)
 	defer cancel()
@@ -494,15 +501,20 @@ func (a *app) dnsCandidatesForPools(ctx context.Context, c dnsConfig, node, webs
 	// Resolve ownership once per snapshot IP, before expanding the node and
 	// website pools. No WHOIS/network calls or per-IP database round trips.
 	rows, err := a.db.Query(ctx, `WITH resolved AS MATERIALIZED (
- SELECT s.ip,`+dnsProviderColumn+` AS provider,
+ SELECT s.ip,s.is_node,`+dnsProviderColumn+` AS provider,
  CASE WHEN $1::boolean THEN COALESCE((SELECT min((entry->>'delay_ms')::float8)
  FROM jsonb_array_elements(s.checks) entry),0) ELSE 0 END AS delay_ms
- FROM available_ip_snapshot s `+dnsProviderJoin+`
- WHERE ($1 OR ($2::boolean AND family(s.ip)=4)) AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
+ FROM (
+ SELECT ip,checks,true AS is_node FROM available_ip_snapshot WHERE $1 OR ($2::boolean AND family(ip)=4)
+ UNION ALL
+ SELECT cf.ip,NULL,false FROM (VALUES ($3::text)) website(url), LATERAL (`+websiteCFIPsSQL+`) cf
+ WHERE $2 AND NOT EXISTS (SELECT 1 FROM available_ip_snapshot a WHERE a.ip=cf.ip)
+ ) s `+dnsProviderJoin+`
+ WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
 ) SELECT host(r.ip),r.provider,v.pool,CASE WHEN v.pool='' THEN r.delay_ms ELSE 0 END
  FROM resolved r CROSS JOIN (VALUES (''::text),('cf')) v(pool)
- WHERE (v.pool='' AND $1) OR (v.pool='cf' AND $2 AND family(r.ip)=4)
- ORDER BY host(r.ip),v.pool`, node, website)
+ WHERE (v.pool='' AND $1 AND r.is_node) OR (v.pool='cf' AND $2 AND family(r.ip)=4)
+ ORDER BY host(r.ip),v.pool`, node, website, c.WebsiteURL)
 	if err != nil {
 		return nil, false, err
 	}

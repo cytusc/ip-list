@@ -16,15 +16,17 @@ func (a *app) pendingDNSLocations(ctx context.Context, config dnsConfig) ([]stri
 	// Filter blacklist by the original inet before collapsing masks, then
 	// look up the snapshot country and location state at the canonical host.
 	rows, err := a.db.Query(ctx, `SELECT host(s.ip) FROM (
- SELECT DISTINCT host(raw.ip)::inet AS ip FROM available_ip_snapshot raw
+ SELECT host(raw.ip)::inet AS ip FROM available_ip_snapshot raw
  WHERE NOT EXISTS (SELECT 1 FROM ip_blacklist b WHERE b.ip=raw.ip)
+ UNION SELECT cf.ip FROM (VALUES ($3::text)) website(url), LATERAL (`+websiteCFIPsSQL+`) cf
+ WHERE $1 AND NOT EXISTS (SELECT 1 FROM ip_blacklist b WHERE b.ip=cf.ip)
 ) s
  LEFT JOIN ip_location_overrides o ON o.ip=s.ip
  LEFT JOIN available_ip_snapshot a ON a.ip=s.ip
  LEFT JOIN dns_ip_locations l ON l.ip=s.ip
  WHERE o.ip IS NULL AND COALESCE(a.country,'')='' AND (l.ip IS NULL OR l.policy_version<>$2 OR
  l.checked_at<=now()-CASE WHEN l.country='' THEN interval '5 minutes' ELSE interval '24 hours' END)
- ORDER BY ($1::boolean AND family(s.ip)=4) DESC,l.checked_at NULLS FIRST,s.ip LIMIT 64`, config.WebsiteEnabled, ipLocationPolicyVersion)
+ ORDER BY ($1::boolean AND family(s.ip)=4) DESC,l.checked_at NULLS FIRST,s.ip LIMIT 64`, config.WebsiteEnabled, ipLocationPolicyVersion, config.WebsiteURL)
 	if err != nil {
 		return nil, err
 	}

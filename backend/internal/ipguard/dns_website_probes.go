@@ -95,7 +95,7 @@ func (a *app) checkDNSWebsite(ctx context.Context, c dnsConfig, candidates []dns
 	if err != nil {
 		return nil, err
 	}
-	targets, err := a.websiteProbeIPs(ctx)
+	targets, err := a.websiteProbeIPs(ctx, c.WebsiteURL)
 	if err != nil {
 		return nil, err
 	}

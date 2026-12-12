@@ -16,18 +16,24 @@ const websiteProbeDNSIPsSQL = `SELECT address.value::inet AS ip FROM dns_setting
  jsonb_array_elements_text(COALESCE(record->'current','[]'::jsonb)||COALESCE(record->'desired','[]'::jsonb)) address
  WHERE record->>'name'='url.'||(config->>'domain') AND record->>'type'='A'`
 
-const websiteProbeIPsSQL = `SELECT ip FROM available_ip_snapshot WHERE family(ip)=4 UNION ` + websiteProbeDNSIPsSQL
+const websiteCFIPsSQL = `SELECT r.ip FROM cf_targets t JOIN cf_results r ON r.target_id=t.id
+ JOIN cf_ip_pool p ON p.ip=r.ip WHERE t.url=website.url AND r.available AND p.available
+ AND family(r.ip)=4 AND masklen(r.ip)=32`
+
+const websiteProbeIPsSQL = `SELECT ip FROM available_ip_snapshot WHERE family(ip)=4 UNION ` + websiteProbeDNSIPsSQL + ` UNION ` + websiteCFIPsSQL
 
 // A website batch is all-or-nothing. Check normal /32s as a set, then stop at
-// the first host outside both DNS and the snapshot. The feed uses host(ip):
+// the first host outside DNS, CF and the snapshot. The feed uses host(ip):
 // check up to 32 legacy mask variants only for an otherwise missing host.
 // Blacklist against the original inet; preserve errors for malformed DNS data.
-const websiteProbeResultMembersSQL = `WITH dns_ips AS MATERIALIZED (` + websiteProbeDNSIPsSQL + `),
+const websiteProbeResultMembersSQL = `WITH website(url) AS (VALUES ($2::text)), dns_ips AS MATERIALIZED (` + websiteProbeDNSIPsSQL + `),
 published AS MATERIALIZED (
  SELECT host(d.ip) AS ip FROM dns_ips d WHERE NOT EXISTS (SELECT 1 FROM ip_blacklist b WHERE b.ip=d.ip)
 ), exact AS MATERIALIZED (
  SELECT s.ip FROM available_ip_snapshot s WHERE s.ip=ANY($1::text[]::inet[])
  AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
+ UNION ALL SELECT s.ip FROM website, LATERAL (` + websiteCFIPsSQL + `) s
+ WHERE s.ip=ANY($1::text[]::inet[]) AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
 ), unresolved AS MATERIALIZED (
  SELECT r.ip FROM unnest($1::text[]::inet[]) r(ip)
  WHERE NOT EXISTS(SELECT 1 FROM exact e WHERE e.ip=r.ip)
@@ -50,16 +56,20 @@ func (a *app) websiteProbeTask(ctx context.Context) (*websiteprobe.Task, error) 
 	if !c.WebsiteEnabled || c.WebsiteURL == "" {
 		return nil, nil
 	}
-	ips, err := a.websiteProbeIPs(ctx)
+	ips, err := a.websiteProbeIPs(ctx, c.WebsiteURL)
 	if err != nil {
 		return nil, err
 	}
-	return &websiteprobe.Task{URL: c.WebsiteURL, IPs: ips}, nil
+	task := &websiteprobe.Task{URL: c.WebsiteURL, IPs: ips}
+	if c.WebsiteURL == "https://status.icu.im/" || c.WebsiteURL == "https://status.icu.im" {
+		task.ExpectedText = "<title>利姆萨·罗敏萨</title>"
+	}
+	return task, nil
 }
 
-func (a *app) websiteProbeIPs(ctx context.Context) ([]string, error) {
-	rows, err := a.db.Query(ctx, `SELECT host(ip) FROM (`+websiteProbeIPsSQL+`) targets
- WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=targets.ip) ORDER BY ip`)
+func (a *app) websiteProbeIPs(ctx context.Context, target string) ([]string, error) {
+	rows, err := a.db.Query(ctx, `SELECT host(ip) FROM (VALUES ($1::text)) website(url), LATERAL (`+websiteProbeIPsSQL+`) targets
+ WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=targets.ip) ORDER BY ip`, target)
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +88,7 @@ func (a *app) websiteProbeIPs(ctx context.Context) ([]string, error) {
 	return ips, rows.Err()
 }
 
-func (a *app) websiteProbeResultMembers(ctx context.Context, items []websiteprobe.Result) (bool, error) {
+func (a *app) websiteProbeResultMembers(ctx context.Context, target string, items []websiteprobe.Result) (bool, error) {
 	seen := make(map[string]struct{}, len(items))
 	ips := make([]string, 0, len(items))
 	allPublic := true
@@ -98,7 +108,7 @@ func (a *app) websiteProbeResultMembers(ctx context.Context, items []websiteprob
 	}
 	// A configuration/database error still precedes an invalid report.
 	var members bool
-	err := a.db.QueryRow(ctx, websiteProbeResultMembersSQL, ips).Scan(&members)
+	err := a.db.QueryRow(ctx, websiteProbeResultMembersSQL, ips, target).Scan(&members)
 	return allPublic && members, err
 }
 
@@ -116,7 +126,7 @@ func (a *app) reportWebsiteProbeResults(w http.ResponseWriter, r *http.Request, 
 		apiError(w, 409, "网站检测已停用", nil)
 		return
 	}
-	allowed, err := a.websiteProbeResultMembers(r.Context(), items)
+	allowed, err := a.websiteProbeResultMembers(r.Context(), c.WebsiteURL, items)
 	if err != nil {
 		dbError(w, err)
 		return

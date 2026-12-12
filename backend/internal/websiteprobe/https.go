@@ -1,9 +1,11 @@
 package websiteprobe
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -12,9 +14,10 @@ import (
 )
 
 type Task struct {
-	URL         string   `json:"url"`
-	IPs         []string `json:"ips"`
-	Diagnostics bool     `json:"diagnostics_v1,omitempty"`
+	ExpectedText string   `json:"expected_text,omitempty"`
+	URL          string   `json:"url"`
+	IPs          []string `json:"ips"`
+	Diagnostics  bool     `json:"diagnostics_v1,omitempty"`
 }
 
 type Result struct {
@@ -29,16 +32,21 @@ type Result struct {
 }
 
 func Check(ctx context.Context, ip, target string, dialer *net.Dialer, trust *tls.Config) Result {
-	return check(ctx, ip, target, dialer, trust, nil)
+	return Task{URL: target}.Check(ctx, ip, dialer, trust)
 }
 
 // CheckWithDiagnostics observes the same single request; no separate TLS dial,
 // HTTP check or retry is performed. Legacy peers keep the uninstrumented path.
 func CheckWithDiagnostics(ctx context.Context, ip, target string, dialer *net.Dialer, trust *tls.Config) Result {
-	return check(ctx, ip, target, dialer, trust, &phaseTrace{})
+	return Task{URL: target, Diagnostics: true}.Check(ctx, ip, dialer, trust)
 }
 
-func check(ctx context.Context, ip, target string, dialer *net.Dialer, trust *tls.Config, trace *phaseTrace) Result {
+func (task Task) Check(ctx context.Context, ip string, dialer *net.Dialer, trust *tls.Config) Result {
+	target := task.URL
+	var trace *phaseTrace
+	if task.Diagnostics {
+		trace = &phaseTrace{}
+	}
 	result := Result{IP: ip, URL: target, CheckedAt: time.Now().UTC()}
 	parsed, err := url.Parse(target)
 	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil {
@@ -69,11 +77,20 @@ func check(ctx context.Context, ip, target string, dialer *net.Dialer, trust *tl
 	}
 	started := time.Now()
 	response, err := client.Do(request)
-	result.DelayMS = min(60000, max(0.01, float64(time.Since(started))/float64(time.Millisecond)))
 	if err == nil {
+		defer response.Body.Close()
 		result.HTTPStatus = response.StatusCode
 		result.Success = response.StatusCode >= 200 && response.StatusCode < 400
+		if task.ExpectedText != "" {
+			result.Success = response.StatusCode == http.StatusOK
+			if result.Success {
+				var body []byte
+				body, err = io.ReadAll(io.LimitReader(response.Body, 64<<10))
+				result.Success = err == nil && bytes.Contains(body, []byte(task.ExpectedText))
+			}
+		}
 	}
+	result.DelayMS = min(60000, max(0.01, float64(time.Since(started))/float64(time.Millisecond)))
 	if trace != nil {
 		result.Diagnostic = trace.finish(!result.Success)
 	}
@@ -96,7 +113,6 @@ func check(ctx context.Context, ip, target string, dialer *net.Dialer, trust *tl
 		}
 		return result
 	}
-	response.Body.Close()
 	if !result.Success {
 		result.ErrorKind = "http"
 	}

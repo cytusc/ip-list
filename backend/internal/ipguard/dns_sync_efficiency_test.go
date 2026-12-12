@@ -274,6 +274,19 @@ func TestDNSWebsiteSyncReusesProbeHTTPS(t *testing.T) {
 	if len(fake.writes) != 1 {
 		t.Fatalf("node IPs with failed speed tests were published: %+v", report)
 	}
+	if _, err := a.db.Exec(ctx, `DELETE FROM available_ip_snapshot;
+ INSERT INTO cf_ip_pool(ip,available,delay_ms,http_status,checked_at)
+ SELECT ip,available,delay_ms,http_status,checked_at FROM cf_results`); err != nil {
+		t.Fatal(err)
+	}
+	fake = &dnsFakeProvider{}
+	report = dnsReport{Mode: "sync"}
+	if err := a.executeDNS(ctx, c, &report, fake); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.writes) != 1 || len(report.Records) != 1 || report.Records[0].Name != "url.reiiv.com" || !sameSet(report.Records[0].Desired, []string{"1.1.1.1", "8.8.8.8"}) {
+		t.Fatalf("website lost independent HTTPS candidates: %+v", report)
+	}
 }
 
 func TestDNSWebsiteKeepsHTTPSDelay(t *testing.T) {

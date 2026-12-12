@@ -51,6 +51,8 @@ func TestWebsiteProbeTaskResultsAndDNSAdmission(t *testing.T) {
 CREATE TEMP TABLE website_probe_results(probe_id uuid,ip inet,target_url text,success boolean,delay_ms float8,http_status int,error_kind text,checked_at timestamptz,PRIMARY KEY(probe_id,target_url,ip,checked_at));
 CREATE TEMP TABLE ip_blacklist(ip inet);
 CREATE TEMP TABLE available_ip_snapshot(ip inet);
+CREATE TEMP TABLE cf_targets(id uuid,url text);
+CREATE TEMP TABLE cf_results(target_id uuid,ip inet,available boolean);
 CREATE TEMP TABLE dns_settings(id boolean,config jsonb,report jsonb);
 INSERT INTO dns_settings VALUES(true,'{"website_enabled":true,"website_url":"https://status.icu.im/","domain":"reiiv.com"}',
 '{"records":[{"name":"url.reiiv.com","type":"A","current":["1.0.0.1"],"desired":[]}]}');
@@ -100,7 +102,7 @@ FROM latency_probes CROSS JOIN (VALUES (680),(300)) offsets(offset_seconds);`)
 		}
 	}
 	task, err := a.websiteProbeTask(ctx)
-	if err != nil || task == nil || len(task.IPs) != 2 {
+	if err != nil || task == nil || len(task.IPs) != 2 || task.ExpectedText != "<title>利姆萨·罗敏萨</title>" {
 		t.Fatalf("task=%+v err=%v", task, err)
 	}
 	if task.IPs[0] != "1.0.0.1" || task.IPs[1] != "1.1.1.1" {

@@ -27,11 +27,19 @@ func TestPinnedHTTPS(t *testing.T) {
 			return
 		}
 		w.WriteHeader(200)
+		_, _ = w.Write([]byte("site title"))
 	}))
 	defer server.Close()
 	parsed, _ := url.Parse(server.URL)
 	roots := x509.NewCertPool()
 	roots.AddCert(server.Certificate())
+	for _, expected := range []string{"site title", "wrong title"} {
+		task := Task{URL: "https://example.com:" + parsed.Port() + "/ok?port=" + parsed.Port(), ExpectedText: expected, Diagnostics: true}
+		got := task.Check(context.Background(), "127.0.0.1", &net.Dialer{}, &tls.Config{RootCAs: roots})
+		if got.Success != (expected == "site title") || (!got.Success && got.ErrorKind != "http") {
+			t.Fatalf("expected=%s result=%+v", expected, got)
+		}
+	}
 	for _, test := range []struct {
 		path    string
 		trust   *tls.Config
