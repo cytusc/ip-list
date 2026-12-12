@@ -30,12 +30,34 @@ type urlTestPair struct {
 
 func (pair urlTestPair) gap() float64 { return math.Abs(pair.urlMS - pair.pingMS) }
 
-func (pair urlTestPair) closeToPing() bool { return pair.urlMS > 0 && pair.gap() <= urlTestMaxGapMS }
+func (pair urlTestPair) closeToPing(maxPingMS float64) bool {
+	return pair.pingMS > 0 && pair.pingMS <= maxPingMS && pair.urlMS > 0 && pair.gap() <= urlTestMaxGapMS
+}
+
+func countryPingLimit(country string) float64 {
+	switch country {
+	case "HK", "MO":
+		return 50
+	case "TW":
+		return 60
+	case "JP", "KR":
+		return 70
+	case "SG":
+		return 80
+	case "MY", "TH", "VN", "PH", "ID", "KH", "LA", "MM", "BN", "TL":
+		return 100
+	case "US":
+		return 160
+	default:
+		return 200
+	}
+}
 
 func runURLTestSelection(args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("select-urltest", flag.ContinueOnError)
 	linkFile := flags.String("node-file", "", "包含一条 VLESS gRPC TLS 链接的文件")
 	ipFile := flags.String("ip-file", "", "IPv4 候选文件，每行一个 IP")
+	country := flags.String("country", "", "候选 IP 所属国家或地区的 ISO 两位代码（例如 HK）")
 	interfaceName := flags.String("interface", "", "Ping 与 URLTest 共用的物理出口网卡")
 	showAll := flags.Bool("all", false, "输出所有测得有效配对的 IP，便于核对差值")
 	if err := flags.Parse(args); err != nil {
@@ -44,9 +66,10 @@ func runURLTestSelection(args []string, output io.Writer) error {
 		}
 		return err
 	}
-	if *linkFile == "" || *ipFile == "" || flags.NArg() != 0 {
-		return fmt.Errorf("使用 select-urltest -node-file <节点文件> -ip-file <候选文件> [-interface <网卡>] [-all]")
+	if *linkFile == "" || *ipFile == "" || len(strings.TrimSpace(*country)) != 2 || flags.NArg() != 0 {
+		return fmt.Errorf("使用 select-urltest -node-file <节点文件> -ip-file <候选文件> -country <国家代码> [-interface <网卡>] [-all]")
 	}
+	maxPingMS := countryPingLimit(strings.ToUpper(strings.TrimSpace(*country)))
 	node, err := os.ReadFile(*linkFile)
 	if err != nil {
 		return err
@@ -82,7 +105,7 @@ func runURLTestSelection(args []string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("出口 %s，%d 个候选，每个 IP 测 3 轮", iface.Name, len(targets))
+	log.Printf("出口 %s，地区 %s Ping 上限 %.0f ms，%d 个候选，每个 IP 测 3 轮", iface.Name, strings.ToUpper(strings.TrimSpace(*country)), maxPingMS, len(targets))
 	type result struct {
 		ip      netip.Addr
 		median  urlTestPair
@@ -125,7 +148,7 @@ func runURLTestSelection(args []string, output io.Writer) error {
 			continue
 		}
 		measured++
-		matched := item.median.closeToPing()
+		matched := item.median.closeToPing(maxPingMS)
 		if matched {
 			selected++
 		}
@@ -135,7 +158,7 @@ func runURLTestSelection(args []string, output io.Writer) error {
 			}
 		}
 	}
-	log.Printf("入选 %d/%d，差值超过 %d ms %d 个，无有效配对 %d 个", selected, len(targets), urlTestMaxGapMS, measured-selected, len(targets)-measured)
+	log.Printf("入选 %d/%d，Ping 超过 %.0f ms 或差值超过 %d ms %d 个，无有效配对 %d 个", selected, len(targets), maxPingMS, urlTestMaxGapMS, measured-selected, len(targets)-measured)
 	return nil
 }
 
