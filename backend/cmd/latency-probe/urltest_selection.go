@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	urlTestMaxGapMS = 30
+	urlTestMaxGapMS = 40
 	selectionURL    = "http://cp.cloudflare.com/generate_204"
 )
 

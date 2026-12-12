@@ -20,7 +20,8 @@ func TestURLTestSelectionPairs(t *testing.T) {
 		{"43 and 63 with one failed URLTest", [3]float64{43, 43, 43}, [3]int{63, 0, 63}, urlTestPair{43, 63}, 2, true},
 		{"60 and 300", [3]float64{60, 60, 60}, [3]int{300, 300, 300}, urlTestPair{60, 300}, 3, false},
 		{"one lucky pair", [3]float64{60, 60, 60}, [3]int{63, 310, 300}, urlTestPair{60, 300}, 3, false},
-		{"inclusive absolute gap", [3]float64{70, 70, 70}, [3]int{40, 40, 40}, urlTestPair{70, 40}, 3, true},
+		{"inclusive absolute gap", [3]float64{80, 80, 80}, [3]int{40, 40, 40}, urlTestPair{80, 40}, 3, true},
+		{"above 40 ms", [3]float64{59.9, 59.9, 59.9}, [3]int{100, 100, 100}, urlTestPair{59.9, 100}, 3, false},
 		{"no complete pair", [3]float64{45, 0, 0}, [3]int{}, urlTestPair{}, 0, false},
 	}
 	for _, test := range tests {

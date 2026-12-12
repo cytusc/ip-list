@@ -86,7 +86,7 @@ go -C backend run ./cmd/latency-probe select-urltest -node-file ../node.txt -ip-
 
 每个 IP 在同一物理网卡上配对测三轮 ICMP Ping 和 Mihomo URLTest。三轮共用该 IP 的代理实例，允许复用 gRPC 连接。URLTest 使用 `http://cp.cloudflare.com/generate_204` 和 Mihomo 默认 gRPC User-Agent，连接地址替换为候选 IP，TLS SNI 和 gRPC 服务名沿用分享链接。存在多个物理网卡时用 `-interface` 指定出口。
 
-跳过失败的样本，按有效配对的绝对差值取中间一组（两组时取较大差值）。差值不超过 30 ms 的 IP 按 URLTest 延迟输出为 CSV，包含代表配对的两个延迟、差值和有效配对数。加 `-all` 可查看所有测得有效配对的 IP 及其差值。
+跳过失败的样本，按有效配对的绝对差值取中间一组（两组时取较大差值）。差值不超过 40 ms 的 IP 按 URLTest 延迟输出为 CSV，包含代表配对的两个延迟、差值和有效配对数。加 `-all` 可查看所有测得有效配对的 IP 及其差值。
 
 ## 每日维护
 
