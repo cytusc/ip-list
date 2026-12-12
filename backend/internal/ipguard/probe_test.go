@@ -65,7 +65,7 @@ func TestShareLinkParameters(t *testing.T) {
 		t.Run(transport, func(t *testing.T) {
 			raw := "vless://" + testUUID + "@original.example:443?encryption=none&security=tls&sni=sni.example&type=" + transport + "&path=%2Fhu&host=host.example&mode=packet-up&alpn=h2&serviceName=svc#Test"
 			if transport == "grpc" {
-				raw = strings.Replace(raw, "host=host.example", "host=sni.example", 1)
+				raw = strings.Replace(raw, "host=host.example", "host=sni.example&packetEncoding=xudp&fp=chrome", 1)
 			}
 			config, _, err := parseShare(raw)
 			if err != nil {
@@ -87,7 +87,7 @@ func TestShareLinkParameters(t *testing.T) {
 					t.Fatal(s)
 				}
 			case "grpc":
-				if !strings.Contains(s, "svc") || config["grpc-opts"].(map[string]any)["grpc-user-agent"] != "ip-list/1.0" {
+				if !strings.Contains(s, "svc") || config["xudp"] != true || config["client-fingerprint"] != "chrome" || config["grpc-opts"].(map[string]any)["grpc-user-agent"] != "ip-list/1.0" {
 					t.Fatal(s)
 				}
 			}
@@ -135,7 +135,7 @@ func (tt *probeTestTunnel) HandleTCPConn(conn net.Conn, metadata *C.Metadata) {
 		return
 	}
 	defer request.Body.Close()
-	if metadata.Host != "probe.example" || request.Method != "HEAD" {
+	if (metadata.Host != "probe.example" && metadata.Host != "cp.cloudflare.com") || request.Method != "HEAD" {
 		return
 	}
 	tt.hits.Add(1)
@@ -243,6 +243,26 @@ func TestProbeThroughRealMihomoTransports(t *testing.T) {
 			}
 			if tunnel.hits.Load() != 10 {
 				t.Fatalf("lost requests: %d", tunnel.hits.Load())
+			}
+			if transport == "grpc" {
+				tunnel.status.Store(http.StatusNoContent)
+				newProxy, err := NewVLESSGRPCProbe(raw+"&packetEncoding=xudp&fp=chrome", "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				proxy, err := newProxy(addr.Addr())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer proxy.Close()
+				for range 2 {
+					if delay, err := MeasureProxyURLTest(ctx, proxy, "http://cp.cloudflare.com/generate_204"); err != nil || delay < 1 {
+						t.Fatalf("selection URLTest did not traverse gRPC: delay=%d err=%v", delay, err)
+					}
+				}
+				if tunnel.hits.Load() != 12 {
+					t.Fatalf("lost requests: %d", tunnel.hits.Load())
+				}
 			}
 			wrong := strings.Replace(raw, "sni=sni.example", "sni=wrong.example", 1)
 			if transport == "grpc" {

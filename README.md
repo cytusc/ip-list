@@ -76,6 +76,18 @@ Mihomo gRPC 探测使用 `ip-list/1.0` User-Agent：2026-11-17 实测内核默�
 
 探针仅测量 IPv4：macOS/Linux 使用系统 `ping`，Windows 使用官方 ICMP API `IcmpSendEcho2Ex`，测量电脑到目标 IP 的往返时间，不经过 HTTP/SOCKS 代理。探针会绑定物理网卡（macOS `ping -b`，Linux `ping -I`，Windows ICMP API 指定该网卡源地址）。网卡留空时自动选择唯一已连接且有 IPv4 的非隧道网卡；多个候选、无可用网卡或指定虚拟隧道时停止本轮检测并记录错误，不回退到默认路由。macOS 例如 `en0`，Linux 例如 `eth0`；Windows 的源地址绑定不能保证绕过所有第三方 VPN/TUN，请关闭 TUN 或为检测目标配置直连规则。日志会输出实际选择的网卡、源地址和检测方式。Windows 本机 API、网卡或资源错误会记录具体错误并跳过上报，不记为目标 IP 不可达；真实超时或远端不可达仍会上报失败。探针需要能访问站点 HTTPS 地址；ICMP 超时可能是目标或网络屏蔽了 ICMP，不代表代理连接一定不可用。服务端使用 SHA-256 哈希验证 Bearer 密钥，并加密保存可恢复的部署密钥；只有已登录管理员可读取部署配置，列表及探针接口不返回密钥；上报只接受当前可用且未列入黑名单的 IPv4。数据库升级需执行 `npm run db:init`，再重启 `ip-list-worker`。
 
+### VLESS gRPC 优选 IP
+
+在实际使用节点的网络上运行。`node.txt` 放一条 VLESS gRPC TLS 分享链接，`ips.txt` 每行放一个候选 IPv4。
+
+```sh
+go -C backend run ./cmd/latency-probe select-urltest -node-file ../node.txt -ip-file ../ips.txt
+```
+
+每个 IP 在同一物理网卡上配对测三轮 ICMP Ping 和 Mihomo URLTest。三轮共用该 IP 的代理实例，允许复用 gRPC 连接。URLTest 使用 `http://cp.cloudflare.com/generate_204` 和 Mihomo 默认 gRPC User-Agent，连接地址替换为候选 IP，TLS SNI 和 gRPC 服务名沿用分享链接。存在多个物理网卡时用 `-interface` 指定出口。
+
+跳过失败的样本，按有效配对的绝对差值取中间一组（两组时取较大差值）。差值不超过 30 ms 的 IP 按 URLTest 延迟输出为 CSV，包含代表配对的两个延迟、差值和有效配对数。加 `-all` 可查看所有测得有效配对的 IP 及其差值。
+
 ## 每日维护
 
 数据库每日维护使用 `scripts/daily-maintenance.sh` 和 `scripts/systemd/ip-list-daily-maintenance.*`。将脚本安装到 `/usr/local/sbin/ip-list-daily-maintenance`（0755），单元安装到 `/etc/systemd/system/`，执行 `systemctl daemon-reload && systemctl enable --now ip-list-daily-maintenance.timer`。服务以 postgres 用户连接本机 ipguard 数据库，需要 PostgreSQL contrib 中的 pgstattuple 扩展。

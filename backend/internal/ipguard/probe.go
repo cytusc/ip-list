@@ -37,6 +37,9 @@ func parseShare(raw string) (map[string]any, *url.URL, error) {
 		return nil, nil, errors.New("链接参数编码无效")
 	}
 	allowed := map[string]bool{"encryption": true, "security": true, "sni": true, "type": true, "path": true, "host": true, "mode": true, "alpn": true, "serviceName": true, "fp": true}
+	if u.Scheme == "vless" {
+		allowed["packetEncoding"] = true
+	}
 	for key, values := range q {
 		if !allowed[key] || len(values) != 1 {
 			return nil, nil, fmt.Errorf("暂不支持或重复的链接参数：%s", key)
@@ -44,6 +47,11 @@ func parseShare(raw string) (map[string]any, *url.URL, error) {
 	}
 	if enc := q.Get("encryption"); enc != "" && enc != "none" {
 		return nil, nil, errors.New("目前支持 encryption=none 的 VLESS 节点")
+	}
+	switch q.Get("packetEncoding") {
+	case "", "none", "packet", "xudp":
+	default:
+		return nil, nil, errors.New("VLESS packetEncoding 无效")
 	}
 	switch q.Get("security") {
 	case "tls", "none", "":
@@ -167,10 +175,25 @@ func newProbe(template map[string]any, ip netip.Addr) (C.Proxy, error) {
 	config := maps.Clone(template)
 	config["server"] = ip.String()
 	config["skip-cert-verify"] = false
-	if iface := env("PROBE_INTERFACE", ""); iface != "" {
+	if iface := env("PROBE_INTERFACE", ""); iface != "" && config["interface-name"] == nil {
 		config["interface-name"] = iface
 	}
 	return adapter.ParseProxy(config)
+}
+
+func NewVLESSGRPCProbe(raw, iface string) (func(netip.Addr) (C.Proxy, error), error) {
+	template, share, err := parseShare(raw)
+	if err != nil {
+		return nil, err
+	}
+	if share.Scheme != "vless" || template["network"] != "grpc" || template["tls"] != true {
+		return nil, errors.New("优选测速需要 VLESS + gRPC + TLS 节点")
+	}
+	delete(template["grpc-opts"].(map[string]any), "grpc-user-agent")
+	template["interface-name"] = iface
+	return func(ip netip.Addr) (C.Proxy, error) {
+		return newProbe(template, ip)
+	}, nil
 }
 
 func probeIP(ctx context.Context, template map[string]any, ip netip.Addr, target string) (int, error) {
@@ -192,11 +215,22 @@ func probeMihomo(ctx context.Context, template map[string]any, ip netip.Addr, ta
 		return 0, errors.New("节点配置加载失败")
 	}
 	defer proxy.Close()
+	return MeasureProxyURLTest(ctx, proxy, target)
+}
+
+func MeasureProxyURLTest(ctx context.Context, proxy C.Proxy, target string) (int, error) {
 	// The gRPC transport owns a background context. Closing it on cancellation
 	// interrupts its dial/handshake as well as the outer HTTP request.
-	stopClose := context.AfterFunc(ctx, func() { _ = proxy.Close() })
-	defer stopClose()
+	closed := make(chan struct{})
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = proxy.Close()
+		close(closed)
+	})
 	delay, err := proxy.URLTest(ctx, target, nil)
+	if !stopClose() {
+		<-closed
+		return 0, ctx.Err()
+	}
 	if err != nil {
 		return 0, err
 	}

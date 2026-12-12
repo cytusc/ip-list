@@ -57,6 +57,12 @@ type result struct {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "select-urltest" {
+		if err := runURLTestSelection(os.Args[2:], os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	server := flag.String("server", os.Getenv("PROBE_SERVER"), "网站地址，例如 https://example.com")
 	token := flag.String("token", os.Getenv("PROBE_TOKEN"), "探针密钥")
 	configPath := flag.String("config", "", "JSON 配置文件")
