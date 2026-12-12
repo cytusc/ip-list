@@ -40,7 +40,7 @@
 - `CONTROL_INTERNAL_TOKEN` 必须同时提供给 Rust 控制面和 Go worker；Go 只信任携带该值的内部请求，浏览器 Cookie 不再传给 Go。
 - 数据库升级使用 `ipguard-worker -init`，一次性执行后退出；环境文件仍需提供有效 `ADMIN_USERNAME`、`ADMIN_PASSWORD`，已有管理员密码不会被覆盖。
 - 初始化/迁移默认允许 5 分钟，可在环境文件设置 `DB_INIT_TIMEOUT=10m` 调整；worker 普通启动仍使用 10 秒连接超时。
-- PostgreSQL 在本机运行，可通过 `postgres` 系统用户执行 `pg_dump`。
+- PostgreSQL 在本机运行，允许 `postgres` 系统用户通过 `psql` 核验数据库及存储位置。
 - 已安装 `curl`、Python 3、PostgreSQL 客户端和 `flock`。
 - Go worker 监听 `127.0.0.1:8082`，Rust 控制面监听 `127.0.0.1:3000`，Nginx 提供外部 HTTPS。Go worker 不暴露公网端口。
 
@@ -50,17 +50,17 @@
 
 1. 发布包传到 `/var/tmp/ip-list-cicd/<run-id>-<attempt>/` 并校验 SHA-256。
 2. 将校验过的普通文件解包到 root 的私有临时目录，再发布为只读的 `/opt/ip-list-releases/<commit-sha>/`。候选包的链接、特殊文件、异常路径或缺失文件会在停服前被拒绝。
-3. 对比发布包的数据库指纹（`backend/internal/ipguard/schema.sql`、`web.go` 和 `bootstrap.go`）。变化时才备份，PostgreSQL 备份保存到 `/opt/ip-list-backups/cicd/deploy-<time>-<id>/database.dump`。
-4. 停止 Web、worker 和旧的 API；数据库指纹变化时，用新 worker 的 `-init` 执行初始化/迁移；可信指纹相同则跳过备份和迁移。新装需备份、初始化；无法验证旧版本指纹时在切换前停止，见下文。
+3. 对比发布包的数据库指纹（`backend/internal/ipguard/schema.sql`、`web.go` 和 `bootstrap.go`）。首次安装或指纹变化时检查迁移空间，无法验证旧版本指纹时在切换前停止。
+4. 停止 Web、worker 和旧的 API。首次安装或指纹变化时，用新 worker 的 `-init` 执行初始化或迁移。可信指纹相同则直接切换应用。
 5. 原子更新 `/opt/ip-list-current` 链接，重启 worker 和 Web 两个服务。
 6. 检查服务状态、worker `/health` 和控制面 `/health`、`/login/`。同时检查 `/probe-downloads/install.sh` 可用、`/REVISION` 返回 404。失败时恢复旧指针、基础单元、release.conf 及这三个应用服务原来的启用/运行状态；之前停用的不会被误拉起。
 
-首次部署前的 `/opt/ip-list` 源码安装保留；第一次部署失败可直接恢复原服务。自动恢复只切回应用版本，**不会自动还原数据库**。数据库变更需要兼容旧版应用；不兼容的迁移应安排维护和人工恢复。数据库备份包含敏感数据，目录仅允许 root 访问。
+首次部署前的 `/opt/ip-list` 源码安装保留。部署和每日维护均不备份数据库。自动回滚只恢复应用及服务配置，已提交的数据库变更仍然生效，因此迁移需要兼容旧版应用。
 
 在部署成功或应用回退完成后按原有策略清理；不会为通过[容量门槛](capacity-guard.md)而删除文件：
 
 - 发布目录只保留 `/opt/ip-list-current` 和 `/opt/ip-list-previous` 指向的当前及上一版；失败的新版本在恢复旧版后删除。
-- CI/CD 数据库备份只保留最近 3 份完整备份，残缺备份自动删除；其他目录中的历史备份不受此规则影响。
+- 部署期间临时保存 systemd 配置供回滚使用，正常发布完成后清除。回滚失败时保留 `recovery-*` 目录供排查。
 - 上传目录在流水线成功或失败退出时删除；取消运行遗留的上传包和解压目录超过 24 小时后，在下次部署时清理。
 
 发布串行执行，服务器另用 `flock` 防止重复部署。服务器采用 systemd 运行预构建产物，不产生 Docker 镜像或容器。

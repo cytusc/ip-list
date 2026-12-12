@@ -65,8 +65,6 @@ jobs:
           set -Eeuo pipefail
           phase=runner-client
           trap 'printf "::error title=Daily maintenance::phase=%s line=%s\n" "$phase" "$LINENO"; printf "Daily maintenance failed at: **%s**\n" "$phase" >> "$GITHUB_STEP_SUMMARY"' ERR
-          # The maintenance pg_dump/restore are from the server's own PG17 image. On the runner
-          # later read-only identity checks need psql, not a second version-pinned PGDG installation.
           if ! psql --version >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y --no-install-recommends postgresql-client
@@ -75,7 +73,7 @@ jobs:
           phase=container-prerequisites
           container="${{ job.services.postgres.id }}"
           [[ "$container" =~ ^[0-9a-f]{12,64}$ ]]
-          docker exec --user root "$container" sh -ec 'command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y --no-install-recommends python3; }; python3 --version; pg_dump --version; command -v flock'
+          docker exec --user root "$container" sh -ec 'command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y --no-install-recommends python3; }; python3 --version; command -v flock'
           phase=copy-fixture
           docker exec --user root "$container" mkdir -p /opt/ip-list-ci/scripts/tests
           for f in scripts/capacity_guard.py scripts/daily-maintenance.sh scripts/tests/test_daily_maintenance.py; do
@@ -83,7 +81,7 @@ jobs:
           done
           phase=prepare-shared-lock
           docker exec --user root "$container" python3 -I /opt/ip-list-ci/scripts/capacity_guard.py lock-dir
-          phase=real-pg17-retention-backup-full
+          phase=real-pg17-retention-full
           : "${TEST_DATABASE_URL:?required disposable PG17 connection}"
           docker exec --user postgres --workdir /opt/ip-list-ci/scripts/tests -e TEST_DATABASE_URL="$TEST_DATABASE_URL" "$container" \
             python3 -m unittest -v test_daily_maintenance.DailyMaintenanceTests.test_history_cleanup_preserves_current_data_and_reclaims_bloat

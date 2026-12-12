@@ -119,7 +119,7 @@ for file in "$deployer" "$cleanup_script" "$capacity_script" "$archive" "$archiv
 done
 grep -q '^CONTROL_INTERNAL_TOKEN=.' "$env_file" || die "Missing CONTROL_INTERNAL_TOKEN in $env_file"
 id ipguard >/dev/null
-for tool in curl systemd-run systemctl pg_dump pg_restore psql runuser python3 flock; do command -v "$tool" >/dev/null; done
+for tool in curl systemd-run systemctl psql runuser python3 flock; do command -v "$tool" >/dev/null; done
 # Keep the previous deployer's lock without opening a pre-existing symlink for writing.
 lock_file=/run/lock/ip-list-deploy.lock
 if [[ ! -e "$lock_file" ]]; then (set -o noclobber; : > "$lock_file") 2>/dev/null || [[ -f "$lock_file" ]]; fi
@@ -196,9 +196,9 @@ guard_database() {
     /usr/bin/python3 -I "$capacity_script" database "$@"
 }
 if (( needs_migration )); then
-  budget=$(guard_database deploy --backup "$backup_root") || die "Backup/init preflight refused before stopping services"
-  IFS=$'\t' read -r database_target dump_budget <<< "$budget"
-  [[ "$dump_budget" =~ ^[1-9][0-9]*$ && "$database_target" == host=/* ]] || die "Invalid backup budget or target"
+  guard_database init || die "Database space check refused before stopping services"
+else
+  echo "Trusted database fingerprint unchanged; skipping migration"
 fi
 snapshot=$(mktemp -d "$backup_root/deploy-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
 services=(worker web api)
@@ -243,17 +243,6 @@ for file in "${files[@]}"; do
   fi
 done
 
-if (( needs_migration )); then
-  runuser -u postgres -- pg_dump --format=custom --dbname="$database_target" \
-    | python3 -I "$capacity_script" dump-stream "$snapshot/database.dump.partial" "$dump_budget"
-  pg_restore --list "$snapshot/database.dump.partial" >/dev/null
-  chmod 0600 "$snapshot/database.dump.partial"; mv "$snapshot/database.dump.partial" "$snapshot/database.dump"
-else
-  echo "Trusted database fingerprint unchanged; skipping backup and migration"
-fi
-if (( needs_migration )); then
-  guard_database init || die "Post-backup database space check refused before stopping services"
-fi
 if [[ ! -d "$release_dir" ]]; then
   chown -R root:root -- "$staging"
   find "$staging" -type d -exec chmod =755 {} +
@@ -308,7 +297,6 @@ rollback() {
       if mv -T -- "$snapshot" "$recovery"; then snapshot=$recovery; fi
       echo "Application rollback incomplete. Inspect $snapshot; no database was restored." >&2
     fi
-    if [[ -f "$snapshot/database.dump" ]]; then echo "Database backup (not restored): $snapshot/database.dump" >&2; fi
   fi
   rm -rf -- "$staging"
   if (( ! rollback_failed && ! capacity_blocked )); then
@@ -376,7 +364,6 @@ if [[ -n "$previous" && "$previous" != "$release_dir" ]]; then
 fi
 committed=1
 echo "Successfully deployed $revision"
-if [[ -f "$snapshot/database.dump" ]]; then echo "Database backup: $snapshot/database.dump"; fi
 
 # Auxiliary jobs are post-commit. Their failure must not partially roll back a healthy application.
 if python3 -I "$release_dir/scripts/install-nightly.py" "$release_dir/scripts/db-diagnostics.py" /usr/local/sbin/ip-list-db-diagnostics \

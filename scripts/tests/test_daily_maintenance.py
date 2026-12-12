@@ -74,15 +74,14 @@ CREATE TABLE cf_results(id int);
             result = subprocess.run(['bash', str(SCRIPTS / 'daily-maintenance.sh')],
                                     env=env, text=True, capture_output=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(len(list(Path(backups).glob('*.dump'))), 1)
+            self.assertEqual(list(Path(backups).iterdir()), [])
             self.assertLess(int(sql("SELECT pg_relation_size('node_ip_pool');")), before // 2)
             self.assertEqual(sql('SELECT count(*) FROM node_ip_pool;'), '16000')
             self.assertEqual(sql('SELECT id FROM node_scan_rounds ORDER BY id;'), '2\n3')
             self.assertEqual(sql('SELECT count(*) FROM dns_sync_runs;'), '20')
             self.assertEqual(sql('SELECT count(*) FROM latency_probe_results;'), '1')
             self.assertEqual(sql('SELECT count(*) FROM latency_probe_rollups;'), '1')
-            # A second run keeps the same data and does not make another backup.
             result = subprocess.run(['bash', str(SCRIPTS / 'daily-maintenance.sh')],
                                     env=env, text=True, capture_output=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(len(list(Path(backups).glob('*.dump'))), 1)
+            self.assertEqual(list(Path(backups).iterdir()), [])

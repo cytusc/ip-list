@@ -87,15 +87,12 @@ MOCK
 cat > "$jail/sim/bin/systemd-run" <<'MOCK'
 #!/bin/bash
 case "$*" in
-  *"capacity_guard.py database deploy"*) printf 'host=/run/postgresql port=5432 dbname=fixture user=postgres\t67108864\n';;
   *"capacity_guard.py database init"*) [[ ! -e /sim/fail-capacity ]];;
   *"-init") echo init >> /sim/inits;;
   *) exit 3;;
 esac
 MOCK
-printf '#!/bin/bash\necho fake-dump\n' > "$jail/sim/bin/runuser"
-printf '#!/bin/bash\ntest -s "${@: -1}"\n' > "$jail/sim/bin/pg_restore"
-printf '#!/bin/bash\nexit 1\n' > "$jail/sim/bin/pg_dump"
+printf '#!/bin/bash\nexit 1\n' > "$jail/sim/bin/runuser"
 printf '#!/bin/bash\nexit 2\n' > "$jail/sim/bin/psql"
 printf '#!/bin/bash\nexit 0\n' > "$jail/sim/bin/sleep"
 chmod +x "$jail"/sim/bin/*

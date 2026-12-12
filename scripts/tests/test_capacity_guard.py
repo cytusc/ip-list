@@ -162,9 +162,6 @@ with open('trace','a') as f: print('GUARD '+ ' '.join(sys.argv[1:3]),file=f)
 if sys.argv[1]=='lock-dir': print('lock.fixture')
 elif sys.argv[1]=='database':
     if sys.argv[2]==os.environ['FAIL_PHASE']: sys.exit(1)
-    if sys.argv[2]=='backup': print(32768)
-elif sys.argv[1]=='dump-stream':
-    with open(sys.argv[2],'xb') as f: f.write(sys.stdin.buffer.read())
 """)
             cmds={
                 "flock":"exit 0",
@@ -175,7 +172,7 @@ sql=$(cat); if [[ "$sql" == *"SELECT c.relname"* ]]; then echo 'node_ip_pool'; e
             }
             for name,data in cmds.items():
                 p=root/"bin"/name; p.write_bytes(("#!/usr/bin/env bash\n"+data+"\n").encode()); p.chmod(0o755)
-            for i,phase in enumerate(("retention","backup","full","none")):
+            for i,phase in enumerate(("retention","full","none")):
                 (root/"trace").write_bytes(b"")
                 dest=root/("backups"+str(i))
                 env={**os.environ,"FAIL_PHASE":phase,"MAINTENANCE_BACKUP_DIR":str(dest),
@@ -186,5 +183,7 @@ sql=$(cat); if [[ "$sql" == *"SELECT c.relname"* ]]; then echo 'node_ip_pool'; e
                 with self.subTest(phase=phase):
                     self.assertEqual(run.returncode==0,phase=="none",trace+run.stderr)
                     self.assertEqual("RETENTION" in trace,phase!="retention")
-                    self.assertEqual("DUMP" in trace,phase in ("full","none"))
+                    self.assertNotIn("DUMP",trace)
+                    self.assertNotIn("VERIFY",trace)
+                    self.assertFalse(dest.exists())
                     self.assertEqual("VACUUM (FULL" in trace,phase=="none")

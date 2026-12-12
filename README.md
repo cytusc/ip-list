@@ -120,7 +120,7 @@ go -C backend run ./cmd/latency-probe select-urltest -node-file ../node.txt -ip-
 
 数据库每日维护使用 `scripts/daily-maintenance.sh` 和 `scripts/systemd/ip-list-daily-maintenance.*`。将脚本安装到 `/usr/local/sbin/ip-list-daily-maintenance`（0755），单元安装到 `/etc/systemd/system/`，执行 `systemctl daemon-reload && systemctl enable --now ip-list-daily-maintenance.timer`。服务以 postgres 用户连接本机 ipguard 数据库，需要 PostgreSQL contrib 中的 pgstattuple 扩展。
 
-每天北京时间 05:00 清理超过 24 小时的已结束或中断扫描记录、超过 24 小时的探针采样及汇总，DNS 同步日志保留最近 20 次，然后执行 VACUUM/ANALYZE。当前 IP 池、配置和活跃扫描保留。大表本体超过 64 MB 且空闲比例达到 50% 时，先备份数据库，再执行 VACUUM FULL 回收磁盘；相关查询可能短暂等待，获取表锁超过 2 秒则失败退出，单条语句最多 120 秒。备份存放在 `/var/lib/postgresql/ip-list-maintenance`，成功重整后保留最近 3 份。停机错过维护时间后会补执行，日志可通过 `journalctl -u ip-list-daily-maintenance` 查看。
+每天北京时间 05:00 清理超过 24 小时的已结束或中断扫描记录、超过 24 小时的探针采样及汇总，DNS 同步日志保留最近 20 次，然后执行 VACUUM/ANALYZE。当前 IP 池、配置和活跃扫描保留。大表本体超过 64 MB 且空闲比例达到 50% 时，逐表检查空间后执行 VACUUM FULL，不生成数据库备份。获取表锁超过 2 秒则失败退出，单条语句最多 120 秒。停机错过维护时间后会补执行，日志可通过 `journalctl -u ip-list-daily-maintenance` 查看。
 
 旧网段管理、定时扫描和手动巡检已下线。发布会停用 `ip-list-daily-scan.timer`，不删除旧网段、现有 IP 池、检测记录或 DNS 配置。
 
@@ -257,7 +257,7 @@ npm run test:e2e
 
 ## 生产构建
 
-已配置 GitHub Actions：推送 `main` 后自动在 GitHub 构建完整 Linux x64 发布包并部署，服务器无需再次编译。发布包包含 Next.js 静态导出（`out/`）、Rust 控制面、Go worker 和各平台探针下载程序，不再包含 Node 运行时或 Go 控制面。配置、数据库备份及恢复方式见 [CI/CD 部署说明](docs/cicd.md)。
+推送 `main` 后自动在 GitHub 构建完整 Linux x64 发布包并部署，服务器无需再次编译。发布包包含 Next.js 静态导出（`out/`）、Rust 控制面、Go worker 和各平台探针下载程序，不再包含 Node 运行时或 Go 控制面。部署不备份数据库。配置、迁移及应用回滚方式见 [CI/CD 部署说明](docs/cicd.md)。
 
 手动从源码构建（在 Linux x64 上交叉/本机构建 Rust 后）：
 

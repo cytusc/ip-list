@@ -10,8 +10,7 @@ here=$(dirname "$(realpath -e -- "$0")")
 guard="$here/capacity_guard.py"
 [[ -f "$guard" ]] || guard="$here/ip-list-capacity-guard"
 shared_lock=$(python3 -I "$guard" lock-dir)
-exec 8<"$shared_lock"; flock -xn 8 || { echo "Release/backup/maintenance lock busy" >&2; exit 1; }
-# Fail before retention DELETE, ordinary VACUUM, extension creation or FULL/dump writes.
+exec 8<"$shared_lock"; flock -xn 8 || { echo "Release/maintenance lock busy" >&2; exit 1; }
 python3 -I "$guard" database retention
 
 "${psql_cmd[@]}" <<'SQL'
@@ -38,16 +37,6 @@ ORDER BY pg_total_relation_size(c.oid) DESC, c.relname;
 SQL
 )
 if [[ -n "$tables" ]]; then
-  backup_dir=${MAINTENANCE_BACKUP_DIR:-/var/lib/postgresql/ip-list-maintenance}
-  largest=${tables%%$'\n'*}
-  dump_budget=$(python3 -I "$guard" database backup --backup "$backup_dir" --table "$largest")
-  [[ "$dump_budget" =~ ^[1-9][0-9]*$ ]] || { echo "Invalid backup estimate" >&2; exit 1; }
-  mkdir -p "$backup_dir"
-  backup="$backup_dir/maintenance-$(date -u +%Y%m%dT%H%M%SZ).dump"
-  pg_dump -Fc | python3 -I "$guard" dump-stream "$backup.partial" "$dump_budget"
-  pg_restore --list "$backup.partial" >/dev/null
-  mv "$backup.partial" "$backup"
-  echo "Database backup: $backup"
   while IFS= read -r table; do
     case "$table" in
       node_ip_pool|cf_ip_pool|cf_results)
@@ -57,9 +46,6 @@ if [[ -n "$tables" ]]; then
       *) echo "Unexpected table: $table" >&2; exit 1 ;;
     esac
   done <<< "$tables"
-  shopt -s nullglob
-  backups=("$backup_dir"/maintenance-*.dump)
-  for ((i=0; i<${#backups[@]}-3; i++)); do rm -- "${backups[i]}"; done
 fi
 "${psql_cmd[@]}" -c 'SELECT pg_size_pretty(pg_database_size(current_database())) AS database_size;'
 echo 'Daily database maintenance completed'
