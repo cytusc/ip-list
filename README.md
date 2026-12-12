@@ -86,7 +86,11 @@ go -C backend run ./cmd/latency-probe select-urltest -node-file ../node.txt -ip-
 
 每个 IP 在同一物理网卡上配对测三轮 ICMP Ping 和 Mihomo URLTest。三轮共用该 IP 的代理实例，允许复用 gRPC 连接。URLTest 使用 `http://cp.cloudflare.com/generate_204` 和 Mihomo 默认 gRPC User-Agent，连接地址替换为候选 IP，TLS SNI 和 gRPC 服务名沿用分享链接。存在多个物理网卡时用 `-interface` 指定出口。
 
-跳过失败的样本，按有效配对的绝对差值取中间一组（两组时取较大差值）。该组 Ping 还须达到 `-country` 对应地区的绿色门槛（如香港不超过 50 ms），且 Ping 与 URLTest 差值不超过 40 ms。入选 IP 按 URLTest 延迟输出为 CSV，包含代表配对的两个延迟、差值和有效配对数。加 `-all` 可查看所有测得有效配对的 IP 及其差值。
+跳过失败的样本，按有效配对的绝对差值取中间一组（两组时取较大差值）。该组 Ping 须达到候选 IP 所在地区的绿色门槛，且 Ping 与 URLTest 的绝对差值不超过 40 ms。港澳为 50 ms，台湾为 60 ms，日韩为 70 ms，新加坡为 80 ms，马来西亚、泰国、越南、菲律宾、印度尼西亚、柬埔寨、老挝、缅甸、文莱和东帝汶为 100 ms，英国等其余地区为 200 ms。
+
+美国候选按地理位置分批，使用 `-country US -region Virginia -city Ashburn` 之类的参数。美国西部、中部和东部分别为 160、180 和 200 ms，缺少或无法识别位置时用 160 ms。每批使用对应地区的节点链接。电信和联通各自运行后，取两边入选 IP 的交集。
+
+入选 IP 按 URLTest 延迟输出为 CSV，包含代表配对的两个延迟、差值和有效配对数。加 `-all` 可查看所有测得有效配对的 IP 及其差值。
 
 ## 每日维护
 

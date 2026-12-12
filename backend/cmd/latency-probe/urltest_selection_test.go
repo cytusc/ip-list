@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/netip"
 	"testing"
+
+	"ipguard/backend/internal/ipguard"
 )
 
 func TestURLTestSelectionPairs(t *testing.T) {
@@ -48,17 +50,32 @@ func TestURLTestSelectionPairs(t *testing.T) {
 				return delay, nil
 			}
 			pair, count := measureURLTestPairs(ip, ping, urlTest)
-			if pair != test.wantPair || count != test.wantCount || pair.closeToPing(countryPingLimit("HK")) != test.wantMatch {
-				t.Fatalf("pair=%+v count=%d selected=%t", pair, count, pair.closeToPing(countryPingLimit("HK")))
+			if pair != test.wantPair || count != test.wantCount || pair.closeToPing(ipguard.PingGreenLimit("HK", "", "")) != test.wantMatch {
+				t.Fatalf("pair=%+v count=%d selected=%t", pair, count, pair.closeToPing(ipguard.PingGreenLimit("HK", "", "")))
 			}
 		})
 	}
 }
 
 func TestURLTestCountryPingLimit(t *testing.T) {
-	for country, want := range map[string]float64{"HK": 50, "MO": 50, "TW": 60, "JP": 70, "KR": 70, "SG": 80, "MY": 100, "US": 160, "GB": 200} {
-		if got := countryPingLimit(country); got != want {
-			t.Errorf("%s: got %.0f, want %.0f", country, got, want)
+	for _, test := range []struct {
+		country, region, city string
+		want                  float64
+	}{
+		{" hk ", "", "", 50}, {"MO", "", "", 50}, {"TW", "", "", 60},
+		{"JP", "", "", 70}, {"KR", "", "", 70}, {"SG", "", "", 80},
+		{"MY", "", "", 100}, {"TH", "", "", 100}, {"GB", "", "", 200},
+		{"US", "", "", 160}, {"US", "", "Los Angeles", 160},
+		{"US", " IL ", "", 180}, {"US", "Virginia", "Ashburn", 200},
+	} {
+		limit := ipguard.PingGreenLimit(test.country, test.region, test.city)
+		if limit != test.want {
+			t.Errorf("%s %s %s: got %.0f, want %.0f", test.country, test.region, test.city, limit, test.want)
+		}
+		if !(urlTestPair{limit, limit + 40}).closeToPing(limit) ||
+			(urlTestPair{limit + 1, limit + 35}).closeToPing(limit) ||
+			(urlTestPair{limit, limit + 41}).closeToPing(limit) {
+			t.Errorf("%s %s %s: Ping and URLTest boundaries at %.0f ms", test.country, test.region, test.city, limit)
 		}
 	}
 }
