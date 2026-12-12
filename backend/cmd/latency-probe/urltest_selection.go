@@ -19,10 +19,7 @@ import (
 	"ipguard/backend/internal/ipguard"
 )
 
-const (
-	urlTestMaxGapMS = 40
-	selectionURL    = "http://cp.cloudflare.com/generate_204"
-)
+const selectionURL = "http://cp.cloudflare.com/generate_204"
 
 type urlTestPair struct {
 	pingMS, urlMS float64
@@ -30,8 +27,8 @@ type urlTestPair struct {
 
 func (pair urlTestPair) gap() float64 { return math.Abs(pair.urlMS - pair.pingMS) }
 
-func (pair urlTestPair) closeToPing(maxPingMS float64) bool {
-	return pair.pingMS > 0 && pair.pingMS <= maxPingMS && pair.urlMS > 0 && pair.gap() <= urlTestMaxGapMS
+func (pair urlTestPair) closeToPing(maxPingMS, maxGapMS float64) bool {
+	return pair.pingMS > 0 && pair.pingMS <= maxPingMS && pair.urlMS > 0 && pair.gap() <= maxGapMS
 }
 
 func runURLTestSelection(args []string, output io.Writer) error {
@@ -53,7 +50,7 @@ func runURLTestSelection(args []string, output io.Writer) error {
 	if *linkFile == "" || *ipFile == "" || len(code) != 2 || code[0] < 'A' || code[0] > 'Z' || code[1] < 'A' || code[1] > 'Z' || flags.NArg() != 0 {
 		return fmt.Errorf("使用 select-urltest -node-file <节点文件> -ip-file <候选文件> -country <国家代码> [-region <州或地区>] [-city <城市>] [-interface <网卡>] [-all]")
 	}
-	maxPingMS := ipguard.PingGreenLimit(code, *region, *city)
+	maxPingMS, maxGapMS := ipguard.URLTestLimits(code, *region, *city)
 	node, err := os.ReadFile(*linkFile)
 	if err != nil {
 		return err
@@ -89,7 +86,7 @@ func runURLTestSelection(args []string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	log.Printf("出口 %s，地区 %s Ping 上限 %.0f ms，%d 个候选，每个 IP 测 3 轮", iface.Name, strings.TrimSpace(code+" "+*region+" "+*city), maxPingMS, len(targets))
+	log.Printf("出口 %s，地区 %s Ping 上限 %.0f ms，差值上限 %.0f ms，%d 个候选，每个 IP 测 3 轮", iface.Name, strings.TrimSpace(code+" "+*region+" "+*city), maxPingMS, maxGapMS, len(targets))
 	type result struct {
 		ip      netip.Addr
 		median  urlTestPair
@@ -132,7 +129,7 @@ func runURLTestSelection(args []string, output io.Writer) error {
 			continue
 		}
 		measured++
-		matched := item.median.closeToPing(maxPingMS)
+		matched := item.median.closeToPing(maxPingMS, maxGapMS)
 		if matched {
 			selected++
 		}
@@ -142,7 +139,7 @@ func runURLTestSelection(args []string, output io.Writer) error {
 			}
 		}
 	}
-	log.Printf("入选 %d/%d，Ping 超过 %.0f ms 或差值超过 %d ms %d 个，无有效配对 %d 个", selected, len(targets), maxPingMS, urlTestMaxGapMS, measured-selected, len(targets)-measured)
+	log.Printf("入选 %d/%d，Ping 超过 %.0f ms 或差值超过 %.0f ms %d 个，无有效配对 %d 个", selected, len(targets), maxPingMS, maxGapMS, measured-selected, len(targets)-measured)
 	return nil
 }
 
