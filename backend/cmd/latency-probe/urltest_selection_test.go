@@ -56,6 +56,53 @@ func TestURLTestBatch(t *testing.T) {
 	}
 }
 
+func TestURLTestReportRetry(t *testing.T) {
+	if !retryableReportError(context.DeadlineExceeded) || retryableReportError(context.Canceled) {
+		t.Fatal("only a deadline should retry among context errors")
+	}
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusConflict} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var reports []ipguard.URLTestReport
+			claims, measurements := 0, 0
+			sample := ipguard.URLTestSample{IP: "192.0.2.1", Ping: 20, Delay: 40}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/claim" {
+					claims++
+					json.NewEncoder(w).Encode(ipguard.URLTestTask{Batch: "original", Targets: []ipguard.URLTestTarget{{IP: sample.IP, Node: "vmess://template"}}})
+					return
+				}
+				var report ipguard.URLTestReport
+				if r.URL.Path != "/results" || json.NewDecoder(r.Body).Decode(&report) != nil {
+					t.Error("invalid report")
+				}
+				reports = append(reports, report)
+				if len(reports) == 1 {
+					w.WriteHeader(status)
+				}
+			}))
+			client := server.Client()
+			client.Timeout = time.Second
+			_, err := runURLTestBatch(client, server.URL+"/", "test", "vmess", func(ipguard.URLTestTask) ([]ipguard.URLTestSample, error) {
+				measurements++
+				return []ipguard.URLTestSample{sample}, nil
+			})
+			server.Close()
+			want := 2
+			if status == http.StatusConflict {
+				want = 1
+			}
+			if claims != 1 || measurements != 1 || len(reports) != want || (err != nil) != (status == http.StatusConflict) {
+				t.Fatalf("claims=%d measurements=%d reports=%d err=%v", claims, measurements, len(reports), err)
+			}
+			for _, report := range reports {
+				if report.Batch != "original" || len(report.Samples) != 1 || report.Samples[0] != sample {
+					t.Fatal("report changed on retry")
+				}
+			}
+		})
+	}
+}
+
 func TestURLTestSelectionPairs(t *testing.T) {
 	ip := netip.MustParseAddr("192.0.2.1")
 	tests := []struct {

@@ -318,6 +318,12 @@ func writeBatches(path string, batches []resultBatch) error {
 	return os.Rename(file.Name(), path)
 }
 
+func retryableReportError(err error) bool {
+	var networkErr net.Error
+	return err != nil && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		(errors.As(err, &networkErr) && networkErr.Timeout()) || strings.HasPrefix(err.Error(), "HTTP 5"))
+}
+
 func flushPending(path string, client *http.Client, base, token string, retryDelay time.Duration) error {
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
@@ -340,9 +346,7 @@ func flushPending(path string, client *http.Client, base, token string, retryDel
 				log.Printf("探针配置已变更，停止补传旧模式：%v", err)
 				break
 			}
-			var networkErr net.Error
-			if retryDelay <= 0 || !(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-				(errors.As(err, &networkErr) && networkErr.Timeout()) || strings.HasPrefix(err.Error(), "HTTP 5")) {
+			if retryDelay <= 0 || !retryableReportError(err) {
 				return err
 			}
 			log.Printf("待补传批次保留：%v", err)

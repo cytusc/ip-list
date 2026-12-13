@@ -171,6 +171,7 @@ func urlTestLoop(client *http.Client, base, token string) {
 
 func runURLTestBatch(client *http.Client, endpoint, token, protocol string, measure func(ipguard.URLTestTask) ([]ipguard.URLTestSample, error)) (time.Duration, error) {
 	var task ipguard.URLTestTask
+	deadline := time.Now().Add(3 * time.Minute)
 	query := "?protocol=" + protocol + "&quality=1"
 	if err := requestJSON(client, http.MethodPost, endpoint+"claim"+query, token, nil, &task); err != nil {
 		return 0, err
@@ -191,7 +192,17 @@ func runURLTestBatch(client *http.Client, endpoint, token, protocol string, meas
 		return 0, err
 	}
 	report := ipguard.URLTestReport{Batch: task.Batch, Samples: samples}
-	return 5 * time.Second, requestJSON(client, http.MethodPost, endpoint+"results"+query, token, report, nil)
+	for attempt := 1; ; attempt++ {
+		err = requestJSON(client, http.MethodPost, endpoint+"results"+query, token, report, nil)
+		if err == nil && attempt > 1 {
+			log.Printf("%s 优选测速结果补传成功，第 %d 次提交", protocol, attempt)
+		}
+		backoff := time.Duration(attempt) * time.Second
+		if attempt >= 3 || !retryableReportError(err) || client.Timeout <= 0 || time.Until(deadline) <= backoff+client.Timeout {
+			return 5 * time.Second, err
+		}
+		time.Sleep(backoff)
+	}
 }
 
 func measureURLTestTask(task ipguard.URLTestTask) ([]ipguard.URLTestSample, error) {
