@@ -151,7 +151,9 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
  AND NOT ($5 AND q.recheck_requested))
  AND (u.assigned_at IS NULL OR (u.country,u.node_hash) IS DISTINCT FROM (s.country,n.node_hash)
       OR ((u.batch IS NULL OR u.assigned_at < now()-interval '3 minutes') AND CASE
-          WHEN u.measured_at IS NULL THEN u.batch IS NOT NULL OR u.assigned_at < now()-interval '30 minutes'
+          WHEN u.measured_at IS NULL THEN u.batch IS NOT NULL OR u.assigned_at < now()-CASE
+              WHEN u.last_quality_attempt @> '{"paired":0,"failures":{"probe":0}}' THEN interval '6 hours'
+              ELSE interval '30 minutes' END
           WHEN s.ip=n.fixed_ip THEN true
           ELSE u.measured_at < now()-CASE WHEN u.ping_ms>0 AND u.urltest_ms>0 THEN interval '20 hours' ELSE interval '6 hours' END
       END))
@@ -161,6 +163,7 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
  SELECT $2,c.ip,c.country,c.node_hash,j.batch,now() FROM candidates c CROSS JOIN job j
  ON CONFLICT(probe_id,ip) DO UPDATE SET country=excluded.country,node_hash=excluded.node_hash,
  batch=excluded.batch,assigned_at=now(),
+ last_quality_attempt=CASE WHEN (old.country,old.node_hash)=(excluded.country,excluded.node_hash) THEN old.last_quality_attempt END,
  measured_at=CASE WHEN (old.country,old.node_hash)=(excluded.country,excluded.node_hash) THEN old.measured_at END
  WHERE old.xmin=(SELECT version FROM candidates WHERE ip=excluded.ip)
  RETURNING ip,country,batch
@@ -206,7 +209,8 @@ func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
 	type measurement struct {
 		URLTestSample
 		qualitySummary
-		Hash string `json:"node_hash,omitempty"`
+		Hash     string           `json:"node_hash,omitempty"`
+		Failures *QualityFailures `json:"failures,omitempty"`
 	}
 	values := make([]measurement, len(report.Samples))
 	var fixed map[string]string
@@ -258,10 +262,11 @@ func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
 		}
 		values[index].Hash = fixed[ip]
 		values[index].qualitySummary = summary
+		values[index].Failures = sample.Quality.Failures
 		values[index].Quality = nil
 	}
 	result, err := a.db.Exec(r.Context(), `
- WITH samples AS (SELECT * FROM jsonb_to_recordset($3::jsonb) AS x(ip inet,ping_ms float8,urltest_ms int,node_hash text,
+ WITH samples AS (SELECT * FROM jsonb_to_recordset($3::jsonb) AS x(ip inet,ping_ms float8,urltest_ms int,node_hash text,failures jsonb,
  paired int,ping_p50_ms float8,ping_p95_ms float8,urltest_p50_ms float8,urltest_p95_ms float8,gap_p50_ms float8,gap_p95_ms float8,downloads int,speed_mib_s float8)),
  matched AS (SELECT x.* FROM `+cfg.table+` u JOIN samples x ON u.ip=x.ip
  WHERE u.probe_id=$1 AND u.batch=$2 AND (x.node_hash IS NULL OR x.node_hash=u.node_hash)
@@ -276,6 +281,8 @@ func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
  gap_p50_ms=excluded.gap_p50_ms,gap_p95_ms=excluded.gap_p95_ms,downloads=excluded.downloads,speed_mib_s=excluded.speed_mib_s
  WHERE route_quality.recheck_requested AND (excluded.downloads>0 OR route_quality.downloads=0))
  UPDATE `+cfg.table+` u SET batch=NULL,measured_at=CASE WHEN m.node_hash IS NULL THEN now() END,
+ last_quality_attempt=CASE WHEN m.node_hash IS NOT NULL THEN jsonb_build_object(
+ 'reported_at',now(),'paired',m.paired,'downloads',m.downloads,'failures',m.failures) END,
  ping_ms=CASE WHEN m.node_hash IS NULL THEN m.ping_ms END,urltest_ms=CASE WHEN m.node_hash IS NULL THEN m.urltest_ms END
  FROM matched m WHERE u.probe_id=$1 AND u.ip=m.ip AND u.batch=$2
  AND (SELECT count(*) FROM matched)=$4`, id, report.Batch, values, len(values), cfg.protocol)

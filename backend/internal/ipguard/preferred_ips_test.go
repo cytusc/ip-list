@@ -246,11 +246,18 @@ func TestPreferredWorkflow(t *testing.T) {
 		if err := json.Unmarshal([]byte(call("claim?quality=1", tokens[0], nil, 200)), &fixed); err != nil || len(fixed.Targets) != 1 || !fixed.Targets[0].Quality {
 			t.Fatal(err, fixed)
 		}
-		sample := URLTestSample{IP: "192.0.2.1", Quality: &QualityMeasurements{Pairs: make([]QualityPair, 5)}}
+		sample := URLTestSample{IP: "192.0.2.1", Quality: &QualityMeasurements{Pairs: make([]QualityPair, 5), Failures: &QualityFailures{NoReply: 3, URLTest: 2}}}
 		if valid {
 			sample.Quality = measurements
 		}
 		call("results", tokens[0], URLTestReport{fixed.Batch, []URLTestSample{sample}}, 200)
+		if !valid {
+			exec(`UPDATE urltest_results SET assigned_at=now()-interval '31 minutes' WHERE ip='192.0.2.1'`)
+			var retry URLTestTask
+			if err := json.Unmarshal([]byte(call("claim?quality=1", tokens[0], nil, 200)), &retry); err != nil || len(retry.Targets) != 0 {
+				t.Fatal("zero pairs retried too early", err, retry)
+			}
+		}
 		check(true)
 		exec(`UPDATE urltest_results SET assigned_at=now()-interval '2 days' WHERE ip='192.0.2.1'`)
 	}
@@ -296,8 +303,23 @@ func TestFixedQuality(t *testing.T) {
 		t.Fatal("missing VMess address")
 	}
 	count := 0
-	got, err := MeasureFixedQuality(node, "", "", func() (float64, bool, error) { count++; return 0, false, nil })
-	if err != nil || count != 5 || len(got.Speeds) != 0 {
+	got, err := MeasureFixedQuality(node, "", "", func() (float64, bool, error) {
+		count++
+		if count == 1 {
+			return 0, false, context.Canceled
+		}
+		return 0, false, nil
+	})
+	if err != nil || count != 5 || len(got.Speeds) != 0 || *got.Failures != (QualityFailures{Probe: 1, NoReply: 4}) {
 		t.Fatal(count, err)
+	}
+	if _, valid := got.summarize(); !valid {
+		t.Fatal("valid failure counts rejected")
+	}
+	for _, failures := range []QualityFailures{{NoReply: 4}, {Probe: -1, NoReply: 4, URLTest: 2}, {URLTest: 6}} {
+		got.Failures = &failures
+		if _, valid := got.summarize(); valid {
+			t.Fatal("invalid failure counts accepted", failures)
+		}
 	}
 }

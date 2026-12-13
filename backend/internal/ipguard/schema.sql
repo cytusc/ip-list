@@ -194,6 +194,8 @@ CREATE TABLE IF NOT EXISTS vmess_urltest_results (
  LIKE urltest_results INCLUDING ALL,
  FOREIGN KEY(probe_id) REFERENCES latency_probes(id) ON DELETE CASCADE
 );
+ALTER TABLE urltest_results ADD COLUMN IF NOT EXISTS last_quality_attempt jsonb;
+ALTER TABLE vmess_urltest_results ADD COLUMN IF NOT EXISTS last_quality_attempt jsonb;
 CREATE TABLE IF NOT EXISTS latency_probe_results (
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  probe_id uuid NOT NULL REFERENCES latency_probes(id) ON DELETE CASCADE,

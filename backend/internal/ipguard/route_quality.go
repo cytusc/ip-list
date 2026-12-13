@@ -14,8 +14,15 @@ type QualityPair struct {
 }
 
 type QualityMeasurements struct {
-	Pairs  []QualityPair `json:"pairs"`
-	Speeds []float64     `json:"speeds"`
+	Pairs    []QualityPair    `json:"pairs"`
+	Speeds   []float64        `json:"speeds"`
+	Failures *QualityFailures `json:"failures,omitempty"`
+}
+
+type QualityFailures struct {
+	Probe   int `json:"probe"`
+	NoReply int `json:"no_reply"`
+	URLTest int `json:"urltest"`
 }
 
 type qualitySummary struct {
@@ -53,6 +60,12 @@ func (measurements QualityMeasurements) summarize() (qualitySummary, bool) {
 		gaps = append(gaps, math.Abs(pair.Ping-float64(pair.Delay)))
 	}
 	result.Paired = len(pings)
+	if failures := measurements.Failures; failures != nil {
+		if failures.Probe < 0 || failures.Probe > 5 || failures.NoReply < 0 || failures.NoReply > 5 ||
+			failures.URLTest < 0 || failures.URLTest > 5 || failures.Probe+failures.NoReply+failures.URLTest+result.Paired != 5 {
+			return result, false
+		}
+	}
 	if result.Paired < 3 {
 		return result, len(measurements.Speeds) == 0
 	}
@@ -81,20 +94,27 @@ func MeasureFixedQuality(raw, iface, target string, ping func() (float64, bool, 
 	if err != nil {
 		return nil, err
 	}
+	measurements := QualityMeasurements{Pairs: make([]QualityPair, 5), Failures: &QualityFailures{}}
 	factory, err := NewURLTestProbe(raw, iface)
 	if err != nil {
-		return nil, err
+		measurements.Failures.Probe = len(measurements.Pairs)
+		return &measurements, nil
 	}
-	measurements := QualityMeasurements{Pairs: make([]QualityPair, 5)}
 	paired := 0
 	for index := range measurements.Pairs {
 		delay, ok, err := ping()
-		if err != nil || !ok || !(delay > 0 && delay <= 60000) {
+		if err != nil || (ok && !(delay > 0 && delay <= 60000)) {
+			measurements.Failures.Probe++
+			continue
+		}
+		if !ok {
+			measurements.Failures.NoReply++
 			continue
 		}
 		proxy, err := factory(ip)
 		if err != nil {
-			return nil, err
+			measurements.Failures.Probe++
+			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		urlMS, err := MeasureProxyURLTest(ctx, proxy, target)
@@ -104,6 +124,8 @@ func MeasureFixedQuality(raw, iface, target string, ping func() (float64, bool, 
 			pair := &measurements.Pairs[index]
 			pair.Ping, pair.Delay = delay, urlMS
 			paired++
+		} else {
+			measurements.Failures.URLTest++
 		}
 	}
 	if paired >= 3 {
