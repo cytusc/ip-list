@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"net/url"
 	"time"
 )
@@ -48,6 +49,10 @@ func (task Task) Check(ctx context.Context, ip string, dialer *net.Dialer, trust
 		trace = &phaseTrace{}
 	}
 	result := Result{IP: ip, URL: target, CheckedAt: time.Now().UTC()}
+	if addr, err := netip.ParseAddr(ip); err != nil || !addr.Is4() {
+		result.ErrorKind = "http"
+		return result
+	}
 	parsed, err := url.Parse(target)
 	if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil {
 		result.ErrorKind = "http"
@@ -58,11 +63,11 @@ func (task Task) Check(ctx context.Context, ip string, dialer *net.Dialer, trust
 		port = "443"
 	}
 	transport := &http.Transport{TLSClientConfig: trust, DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			if trace != nil {
 				trace.enter("tcp_connect")
 			}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+			return dialer.DialContext(ctx, "tcp4", net.JoinHostPort(ip, port))
 		},
 	}
 	defer transport.CloseIdleConnections()

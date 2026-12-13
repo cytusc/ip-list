@@ -86,8 +86,9 @@ func TestDNSPendingLocationProjectionPreservesKeysAndPriority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertPendingDNSLocations(t, a, true, []string{"192.0.2.1", "192.0.2.11", "192.0.2.12", "192.0.2.9", "192.0.2.8", "192.0.2.7", "2001:db8::1"})
-	assertPendingDNSLocations(t, a, false, []string{"192.0.2.1", "192.0.2.11", "192.0.2.12", "2001:db8::1", "192.0.2.9", "192.0.2.8", "192.0.2.7"})
+	want := []string{"192.0.2.1", "192.0.2.11", "192.0.2.12", "192.0.2.9", "192.0.2.8", "192.0.2.7"}
+	assertPendingDNSLocations(t, a, true, want)
+	assertPendingDNSLocations(t, a, false, want)
 }
 
 func TestDNSPendingLocationProjectionLimitAfterOrdering(t *testing.T) {
@@ -104,11 +105,10 @@ func TestDNSPendingLocationProjectionLimitAfterOrdering(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	firstV4, firstV6 := []string{}, []string{}
+	firstV4 := []string{}
 	for i := 1; i <= 64; i++ {
 		firstV4 = append(firstV4, fmt.Sprintf("198.51.100.%d", i))
-		firstV6 = append(firstV6, fmt.Sprintf("2001:db8::%x", i))
 	}
 	assertPendingDNSLocations(t, a, true, firstV4)
-	assertPendingDNSLocations(t, a, false, firstV6)
+	assertPendingDNSLocations(t, a, false, firstV4)
 }

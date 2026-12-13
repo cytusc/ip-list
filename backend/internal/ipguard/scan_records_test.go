@@ -237,6 +237,12 @@ func TestScanNetworkProgress(t *testing.T) {
 				_, _ = db.Exec(ctx, "DELETE FROM node_ip_pool WHERE ip <<= $1::cidr", cidr)
 				_, _ = db.Exec(ctx, "DELETE FROM ip_blacklist WHERE ip <<= $1::cidr", cidr)
 			}()
+			if strings.Contains(cidr, ":") {
+				if got, err := a.scanNetworkProgress(ctx); err != nil || got != baseline {
+					t.Fatalf("unsupported range changed progress: %+v err=%v", got, err)
+				}
+				return
+			}
 			check := func(completed, pending int) {
 				t.Helper()
 				got, err := a.scanNetworkProgress(ctx)

@@ -98,6 +98,9 @@ func TestPatrolRedisLifecycle(t *testing.T) {
 		t.Fatal("test Redis has an active scan", err)
 	}
 	defer rdb.Del(context.Background(), scanKey(id), scanKey(id)+":cancel")
+	if _, err = a.db.Exec(ctx, `INSERT INTO node_scan_schedules(protocol,job_id,job) VALUES($1,$2,'{}')`, job.Protocol, id); err != nil {
+		t.Fatal(err)
+	}
 	if !a.savePatrol(&job) {
 		t.Fatal("initial save failed")
 	}
@@ -131,6 +134,11 @@ func TestPatrolRedisLifecycle(t *testing.T) {
 		return scanJob{}
 	}
 	first := wait(1)
+	var schedule scanJob
+	if err = a.db.QueryRow(ctx, `SELECT job FROM node_scan_schedules WHERE job_id=$1`, id).Scan(&schedule); err != nil ||
+		len(schedule.Results) != 0 || schedule.NextRunAt == nil || schedule.Completed != first.Completed || len(first.Results) != first.Total {
+		t.Fatalf("schedule=%+v live results=%d err=%v", schedule, len(first.Results), err)
+	}
 	if first.Total != 8 || first.Success != 1 || first.NextRunAt == nil || first.Input.Concurrency != 300 {
 		t.Fatalf("first discovery: %+v", first)
 	}

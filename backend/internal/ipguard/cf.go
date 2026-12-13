@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"math/big"
 	"net"
 	"net/http"
 	"net/netip"
@@ -49,11 +48,13 @@ func scanTargetsExcludingBlocks(cidrs, checked, dead []string) (int, iter.Seq[ne
 		if err != nil {
 			return 0, nil, err
 		}
-		builder.Remove(ip)
+		if ip.Is4() {
+			builder.Remove(ip)
+		}
 	}
 	for _, raw := range dead {
 		prefix, err := netip.ParsePrefix(raw)
-		if err != nil || prefix.Addr().Is4In6() {
+		if err != nil || !prefix.Addr().Is4() {
 			return 0, nil, errors.New("失效网段无效")
 		}
 		builder.RemovePrefix(prefix.Masked())
@@ -63,17 +64,17 @@ func scanTargetsExcludingBlocks(cidrs, checked, dead []string) (int, iter.Seq[ne
 		return 0, nil, err
 	}
 	prefixes := set.Prefixes()
-	count := new(big.Int)
+	var count uint64
 	for _, prefix := range prefixes {
-		count.Add(count, new(big.Int).Lsh(big.NewInt(1), uint(prefix.Addr().BitLen()-prefix.Bits())))
+		count += uint64(1) << (32 - prefix.Bits())
 	}
-	if count.Sign() == 0 && len(checked) == 0 {
+	if count == 0 && len(checked) == 0 {
 		return 0, nil, errors.New("请选择至少一个网段")
 	}
-	if !count.IsInt64() || uint64(count.Int64()) > uint64(^uint(0)>>1) {
+	if count > uint64(^uint(0)>>1) {
 		return 0, nil, errors.New("网段地址数量超出系统可表示范围")
 	}
-	return int(count.Int64()), func(yield func(netip.Addr) bool) {
+	return int(count), func(yield func(netip.Addr) bool) {
 		for _, prefix := range prefixes {
 			for ip := prefix.Addr(); ip.IsValid() && prefix.Contains(ip); ip = ip.Next() {
 				if !yield(ip) {
@@ -201,24 +202,24 @@ func (a *app) saveScanResults(ctx context.Context, j scanJob) error {
 // IPs for the domain, availability of the latest round, cumulative
 // availability, and the shared pool size. Older per-domain results predate the
 // round table, so they act as a fallback.
-const cfTargetStats = `(SELECT count(*) FROM cf_results r WHERE r.target_id=t.id AND r.available) AS available_count,
- (SELECT count(*) FROM cf_ip_pool WHERE available) AS shared_count,
+const cfTargetStats = `(SELECT count(*) FROM cf_results r WHERE r.target_id=t.id AND family(r.ip)=4 AND r.available) AS available_count,
+ (SELECT count(*) FROM cf_ip_pool WHERE family(ip)=4 AND available) AS shared_count,
  COALESCE(
   (SELECT round(100.0*success/NULLIF(total,0),2) FROM cf_target_rounds k WHERE k.target_id=t.id ORDER BY finished_at DESC LIMIT 1),
-  (SELECT round(100.0*count(*) FILTER (WHERE r.available)/NULLIF(count(*),0),2) FROM cf_results r WHERE r.target_id=t.id)
+  (SELECT round(100.0*count(*) FILTER (WHERE r.available)/NULLIF(count(*),0),2) FROM cf_results r WHERE r.target_id=t.id AND family(r.ip)=4)
  ) AS availability,
  COALESCE(
   (SELECT round(100.0*sum(success)/NULLIF(sum(total),0),2) FROM cf_target_rounds k WHERE k.target_id=t.id),
-  (SELECT round(100.0*count(*) FILTER (WHERE r.available)/NULLIF(count(*),0),2) FROM cf_results r WHERE r.target_id=t.id)
+  (SELECT round(100.0*count(*) FILTER (WHERE r.available)/NULLIF(count(*),0),2) FROM cf_results r WHERE r.target_id=t.id AND family(r.ip)=4)
  ) AS overall,
  (SELECT count(*) FROM cf_target_rounds k WHERE k.target_id=t.id) AS rounds,
  COALESCE(
   (SELECT sum(total) FROM cf_target_rounds k WHERE k.target_id=t.id),
-  (SELECT count(*) FROM cf_results r WHERE r.target_id=t.id)
+  (SELECT count(*) FROM cf_results r WHERE r.target_id=t.id AND family(r.ip)=4)
  ) AS checked_total,
  COALESCE(
   (SELECT sum(success) FROM cf_target_rounds k WHERE k.target_id=t.id),
-  (SELECT count(*) FROM cf_results r WHERE r.target_id=t.id AND r.available)
+  (SELECT count(*) FROM cf_results r WHERE r.target_id=t.id AND family(r.ip)=4 AND r.available)
  ) AS checked_success`
 
 func (a *app) listCFTargets(w http.ResponseWriter, r *http.Request) {
@@ -287,11 +288,12 @@ func (a *app) getCFTarget(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	search := r.URL.Query().Get("search")
-	p, ok := a.listPage(w, r, 20, `SELECT count(*) FROM cf_results WHERE target_id=$1 AND available AND ($2='' OR position($2 in host(ip))>0)`, id, search)
+	const results = ` FROM cf_results WHERE target_id=$1 AND family(ip)=4 AND available AND ($2='' OR position($2 in host(ip))>0)`
+	p, ok := a.listPage(w, r, 20, `SELECT count(*)`+results, id, search)
 	if !ok {
 		return
 	}
-	err = a.db.QueryRow(r.Context(), `WITH selected AS MATERIALIZED (SELECT ip,http_status,checked_at FROM cf_results WHERE target_id=$1 AND available AND ($2='' OR position($2 in host(ip))>0) ORDER BY ip LIMIT $3 OFFSET $4) SELECT COALESCE(json_agg(r),'[]') FROM (SELECT host(s.ip) AS ip,s.http_status,s.checked_at,COALESCE(info.asn,'') AS asn,COALESCE(info.provider,'') AS provider FROM selected s `+networkInfoJoin+` ORDER BY s.ip) r`, id, search, p.Size, p.Offset()).Scan(&items)
+	err = a.db.QueryRow(r.Context(), `WITH selected AS MATERIALIZED (SELECT ip,http_status,checked_at`+results+` ORDER BY ip LIMIT $3 OFFSET $4) SELECT COALESCE(json_agg(r),'[]') FROM (SELECT host(s.ip) AS ip,s.http_status,s.checked_at,COALESCE(info.asn,'') AS asn,COALESCE(info.provider,'') AS provider FROM selected s `+networkInfoJoin+` ORDER BY s.ip) r`, id, search, p.Size, p.Offset()).Scan(&items)
 	if err != nil {
 		dbError(w, err)
 		return

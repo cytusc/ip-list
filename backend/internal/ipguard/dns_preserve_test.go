@@ -31,13 +31,12 @@ func TestDNSPreservesEachRecordWithoutReplacement(t *testing.T) {
 			if !websiteUpdated {
 				t.Fatal("fixture must include a healthy website record")
 			}
-			// A healthy IPv4 replacement must not unlock deletion of IPv6.
 			candidates = append(candidates, dnsCandidate{IP: "47.243.169.208", Country: "HK", State: "healthy"})
 			for _, r := range dnsBuildPlan(c, candidates, remote, managed, false) {
 				if r.Name != "hk.reiiv.com" {
 					continue
 				}
-				if r.Type == "A" && (r.Action != "update" || !slices.Equal(r.Desired, []string{"47.243.169.208"})) || r.Type == "AAAA" && (r.Action != "hold" || !slices.Equal(r.Current, r.Desired)) {
+				if r.Type != "A" || r.Action != "update" || !slices.Equal(r.Desired, []string{"47.243.169.208"}) {
 					t.Fatalf("record families affected each other: %+v", r)
 				}
 			}

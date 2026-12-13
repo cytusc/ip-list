@@ -71,6 +71,44 @@ func TestASNScanSnapshotTimeoutRespectsLease(t *testing.T) {
 	}
 }
 
+func TestScanFinalRecordWrittenOnce(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	a.redis = redis.NewClient(&redis.Options{})
+	defer a.redis.Close()
+	ready := make(chan struct{})
+	close(ready)
+	a.redis.AddHook(asnScanSnapshotTimeout{failed: ready})
+	if _, err := a.db.Exec(ctx, `CREATE TABLE writes(job_id text);
+ CREATE FUNCTION count_finished() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN INSERT INTO writes VALUES(NEW.job_id); RETURN NEW; END $$;
+ CREATE TRIGGER count_finished AFTER INSERT OR UPDATE ON node_scan_rounds
+ FOR EACH ROW WHEN (NEW.finished_at IS NOT NULL) EXECUTE FUNCTION count_finished()`); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"empty", "failed"} {
+		input := scanInput{Concurrency: 1, Timeout: 1000, Source: "asn_region"}
+		job := scanJob{ID: id, Protocol: connectivityProtocol, ConfigHash: "stale", Input: input, Status: "running", StartedAt: time.Now()}
+		if id == "failed" {
+			job.Total = 1
+		}
+		if err := a.saveScanRecord(ctx, &job, nil); err != nil {
+			t.Fatal(err)
+		}
+		result := a.runScanTargets(ctx, job, input, map[string]any{"tls": true}, job.Total, func(yield func(netip.Addr) bool) {
+			if job.Total > 0 {
+				yield(netip.MustParseAddr("127.0.0.1"))
+			}
+		}, nil)
+		var writes, details int
+		err := a.db.QueryRow(ctx, `SELECT (SELECT count(*) FROM writes WHERE job_id=$1),jsonb_array_length(results)
+ FROM node_scan_rounds WHERE job_id=$1 AND status='completed'`, id).Scan(&writes, &details)
+		if err != nil || result.Status != "completed" || writes != 1 || details != job.Total {
+			t.Fatalf("%s: status=%s writes=%d details=%d err=%v", id, result.Status, writes, details, err)
+		}
+	}
+}
+
 func TestASNRegionScanCoverage(t *testing.T) {
 	a := paginationApp(t)
 	ctx := context.Background()

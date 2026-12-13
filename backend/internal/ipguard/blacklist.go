@@ -23,7 +23,7 @@ func canonicalIP(value string) (string, bool) {
 
 func (a *app) listBlacklist(w http.ResponseWriter, r *http.Request) {
 	search := r.URL.Query().Get("search")
-	where := " FROM ip_blacklist WHERE ($1='' OR position($1 in host(ip))>0)"
+	where := " FROM ip_blacklist WHERE family(ip)=4 AND ($1='' OR position($1 in host(ip))>0)"
 	p, ok := a.listPage(w, r, 50, "SELECT count(*)"+where, search)
 	if !ok {
 		return

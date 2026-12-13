@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-// Cloudflare's DNS API stores each A/AAAA value as a separate record. The
+// Cloudflare's DNS API stores each A value as a separate record. The
 // worker's plan model treats one name/type as one record set, so reads are
 // aggregated and writes are reconciled record-by-record.
 type cloudflareDNS struct {
@@ -218,7 +218,7 @@ func (c *cloudflareDNS) listRecords(ctx context.Context, zone string, exactName 
 	return nil, fmt.Errorf("Cloudflare 解析记录数量超过安全查询上限")
 }
 
-// cloudflareRemoteRecords collapses multiple A/AAAA records with the same
+// cloudflareRemoteRecords collapses multiple A records with the same
 // name/type into one record set. CNAMEs stay separate so conflicts are visible.
 func cloudflareRemoteRecords(items []cloudflareDNSRecord) []dnsRemoteRecord {
 	result := []dnsRemoteRecord{}
@@ -226,7 +226,7 @@ func cloudflareRemoteRecords(items []cloudflareDNSRecord) []dnsRemoteRecord {
 	for _, item := range items {
 		name := strings.ToLower(strings.TrimSuffix(item.Name, "."))
 		switch strings.ToUpper(item.Type) {
-		case "A", "AAAA":
+		case "A":
 			key := name + "/" + strings.ToUpper(item.Type)
 			group, ok := groups[key]
 			if !ok {
@@ -280,7 +280,7 @@ func cfName(name string) string { return strings.ToLower(strings.TrimSuffix(name
 
 func cfAddress(kind, value string) (string, error) {
 	ip, err := netip.ParseAddr(value)
-	if err != nil || ip.Zone() != "" || ip.Is4In6() || !(kind == "A" && ip.Is4() || kind == "AAAA" && ip.Is6()) {
+	if err != nil || kind != "A" || !ip.Is4() {
 		return "", fmt.Errorf("Cloudflare %s 记录地址无效", kind)
 	}
 	return ip.String(), nil
@@ -340,9 +340,9 @@ func (c *cloudflareDNS) Apply(ctx context.Context, zone string, r dnsPlanRecord,
 		return err
 	}
 	name, kind := cfName(r.Name), r.Type
-	if (r.Action != "create" && r.Action != "update") || (kind != "A" && kind != "AAAA") ||
+	if (r.Action != "create" && r.Action != "update") || kind != "A" ||
 		name == "" || zone == "" || (r.Line != "" && r.Line != "default_view") || len(r.Desired) == 0 {
-		return fmt.Errorf("Cloudflare 只允许为默认线路更新非空的 A/AAAA 记录集；不清空旧解析")
+		return fmt.Errorf("Cloudflare 只允许为默认线路更新非空的 A 记录集；不清空旧解析")
 	}
 	desired := map[string]bool{}
 	for _, v := range r.Desired {

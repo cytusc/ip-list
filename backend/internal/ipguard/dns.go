@@ -505,7 +505,7 @@ func (a *app) dnsCandidatesForPools(ctx context.Context, c dnsConfig, node, webs
  CASE WHEN $1::boolean THEN COALESCE((SELECT min((entry->>'delay_ms')::float8)
  FROM jsonb_array_elements(s.checks) entry),0) ELSE 0 END AS delay_ms
  FROM (
- SELECT ip,checks,true AS is_node FROM available_ip_snapshot WHERE $1 OR ($2::boolean AND family(ip)=4)
+ SELECT ip,checks,true AS is_node FROM available_ip_snapshot WHERE ($1 OR $2::boolean) AND family(ip)=4
  UNION ALL
  SELECT cf.ip,NULL,false FROM (VALUES ($3::text)) website(url), LATERAL (`+websiteCFIPsSQL+`) cf
  WHERE $2 AND NOT EXISTS (SELECT 1 FROM available_ip_snapshot a WHERE a.ip=cf.ip)
@@ -513,7 +513,7 @@ func (a *app) dnsCandidatesForPools(ctx context.Context, c dnsConfig, node, webs
  WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
 ) SELECT host(r.ip),r.provider,v.pool,CASE WHEN v.pool='' THEN r.delay_ms ELSE 0 END
  FROM resolved r CROSS JOIN (VALUES (''::text),('cf')) v(pool)
- WHERE (v.pool='' AND $1 AND r.is_node) OR (v.pool='cf' AND $2 AND family(r.ip)=4)
+ WHERE (v.pool='' AND $1 AND r.is_node) OR (v.pool='cf' AND $2)
  ORDER BY host(r.ip),v.pool`, node, website, c.WebsiteURL)
 	if err != nil {
 		return nil, false, err

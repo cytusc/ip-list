@@ -526,9 +526,10 @@ INSERT INTO protocol_networks(protocol,network_id,cidr,checked_at)
  SELECT s.protocol,w.id,w.cidr,max(s.checked_at)
  FROM networks w JOIN node_ip_pool s ON s.ip <<= w.cidr
  CROSS JOIN upgrade
+ WHERE family(w.cidr)=4
  GROUP BY s.protocol,w.id,w.cidr
  HAVING NOT bool_or(s.available)
- AND count(*)=power(2::numeric,(CASE family(w.cidr) WHEN 4 THEN 32 ELSE 128 END)-masklen(w.cidr))
+ AND count(*)=power(2::numeric,32-masklen(w.cidr))
  ON CONFLICT(protocol,network_id) DO NOTHING;
 
 -- New ranges are queued atomically with their configuration. The per-pool

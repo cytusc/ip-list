@@ -389,7 +389,7 @@ export function ASNManager({ initial }: { initial: PageResult<ASNRecord> }) {
         <Info className="mt-0.5 size-3.5 shrink-0" />
         ASN 概况与宣告前缀来自 RIPEstat；地区按 MaxMind
         网段归属拆分，同一网段可能跨多个国家或城市，实际 IP
-        归属可能不同。仅收录 IPv4，IPv6 前缀会被忽略。
+        归属可能不同。仅收录 IPv4 前缀。
       </p>
 
       {editor && (

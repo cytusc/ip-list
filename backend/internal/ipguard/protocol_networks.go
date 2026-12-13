@@ -2,7 +2,6 @@ package ipguard
 
 import (
 	"context"
-	"math/big"
 	"net/http"
 	"net/netip"
 
@@ -17,7 +16,7 @@ func (a *app) disableEmptyNetworks(ctx context.Context, tx pgx.Tx, job scanJob) 
 	results := map[netip.Addr]bool{}
 	for _, result := range job.Results {
 		ip, err := netip.ParseAddr(result.IP)
-		if err == nil {
+		if err == nil && ip.Is4() {
 			results[ip] = result.Status == "success"
 		}
 	}
@@ -25,7 +24,7 @@ func (a *app) disableEmptyNetworks(ctx context.Context, tx pgx.Tx, job scanJob) 
 	empty := make([]string, 0, len(job.CIDRs))
 	for _, cidr := range job.CIDRs {
 		prefix, err := netip.ParsePrefix(cidr)
-		if err != nil {
+		if err != nil || !prefix.Addr().Is4() {
 			continue
 		}
 		count, success := 0, false
@@ -35,13 +34,12 @@ func (a *app) disableEmptyNetworks(ctx context.Context, tx pgx.Tx, job scanJob) 
 				success = success || available
 			}
 		}
-		expected := new(big.Int).Lsh(big.NewInt(1), uint(prefix.Addr().BitLen()-prefix.Bits()))
 		if success {
 			// Successful new evidence restores this pool, without clearing a newer disable.
 			restore = append(restore, cidr)
 			continue
 		}
-		if expected.Cmp(big.NewInt(int64(count))) != 0 {
+		if uint64(count) != uint64(1)<<(32-prefix.Bits()) {
 			continue
 		}
 		empty = append(empty, cidr)

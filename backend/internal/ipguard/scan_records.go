@@ -120,10 +120,7 @@ func (a *app) saveScanRecord(ctx context.Context, job *scanJob, results []byte) 
 	return nil
 }
 
-// Drop finished rounds after a week and keep the per-IP payload of the newest
-// rounds only; older records stay readable as summaries.
 func (a *app) pruneScanRecords(ctx context.Context, protocol string) {
-	_, _ = a.db.Exec(ctx, "DELETE FROM node_scan_rounds WHERE started_at < now()-interval '7 days'")
 	_, _ = a.db.Exec(ctx, `UPDATE node_scan_rounds SET results='[]'::jsonb
  WHERE protocol=$1 AND jsonb_array_length(results)>0 AND id NOT IN (
   SELECT id FROM node_scan_rounds WHERE protocol=$1 ORDER BY started_at DESC,id DESC LIMIT $2)`,
@@ -385,8 +382,8 @@ func (a *app) loadScanNetworkProgress(ctx context.Context) (networkScanProgress,
   AND ((SELECT count(*) FROM node_ip_pool p WHERE p.protocol=$1 AND p.ip >= network(n.cidr)::inet AND p.ip <= host(broadcast(n.cidr))::inet)
     + (SELECT count(*) FROM ip_blacklist b WHERE b.ip >= network(n.cidr)::inet AND b.ip <= host(broadcast(n.cidr))::inet
       AND NOT EXISTS(SELECT 1 FROM node_ip_pool p WHERE p.protocol=$1 AND p.ip=b.ip)))
-    >= power(2::numeric, (CASE family(n.cidr) WHEN 4 THEN 32 ELSE 128 END)-masklen(n.cidr)))
- FROM networks n WHERE n.enabled`, connectivityProtocol).Scan(&progress.Total, &progress.Completed)
+    >= power(2::numeric,32-masklen(n.cidr)))
+ FROM networks n WHERE n.enabled AND family(n.cidr)=4`, connectivityProtocol).Scan(&progress.Total, &progress.Completed)
 	progress.Pending = progress.Total - progress.Completed
 	if err == nil && a.redis != nil {
 		if data, marshalErr := json.Marshal(progress); marshalErr == nil {

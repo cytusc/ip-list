@@ -10,14 +10,11 @@ import (
 )
 
 func (a *app) pendingDNSLocations(ctx context.Context, config dnsConfig) ([]string, error) {
-	// Geolocation only consumes host IPs. The ordinary pool includes all
-	// unblacklisted snapshot addresses; enabling the website pool prioritizes
-	// those that are IPv4. Provider ownership and check delays are not inputs.
 	// Filter blacklist by the original inet before collapsing masks, then
 	// look up the snapshot country and location state at the canonical host.
 	rows, err := a.db.Query(ctx, `SELECT host(s.ip) FROM (
  SELECT host(raw.ip)::inet AS ip FROM available_ip_snapshot raw
- WHERE NOT EXISTS (SELECT 1 FROM ip_blacklist b WHERE b.ip=raw.ip)
+ WHERE family(raw.ip)=4 AND NOT EXISTS (SELECT 1 FROM ip_blacklist b WHERE b.ip=raw.ip)
  UNION SELECT cf.ip FROM (VALUES ($3::text)) website(url), LATERAL (`+websiteCFIPsSQL+`) cf
  WHERE $1 AND NOT EXISTS (SELECT 1 FROM ip_blacklist b WHERE b.ip=cf.ip)
 ) s
@@ -26,7 +23,7 @@ func (a *app) pendingDNSLocations(ctx context.Context, config dnsConfig) ([]stri
  LEFT JOIN dns_ip_locations l ON l.ip=s.ip
  WHERE o.ip IS NULL AND COALESCE(a.country,'')='' AND (l.ip IS NULL OR l.policy_version<>$2 OR
  l.checked_at<=now()-CASE WHEN l.country='' THEN interval '5 minutes' ELSE interval '24 hours' END)
- ORDER BY ($1::boolean AND family(s.ip)=4) DESC,l.checked_at NULLS FIRST,s.ip LIMIT 64`, config.WebsiteEnabled, ipLocationPolicyVersion, config.WebsiteURL)
+ ORDER BY l.checked_at NULLS FIRST,s.ip LIMIT 64`, config.WebsiteEnabled, ipLocationPolicyVersion, config.WebsiteURL)
 	if err != nil {
 		return nil, err
 	}

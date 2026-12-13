@@ -104,6 +104,9 @@ func (h *huaweiDNS) Records(ctx context.Context, zone string) ([]dnsRemoteRecord
 		}
 		items := ptrValue(resp.Recordsets)
 		for _, r := range items {
+			if ptrValue(r.Type) != "A" && ptrValue(r.Type) != "CNAME" {
+				continue
+			}
 			result = append(result, dnsRemoteRecord{ID: ptrValue(r.Id), Name: strings.ToLower(strings.TrimSuffix(ptrValue(r.Name), ".")), Type: ptrValue(r.Type), Line: ptrValue(r.Line), Status: ptrValue(r.Status), TTL: ptrValue(r.Ttl), Values: ptrValue(r.Records)})
 		}
 		if len(items) < int(limit) {
@@ -118,6 +121,14 @@ func (h *huaweiDNS) Records(ctx context.Context, zone string) ([]dnsRemoteRecord
 func (h *huaweiDNS) Apply(ctx context.Context, zone string, r dnsPlanRecord, ttl int32) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if r.Type != "A" {
+		return fmt.Errorf("仅支持 A 记录")
+	}
+	for _, value := range r.Desired {
+		if ip, err := netip.ParseAddr(value); err != nil || !ip.Is4() {
+			return fmt.Errorf("仅支持 IPv4 地址")
+		}
 	}
 	switch r.Action {
 	case "create":
@@ -299,7 +310,7 @@ func dnsBuildLinePlan(c dnsConfig, desired map[string]dnsPlanRecord, remote []dn
 			continue
 		}
 		prefix, ok := strings.CutSuffix(r.Name, "."+c.Domain)
-		if !ok || (dnsCountry(prefix) == "" && !(c.WebsiteEnabled && prefix == "url")) || (r.Type != "A" && r.Type != "AAAA") {
+		if !ok || (dnsCountry(prefix) == "" && !(c.WebsiteEnabled && prefix == "url")) || r.Type != "A" {
 			continue
 		}
 		key := dnsRecordKey(r.Name, r.Type)

@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"syscall"
 	"time"
@@ -54,11 +55,11 @@ func checkWebsiteWithRetry(ctx context.Context, check func() websiteprobe.Result
 }
 
 func reportWebsite(client *http.Client, base, token string, cfg settings, iface net.Interface) error {
-	source := interfaceAddress(iface, false)
+	source := interfaceAddress(iface)
 	if source == "" {
 		return fmt.Errorf("HTTPS 检测出口没有 IPv4 地址")
 	}
-	dialer := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(source)}, Control: func(_, _ string, raw syscall.RawConn) error { return bindSocket(raw, iface, false) }}
+	dialer := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(source)}, Control: func(_, _ string, raw syscall.RawConn) error { return bindSocket(raw, iface) }}
 	return runWebsiteRound(context.Background(), client, base, token, cfg, func(ctx context.Context, ip string) websiteprobe.Result {
 		return checkWebsiteWithRetry(ctx, func() websiteprobe.Result {
 			checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
@@ -93,6 +94,9 @@ func runWebsiteRound(parent context.Context, client *http.Client, base, token st
 	group.Go(func() {
 		defer close(jobs)
 		for _, ip := range cfg.Website.IPs {
+			if addr, err := netip.ParseAddr(ip); err != nil || !addr.Is4() {
+				continue
+			}
 			select {
 			case <-ctx.Done():
 				return

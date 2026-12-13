@@ -6,7 +6,7 @@ import (
 	"syscall"
 )
 
-func bindSocket(raw syscall.RawConn, iface net.Interface, _ bool) error {
+func bindSocket(raw syscall.RawConn, iface net.Interface) error {
 	var bindErr error
 	err := raw.Control(func(fd uintptr) {
 		bindErr = unix.SetsockoptString(int(fd), unix.SOL_SOCKET, unix.SO_BINDTODEVICE, iface.Name)

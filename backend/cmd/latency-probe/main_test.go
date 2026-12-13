@@ -144,7 +144,7 @@ func TestMeasurementInterfaceRejectsTunnelFallback(t *testing.T) {
 		{"missing configured interface must not fall back", []net.Interface{physical}, "missing", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := selectMeasurementInterface(tc.interfaces, tc.configured, func(net.Interface, bool) string { return "192.168.2.96" })
+			got, err := selectMeasurementInterface(tc.interfaces, tc.configured, func(net.Interface) string { return "192.168.2.96" })
 			if tc.want == "" {
 				if err == nil {
 					t.Fatalf("unsafe interface accepted: %s", got.Name)
@@ -156,7 +156,7 @@ func TestMeasurementInterfaceRejectsTunnelFallback(t *testing.T) {
 			}
 		})
 	}
-	if _, err := selectMeasurementInterface([]net.Interface{physical}, "", func(net.Interface, bool) string { return "" }); err == nil {
+	if _, err := selectMeasurementInterface([]net.Interface{physical}, "", func(net.Interface) string { return "" }); err == nil {
 		t.Fatal("interface without a usable address accepted")
 	}
 }
@@ -165,16 +165,14 @@ func TestPingBindsSelectedInterface(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows binds its source address before execution")
 	}
-	for _, raw := range []string{"1.1.1.1", "2606:4700:4700::1111"} {
-		args := pingArgs(netip.MustParseAddr(raw), time.Second, "en0")
-		flag := "-I"
-		if runtime.GOOS == "darwin" {
-			flag = "-b"
-		}
-		index := slices.Index(args, flag)
-		if index < 0 || index+1 >= len(args) || args[index+1] != "en0" {
-			t.Fatalf("ping does not bind selected interface: %v", args)
-		}
+	args := pingArgs(netip.MustParseAddr("1.1.1.1"), time.Second, "en0")
+	flag := "-I"
+	if runtime.GOOS == "darwin" {
+		flag = "-b"
+	}
+	index := slices.Index(args, flag)
+	if index < 0 || index+1 >= len(args) || args[index+1] != "en0" {
+		t.Fatalf("ping does not bind selected interface: %v", args)
 	}
 }
 

@@ -113,7 +113,7 @@ func (a *app) certificateIssues(w http.ResponseWriter, r *http.Request) {
 	p, ok := a.listPage(w, r, 50, `WITH active AS MATERIALIZED (
  SELECT DISTINCT md5(share_uri) AS config_hash FROM nodes WHERE enabled AND share_uri<>''
  ) SELECT count(*) FROM node_ip_pool p JOIN active n ON n.config_hash=p.config_hash
- WHERE p.certificate->>'status'='invalid'
+ WHERE family(p.ip)=4 AND p.certificate->>'status'='invalid'
  `)
 	if !ok {
 		return
@@ -125,7 +125,7 @@ func (a *app) certificateIssues(w http.ResponseWriter, r *http.Request) {
  WHERE enabled AND share_uri<>'' ORDER BY md5(share_uri),id
  ), selected AS MATERIALIZED (
  SELECT p.checked_at,p.ip,p.protocol,p.config_hash FROM node_ip_pool p
- WHERE p.certificate->>'status'='invalid' AND p.config_hash=ANY(ARRAY(SELECT config_hash FROM active))
+ WHERE family(p.ip)=4 AND p.certificate->>'status'='invalid' AND p.config_hash=ANY(ARRAY(SELECT config_hash FROM active))
  ORDER BY p.checked_at DESC,p.ip,p.protocol LIMIT $1 OFFSET $2
  ) SELECT host(p.ip),p.protocol,n.id::text,n.name,p.certificate,p.checked_at
  FROM selected s JOIN node_ip_pool p ON p.protocol=s.protocol AND p.ip=s.ip

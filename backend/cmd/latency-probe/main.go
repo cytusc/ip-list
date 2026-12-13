@@ -412,12 +412,12 @@ func runMeasurements(settings settings, measure func(netip.Addr, settings, time.
 					continue
 				}
 				started := time.Now().UTC()
-				delay, success, err := measure(ip.Unmap(), settings, timeout)
+				delay, success, err := measure(ip, settings, timeout)
 				if err != nil {
 					failures <- fmt.Errorf("IP %s：%w", ip, err)
 					continue
 				}
-				results <- result{IP: ip.Unmap().String(), DelayMS: delay, Success: success, CheckedAt: started}
+				results <- result{IP: ip.String(), DelayMS: delay, Success: success, CheckedAt: started}
 			}
 		}()
 	}
@@ -448,14 +448,13 @@ func runMeasurements(settings settings, measure func(netip.Addr, settings, time.
 }
 
 func ping(ip netip.Addr, timeout time.Duration, iface string) (float64, bool, error) {
+	if !ip.Is4() {
+		return 0, false, fmt.Errorf("仅支持 IPv4")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+2*time.Second)
 	defer cancel()
 	args := pingArgs(ip, timeout, iface)
-	binary := "ping"
-	if runtime.GOOS == "darwin" && ip.Is6() {
-		binary = "ping6"
-	}
-	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd := exec.CommandContext(ctx, "ping", args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
 	return systemPingResult(cmd, runtime.GOOS)
 }
@@ -491,19 +490,7 @@ func systemPingResult(cmd *exec.Cmd, goos string) (float64, bool, error) {
 
 func pingArgs(ip netip.Addr, timeout time.Duration, iface string) []string {
 	if runtime.GOOS == "windows" {
-		family := "-4"
-		if ip.Is6() {
-			family = "-6"
-		}
-		return []string{family, "-n", "1", "-w", fmt.Sprint(timeout.Milliseconds()), ip.String()}
-	}
-	if runtime.GOOS == "darwin" && ip.Is6() {
-		// macOS ping6 has no ping-compatible -W timeout; the command context bounds it.
-		args := []string{"-n", "-c", "1"}
-		if iface != "" {
-			args = append(args, "-b", iface)
-		}
-		return append(args, ip.String())
+		return []string{"-4", "-n", "1", "-w", fmt.Sprint(timeout.Milliseconds()), ip.String()}
 	}
 	args := []string{"-n", "-c", "1"}
 	if runtime.GOOS == "darwin" {
@@ -534,13 +521,13 @@ func measurementInterface(configured string) (net.Interface, error) {
 	return selectMeasurementInterface(interfaces, strings.TrimSpace(configured), interfaceAddress)
 }
 
-func selectMeasurementInterface(interfaces []net.Interface, configured string, address func(net.Interface, bool) string) (net.Interface, error) {
+func selectMeasurementInterface(interfaces []net.Interface, configured string, address func(net.Interface) string) (net.Interface, error) {
 	candidates := []net.Interface{}
 	for _, iface := range interfaces {
 		if configured != "" && iface.Name != configured {
 			continue
 		}
-		if !physicalInterface(iface) || address(iface, false) == "" {
+		if !physicalInterface(iface) || address(iface) == "" {
 			continue
 		}
 		candidates = append(candidates, iface)
@@ -579,7 +566,7 @@ func physicalInterface(iface net.Interface) bool {
 	return true
 }
 
-func interfaceAddress(iface net.Interface, ipv6 bool) string {
+func interfaceAddress(iface net.Interface) string {
 	addresses, err := iface.Addrs()
 	if err != nil {
 		return ""
@@ -589,8 +576,8 @@ func interfaceAddress(iface net.Interface, ipv6 bool) string {
 		if err != nil {
 			continue
 		}
-		ip := prefix.Addr().Unmap()
-		if ip.Is6() == ipv6 && ip.IsGlobalUnicast() {
+		ip := prefix.Addr()
+		if ip.Is4() && ip.IsGlobalUnicast() {
 			return ip.String()
 		}
 	}

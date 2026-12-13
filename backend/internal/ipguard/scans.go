@@ -267,12 +267,18 @@ func (a *app) persistScan(ctx context.Context, job *scanJob) error {
 // The database stores durable round history; keep these writes independent of
 // the live Redis snapshot so a slow history write cannot interrupt probing.
 func (a *app) persistScanDatabase(ctx context.Context, job *scanJob) error {
+	return a.persistScanState(ctx, job, false)
+}
+
+func (a *app) persistScanState(ctx context.Context, job *scanJob, recordSaved bool) error {
 	if job.TargetID != "" {
 		return nil
 	}
 	if a.db != nil && job.Input.IntervalMinutes > 0 && job.Protocol != "" {
 		// An explicit stop disables the schedule; shutdown/interruption keeps it resumable.
-		data, err := json.Marshal(job)
+		schedule := *job
+		schedule.Results = nil
+		data, err := json.Marshal(schedule)
 		if err != nil {
 			return err
 		}
@@ -280,8 +286,10 @@ func (a *app) persistScanDatabase(ctx context.Context, job *scanJob) error {
 			return err
 		}
 	}
-	if err := a.saveScanRecord(ctx, job, nil); err != nil {
-		return err
+	if !recordSaved {
+		if err := a.saveScanRecord(ctx, job, nil); err != nil {
+			return err
+		}
 	}
 	if a.db != nil && job.Input.Source == "asn_region" && job.Scope == "full" && job.Status == "completed" && job.Completed == job.Total && job.FinishedAt != nil && len(job.CIDRs) == 1 {
 		_, err := a.db.Exec(ctx, `UPDATE asn_region_scan_chunks
@@ -440,14 +448,20 @@ func (a *app) runScanTargets(parent context.Context, job scanJob, input scanInpu
 				defer stop()
 				finished := time.Now().UTC()
 				job.FinishedAt = &finished
-				if err := a.saveScanResults(finalCtx, job); err != nil {
+				saveErr := a.saveScanResults(finalCtx, job)
+				if saveErr != nil {
 					job.Status = "interrupted"
 					job.Error = "可用 IP 列表保存失败，请重新测试"
 				}
 				if input.IntervalMinutes > 0 && job.Status == "completed" {
 					return job
 				}
-				if err := a.persistScan(finalCtx, &job); err != nil {
+				job.UpdatedAt = time.Now().UTC()
+				err := a.persistScanState(finalCtx, &job, saveErr == nil)
+				if err == nil {
+					err = a.persistScanRedis(finalCtx, &job)
+				}
+				if err != nil {
 					job.Status = "interrupted"
 					job.Error = "结果保存失败，请重新测试"
 				}

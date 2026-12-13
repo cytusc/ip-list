@@ -336,16 +336,14 @@ func TestCloudflarePartialAddNeedsFreshPlanThenDoesNotDuplicate(t *testing.T) {
 	}
 }
 
-func TestCloudflareCanonicalAAAAAndDuplicateKeeper(t *testing.T) {
-	first := cfRR("a", "2001:0db8::1")
-	first.Type = "AAAA"
+func TestCloudflareDuplicateKeeper(t *testing.T) {
+	first := cfRR("a", "192.0.2.1")
 	first.TTL = 60
 	second := first
 	second.ID = "b"
 	second.TTL = 300
 	f := cfMock(t, first, second)
-	p := cfUpdate([]string{"2001:db8::1", "2001:db8::1"}, []string{"2001:0db8:0:0:0:0:0:1"})
-	p.Type = "AAAA"
+	p := cfUpdate([]string{"192.0.2.1", "192.0.2.1"}, []string{"192.0.2.1"})
 	if err := f.apply(p); err != nil {
 		t.Fatal(err)
 	}

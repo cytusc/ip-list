@@ -14,12 +14,10 @@ import (
 )
 
 var (
-	icmpDLL       = windows.NewLazySystemDLL("iphlpapi.dll")
-	icmpCreate    = icmpDLL.NewProc("IcmpCreateFile")
-	icmp6Create   = icmpDLL.NewProc("Icmp6CreateFile")
-	icmpClose     = icmpDLL.NewProc("IcmpCloseHandle")
-	icmpSendEcho  = icmpDLL.NewProc("IcmpSendEcho2Ex")
-	icmp6SendEcho = icmpDLL.NewProc("Icmp6SendEcho2")
+	icmpDLL      = windows.NewLazySystemDLL("iphlpapi.dll")
+	icmpCreate   = icmpDLL.NewProc("IcmpCreateFile")
+	icmpClose    = icmpDLL.NewProc("IcmpCloseHandle")
+	icmpSendEcho = icmpDLL.NewProc("IcmpSendEcho2Ex")
 )
 
 // Use the Windows ICMP service, as system ping does, instead of receiving echo
@@ -30,28 +28,23 @@ func windowsPing(ip netip.Addr, timeout time.Duration, name string) (float64, bo
 	if err != nil {
 		return 0, false, fmt.Errorf("读取出口网卡 %s：%w", name, err)
 	}
-	source, err := netip.ParseAddr(interfaceAddress(*iface, ip.Is6()))
+	source, err := netip.ParseAddr(interfaceAddress(*iface))
 	if err != nil {
-		family := 4
-		if ip.Is6() {
-			family = 6
-		}
-		return 0, false, fmt.Errorf("出口网卡 %s 没有 IPv%d 源地址", name, family)
+		return 0, false, fmt.Errorf("出口网卡 %s 没有 IPv4 源地址", name)
 	}
 	return windowsICMPEcho(ip, source, timeout, name)
 }
 
 func windowsICMPEcho(ip, source netip.Addr, timeout time.Duration, name string) (float64, bool, error) {
-	create, send := icmpCreate, icmpSendEcho
-	if ip.Is6() {
-		create, send = icmp6Create, icmp6SendEcho
+	if !ip.Is4() || !source.Is4() {
+		return 0, false, fmt.Errorf("仅支持 IPv4")
 	}
-	for _, proc := range []*windows.LazyProc{create, send, icmpClose} {
+	for _, proc := range []*windows.LazyProc{icmpCreate, icmpSendEcho, icmpClose} {
 		if err := proc.Find(); err != nil {
 			return 0, false, fmt.Errorf("加载 Windows ICMP API：%w", err)
 		}
 	}
-	handle, _, callErr := create.Call()
+	handle, _, callErr := icmpCreate.Call()
 	if handle == ^uintptr(0) || handle == 0 {
 		return 0, false, fmt.Errorf("创建 Windows ICMP 句柄：%w", callErr)
 	}
@@ -60,22 +53,11 @@ func windowsICMPEcho(ip, source netip.Addr, timeout time.Duration, name string) 
 	// uint64 backing storage ensures native structure alignment on amd64/arm64.
 	storage := make([]uint64, 512)
 	reply := unsafe.Slice((*byte)(unsafe.Pointer(&storage[0])), len(storage)*8)
-	var count uintptr
-	if ip.Is6() {
-		src := windows.RawSockaddrInet6{Family: windows.AF_INET6, Addr: source.As16()}
-		dst := windows.RawSockaddrInet6{Family: windows.AF_INET6, Addr: ip.As16()}
-		// Keep conversions inside Call so Go pins/escapes every native pointer.
-		count, _, callErr = send.Call(handle, 0, 0, 0,
-			uintptr(unsafe.Pointer(&src)), uintptr(unsafe.Pointer(&dst)),
-			uintptr(unsafe.Pointer(&request[0])), uintptr(len(request)), 0,
-			uintptr(unsafe.Pointer(&reply[0])), uintptr(len(reply)), uintptr(max(1, timeout.Milliseconds())))
-	} else {
-		s, d := source.As4(), ip.As4()
-		count, _, callErr = send.Call(handle, 0, 0, 0,
-			uintptr(binary.LittleEndian.Uint32(s[:])), uintptr(binary.LittleEndian.Uint32(d[:])),
-			uintptr(unsafe.Pointer(&request[0])), uintptr(len(request)), 0,
-			uintptr(unsafe.Pointer(&reply[0])), uintptr(len(reply)), uintptr(max(1, timeout.Milliseconds())))
-	}
+	src, dst := source.As4(), ip.As4()
+	count, _, callErr := icmpSendEcho.Call(handle, 0, 0, 0,
+		uintptr(binary.LittleEndian.Uint32(src[:])), uintptr(binary.LittleEndian.Uint32(dst[:])),
+		uintptr(unsafe.Pointer(&request[0])), uintptr(len(request)), 0,
+		uintptr(unsafe.Pointer(&reply[0])), uintptr(len(reply)), uintptr(max(1, timeout.Milliseconds())))
 	runtime.KeepAlive(request)
 	runtime.KeepAlive(storage)
 	if count == 0 {

@@ -53,7 +53,7 @@ func (a *app) saveIPResults(ctx context.Context, job scanJob) error {
 
 func (a *app) saveIPPoolResults(ctx context.Context, job scanJob, successesOnly bool) error {
 	if len(job.Results) == 0 || job.ConfigHash == "" || job.FinishedAt == nil {
-		return nil
+		return a.saveScanRecord(ctx, &job, nil)
 	}
 	data, err := json.Marshal(job.Results)
 	if err != nil {
@@ -336,7 +336,7 @@ const availableIPRecentProbeSamplesSQL = `SELECT id,host(ip) AS ip,delay_ms,succ
 // table. Snapshot columns are named like the previous CTE output to keep the
 // DNS pre-filter, facet and existence queries below unchanged.
 const availableIPCandidatesSQL = `WITH candidates AS MATERIALIZED (
- SELECT s.ip,s.asn,s.provider,s.country,s.protocols,s.checks,s.last_checked_at FROM available_ip_snapshot s
+ SELECT s.ip,s.asn,s.provider,s.country,s.protocols,s.checks,s.last_checked_at FROM available_ip_snapshot s WHERE family(s.ip)=4
 ), filtered AS (
  SELECT c.* FROM candidates c WHERE
  ($1='' OR position(lower($1) in lower(host(c.ip)||' '||c.asn||' '||c.provider||' 协议共用 IP 池'))>0)

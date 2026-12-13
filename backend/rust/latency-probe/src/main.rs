@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -486,8 +486,7 @@ fn heartbeat_loop(client: &reqwest::blocking::Client, base: &str, token: &str) {
 
 struct Interface {
     name: String,
-    v4: Vec<IpAddr>,
-    v6: Vec<IpAddr>,
+    v4: Vec<Ipv4Addr>,
 }
 
 fn measurement_interface(configured: &str) -> Result<Interface, String> {
@@ -516,13 +515,17 @@ fn measurement_interface(configured: &str) -> Result<Interface, String> {
 }
 
 fn physical_interfaces() -> Vec<Interface> {
-    let mut grouped: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, Vec<Ipv4Addr>> = BTreeMap::new();
     if let Ok(list) =
         <network_interface::NetworkInterface as network_interface::NetworkInterfaceConfig>::show()
     {
         for iface in list {
             for addr in iface.addr {
-                grouped.entry(iface.name.clone()).or_default().push(addr.ip());
+                if let IpAddr::V4(ip) = addr.ip() {
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        grouped.entry(iface.name.clone()).or_default().push(ip);
+                    }
+                }
             }
         }
     }
@@ -552,27 +555,7 @@ fn physical_interfaces() -> Vec<Interface> {
                 continue;
             }
         }
-        let mut v4 = Vec::new();
-        let mut v6 = Vec::new();
-        for addr in addrs {
-            match addr {
-                IpAddr::V4(value) if !value.is_loopback() && !value.is_unspecified() => {
-                    v4.push(addr)
-                }
-                IpAddr::V6(value) if !value.is_loopback() && !value.is_unspecified() => {
-                    v6.push(addr)
-                }
-                _ => {}
-            }
-        }
-        if v4.is_empty() {
-            continue;
-        }
-        result.push(Interface {
-            name,
-            v4,
-            v6,
-        });
+        result.push(Interface { name, v4: addrs });
     }
     result
 }
@@ -589,10 +572,9 @@ fn log_measurement_interface(settings: &Settings, iface: &Interface) {
         "ICMP Ping".to_string()
     };
     let v4 = iface.v4.first().map(|ip| ip.to_string()).unwrap_or_default();
-    let v6 = iface.v6.first().map(|ip| ip.to_string()).unwrap_or_default();
     log(&format!(
-        "{label} 检测绑定出口网卡：{}（IPv4={}，IPv6={}，{}）",
-        iface.name, v4, v6, engine
+        "{label} 检测绑定出口网卡：{}（IPv4={}，{}）",
+        iface.name, v4, engine
     ));
 }
 
@@ -622,7 +604,6 @@ fn run_measurements(settings: &Settings, iface: &Interface) -> Vec<ResultItem> {
     let port = settings.tcp_port;
     let iface_name = iface.name.clone();
     let source4 = iface.v4.first().copied();
-    let source6 = iface.v6.first().copied();
     let handles: Vec<_> = (0..workers)
         .map(|_| {
             let next = Arc::clone(&next);
@@ -637,16 +618,15 @@ fn run_measurements(settings: &Settings, iface: &Interface) -> Vec<ResultItem> {
                     return;
                 }
                 let raw = &ips[index];
-                let ip = match raw.parse::<IpAddr>() {
-                    Ok(value) if value.is_ipv4() => value,
-                    _ => continue,
+                let Ok(ip) = raw.parse::<Ipv4Addr>() else {
+                    continue;
                 };
                 let started = SystemTime::now();
                 let checked_at: DateTime<Utc> = started.into();
                 let result = if mode == "tcp" {
-                    tcp_ping(ip, port, timeout, source4, source6)
+                    tcp_ping(ip, port, timeout, source4)
                 } else {
-                    icmp_ping(ip, timeout, &iface_name, source4, source6)
+                    icmp_ping(ip, timeout, &iface_name, source4)
                 };
                 match result {
                     Some(delay) => {
@@ -692,46 +672,39 @@ mod tests {
             ips: vec!["::1".into(), "2001:db8::1".into(), "::ffff:192.0.2.1".into()],
             interval_seconds: 20, timeout_ms: 1000, concurrency: 10, interface_name: "unused".into(),
         };
-        let iface = Interface { name: "unused".into(), v4: vec![], v6: vec![] };
+        let iface = Interface { name: "unused".into(), v4: vec![] };
         assert!(run_measurements(&settings, &iface).is_empty());
     }
 }
 
-fn tcp_ping(ip: IpAddr, port: i32, timeout_ms: u64, source4: Option<IpAddr>, source6: Option<IpAddr>) -> Option<f64> {
+fn tcp_ping(ip: Ipv4Addr, port: i32, timeout_ms: u64, source: Option<Ipv4Addr>) -> Option<f64> {
     if !(1..=65535).contains(&port) {
         return None;
     }
-    let domain = if ip.is_ipv4() { Domain::IPV4 } else { Domain::IPV6 };
-    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP)).ok()?;
-    let source = if ip.is_ipv4() { source4 } else { source6 };
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).ok()?;
     if let Some(source) = source {
-        let _ = socket.bind(&SocketAddr::new(source, 0).into());
+        let _ = socket.bind(&SocketAddrV4::new(source, 0).into());
     }
     let started = Instant::now();
     socket
-        .connect_timeout(&SocketAddr::new(ip, port as u16).into(), Duration::from_millis(timeout_ms))
+        .connect_timeout(&SocketAddrV4::new(ip, port as u16).into(), Duration::from_millis(timeout_ms))
         .ok()?;
     let elapsed = started.elapsed().as_secs_f64() * 1000.0;
     Some(elapsed.max(0.01))
 }
 
 fn icmp_ping(
-    ip: IpAddr,
+    ip: Ipv4Addr,
     timeout_ms: u64,
     iface_name: &str,
-    source4: Option<IpAddr>,
-    source6: Option<IpAddr>,
+    source: Option<Ipv4Addr>,
 ) -> Option<f64> {
-    let mut command = Command::new(if cfg!(target_os = "macos") && ip.is_ipv6() {
-        "ping6"
-    } else {
-        "ping"
-    });
+    let mut command = Command::new("ping");
     let timeout = Duration::from_millis(timeout_ms);
     if cfg!(windows) {
-        command.arg(if ip.is_ipv4() { "-4" } else { "-6" });
+        command.arg("-4");
         command.args(["-n", "1", "-w", &timeout_ms.to_string()]);
-        if let Some(source) = if ip.is_ipv4() { source4 } else { source6 } {
+        if let Some(source) = source {
             command.args(["-S", &source.to_string()]);
         }
     } else if cfg!(target_os = "macos") {

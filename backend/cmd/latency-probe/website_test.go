@@ -224,3 +224,14 @@ func TestWebsiteReportValidatesAcknowledgements(t *testing.T) {
 		}
 	}
 }
+
+func TestWebsiteSkipsUnsupportedTargets(t *testing.T) {
+	cfg := settings{Website: &websiteprobe.Task{IPs: []string{"::1", "::ffff:192.0.2.1", "invalid"}}}
+	err := runWebsiteRound(context.Background(), nil, "", "", cfg, func(context.Context, string) websiteprobe.Result {
+		t.Error("unsupported target reached HTTPS check")
+		return websiteprobe.Result{}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

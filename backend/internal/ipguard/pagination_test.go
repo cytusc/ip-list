@@ -184,6 +184,7 @@ func TestOtherListPagination(t *testing.T) {
 		`INSERT INTO latency_probes(name,token_hash) SELECT 'probe-'||i,decode(md5(i::text),'hex') FROM generate_series(1,55) i`,
 		`INSERT INTO cf_targets(name,url) SELECT 'target-'||i,'https://example.com/'||i FROM generate_series(1,55) i`,
 		`INSERT INTO ip_blacklist(ip) SELECT ('198.18.0.'||i)::inet FROM generate_series(1,55) i`,
+		`INSERT INTO ip_blacklist(ip) VALUES('2001:db8::1')`,
 		`INSERT INTO node_scan_rounds(job_id,round,protocol,started_at,status) SELECT 'job-'||i,1,CASE WHEN i%2=0 THEN 'vless/ws' ELSE 'vless/grpc' END,now(),'completed' FROM generate_series(1,55) i`,
 	} {
 		if _, err := a.db.Exec(ctx, sql); err != nil {
@@ -300,7 +301,7 @@ func TestCFDetailPagination(t *testing.T) {
 	if err := a.db.QueryRow(ctx, `INSERT INTO cf_targets(name,url) VALUES('detail','https://detail.example') RETURNING id::text`).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.db.Exec(ctx, `INSERT INTO cf_results(target_id,ip,available,delay_ms,http_status,checked_at) SELECT $1,('198.18.0.'||i)::inet,true,20,200,now() FROM generate_series(1,45) i`, id); err != nil {
+	if _, err := a.db.Exec(ctx, `INSERT INTO cf_results(target_id,ip,available,delay_ms,http_status,checked_at) SELECT $1::uuid,('198.18.0.'||i)::inet,true,20,200,now() FROM generate_series(1,45) i UNION ALL SELECT $1,'2001:db8::1'::inet,true,20,200,now()`, id); err != nil {
 		t.Fatal(err)
 	}
 	handler := func(w http.ResponseWriter, r *http.Request) { r.SetPathValue("id", id); a.getCFTarget(w, r) }

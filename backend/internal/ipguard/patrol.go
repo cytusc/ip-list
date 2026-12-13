@@ -170,8 +170,14 @@ func (a *app) waitPatrol(job *scanJob) bool {
 		if !time.Now().Before(*job.NextRunAt) {
 			return true
 		}
-		if time.Since(job.UpdatedAt) >= scanHeartbeat && !a.savePatrol(job) {
-			return false
+		if time.Since(job.UpdatedAt) >= scanHeartbeat {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			job.UpdatedAt = time.Now().UTC()
+			err := a.persistScanRedis(ctx, job)
+			cancel()
+			if err != nil {
+				return false
+			}
 		}
 	}
 }

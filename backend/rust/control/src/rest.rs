@@ -533,7 +533,7 @@ async fn blacklist_list(
 
 async fn blacklist_response(client: &tokio_postgres::Client, uri: &str, paged: bool) -> Response {
     let search = query_value(uri, "search");
-    let where_sql = " FROM ip_blacklist WHERE ($1='' OR position($1 in host(ip))>0)";
+    let where_sql = " FROM ip_blacklist WHERE family(ip)=4 AND ($1='' OR position($1 in host(ip))>0)";
     let p = match load_page(
         client,
         uri,
@@ -566,17 +566,17 @@ async fn blacklist_response(client: &tokio_postgres::Client, uri: &str, paged: b
 // CF targets and shared pool
 // ---------------------------------------------------------------------------
 
-const CF_STATS: &str = "(SELECT count(*) FROM cf_results r WHERE r.target_id=t.id AND r.available) AS available_count,\
- (SELECT count(*) FROM cf_ip_pool WHERE available) AS shared_count,\
+const CF_STATS: &str = "(SELECT count(*) FROM cf_results r WHERE r.target_id=t.id AND family(r.ip)=4 AND r.available) AS available_count,\
+ (SELECT count(*) FROM cf_ip_pool WHERE family(ip)=4 AND available) AS shared_count,\
  COALESCE((SELECT round(100.0*success/NULLIF(total,0),2) FROM cf_target_rounds k WHERE k.target_id=t.id ORDER BY finished_at DESC LIMIT 1),\
- (SELECT round(100.0*count(*) FILTER (WHERE r.available)/NULLIF(count(*),0),2) FROM cf_results r WHERE r.target_id=t.id)) AS availability,\
+ (SELECT round(100.0*count(*) FILTER (WHERE r.available)/NULLIF(count(*),0),2) FROM cf_results r WHERE r.target_id=t.id AND family(r.ip)=4)) AS availability,\
  COALESCE((SELECT round(100.0*sum(success)/NULLIF(sum(total),0),2) FROM cf_target_rounds k WHERE k.target_id=t.id),\
- (SELECT round(100.0*count(*) FILTER (WHERE r.available)/NULLIF(count(*),0),2) FROM cf_results r WHERE r.target_id=t.id)) AS overall,\
+ (SELECT round(100.0*count(*) FILTER (WHERE r.available)/NULLIF(count(*),0),2) FROM cf_results r WHERE r.target_id=t.id AND family(r.ip)=4)) AS overall,\
  (SELECT count(*) FROM cf_target_rounds k WHERE k.target_id=t.id) AS rounds,\
  COALESCE((SELECT sum(total) FROM cf_target_rounds k WHERE k.target_id=t.id),\
- (SELECT count(*) FROM cf_results r WHERE r.target_id=t.id)) AS checked_total,\
+ (SELECT count(*) FROM cf_results r WHERE r.target_id=t.id AND family(r.ip)=4)) AS checked_total,\
  COALESCE((SELECT sum(success) FROM cf_target_rounds k WHERE k.target_id=t.id),\
- (SELECT count(*) FROM cf_results r WHERE r.target_id=t.id AND r.available)) AS checked_success";
+ (SELECT count(*) FROM cf_results r WHERE r.target_id=t.id AND family(r.ip)=4 AND r.available)) AS checked_success";
 
 async fn cf_targets_response(client: &tokio_postgres::Client, uri: &str, paged: bool) -> Response {
     let search = query_value(uri, "search");
@@ -779,13 +779,13 @@ async fn get_cf_target(
         Ok(value) => value,
         Err(response) => return response,
     };
-    let count_sql = "SELECT count(*) FROM cf_results WHERE target_id=$1::text::uuid AND available AND ($2='' OR position($2 in host(ip))>0)";
+    let count_sql = "SELECT count(*) FROM cf_results WHERE target_id=$1::text::uuid AND family(ip)=4 AND available AND ($2='' OR position($2 in host(ip))>0)";
     let total = match count(&client, count_sql, &[&id, &search]).await {
         Ok(value) => value,
         Err(response) => return response,
     };
     let page = normalized_page(page, total, 20);
-    let items_sql = "WITH selected AS MATERIALIZED (SELECT ip,http_status,checked_at FROM cf_results WHERE target_id=$1::text::uuid AND available AND ($2='' OR position($2 in host(ip))>0) ORDER BY ip LIMIT $3 OFFSET $4)\
+    let items_sql = "WITH selected AS MATERIALIZED (SELECT ip,http_status,checked_at FROM cf_results WHERE target_id=$1::text::uuid AND family(ip)=4 AND available AND ($2='' OR position($2 in host(ip))>0) ORDER BY ip LIMIT $3 OFFSET $4)\
          SELECT COALESCE(json_agg(r),'[]'::json)::text FROM (SELECT host(s.ip) AS ip,s.http_status,s.checked_at,COALESCE(info.asn,'') AS asn,COALESCE(info.provider,'') AS provider FROM selected s LEFT JOIN LATERAL (SELECT w.asn,w.provider FROM networks w WHERE w.enabled AND s.ip <<= w.cidr AND (w.asn<>'' OR w.provider<>'') ORDER BY masklen(w.cidr) DESC,w.updated_at DESC,w.id LIMIT 1) info ON true ORDER BY s.ip) r";
     let items = match json_rows(&client, items_sql, &[&id, &search, &20i64, &page_offset(page, 20)]).await {
         Ok(value) => value,
@@ -894,13 +894,13 @@ async fn cf_detail_payload(state: &AppState, uri: &str) -> Response {
         Ok(value) => value,
         Err(response) => return response,
     };
-    let count_sql = "SELECT count(*) FROM cf_results WHERE target_id=$1::text::uuid AND available AND ($2='' OR position($2 in host(ip))>0)";
+    let count_sql = "SELECT count(*) FROM cf_results WHERE target_id=$1::text::uuid AND family(ip)=4 AND available AND ($2='' OR position($2 in host(ip))>0)";
     let total = match count(&client, count_sql, &[&id, &search]).await {
         Ok(value) => value,
         Err(response) => return response,
     };
     let page = normalized_page(requested, total, 20);
-    let items_sql = "WITH selected AS MATERIALIZED (SELECT ip,http_status,checked_at FROM cf_results WHERE target_id=$1::text::uuid AND available AND ($2='' OR position($2 in host(ip))>0) ORDER BY ip LIMIT $3 OFFSET $4)\
+    let items_sql = "WITH selected AS MATERIALIZED (SELECT ip,http_status,checked_at FROM cf_results WHERE target_id=$1::text::uuid AND family(ip)=4 AND available AND ($2='' OR position($2 in host(ip))>0) ORDER BY ip LIMIT $3 OFFSET $4)\
          SELECT COALESCE(json_agg(r),'[]'::json)::text FROM (SELECT host(s.ip) AS ip,s.http_status,s.checked_at,COALESCE(info.asn,'') AS asn,COALESCE(info.provider,'') AS provider FROM selected s LEFT JOIN LATERAL (SELECT w.asn,w.provider FROM networks w WHERE w.enabled AND s.ip <<= w.cidr AND (w.asn<>'' OR w.provider<>'') ORDER BY masklen(w.cidr) DESC,w.updated_at DESC,w.id LIMIT 1) info ON true ORDER BY s.ip) r";
     let items = match json_rows(&client, items_sql, &[&id, &search, &20i64, &page_offset(page, 20)]).await {
         Ok(value) => value,
@@ -1757,7 +1757,7 @@ async fn certificate_total(client: &tokio_postgres::Client) -> Result<i64, Respo
     let total = count(
         client,
         "WITH active AS MATERIALIZED (SELECT DISTINCT md5(share_uri) AS config_hash FROM nodes WHERE enabled AND share_uri<>'') \
-         SELECT count(*) FROM node_ip_pool p JOIN active n ON n.config_hash=p.config_hash WHERE p.certificate->>'status'='invalid'",
+         SELECT count(*) FROM node_ip_pool p JOIN active n ON n.config_hash=p.config_hash WHERE family(p.ip)=4 AND p.certificate->>'status'='invalid'",
         &[],
     )
     .await?;
@@ -1774,7 +1774,7 @@ async fn certificate_issues_data(
     let total = certificate_total(client).await?;
     let page = normalized_page(requested, total, size);
     let sql = "WITH active AS MATERIALIZED (SELECT DISTINCT ON (md5(share_uri)) md5(share_uri) AS config_hash,id,name FROM nodes WHERE enabled AND share_uri<>'' ORDER BY md5(share_uri),id), \
-         selected AS MATERIALIZED (SELECT p.checked_at,p.ip,p.protocol,p.config_hash FROM node_ip_pool p WHERE p.certificate->>'status'='invalid' AND p.config_hash=ANY(ARRAY(SELECT config_hash FROM active)) ORDER BY p.checked_at DESC,p.ip,p.protocol LIMIT $1 OFFSET $2) \
+         selected AS MATERIALIZED (SELECT p.checked_at,p.ip,p.protocol,p.config_hash FROM node_ip_pool p WHERE family(p.ip)=4 AND p.certificate->>'status'='invalid' AND p.config_hash=ANY(ARRAY(SELECT config_hash FROM active)) ORDER BY p.checked_at DESC,p.ip,p.protocol LIMIT $1 OFFSET $2) \
          SELECT COALESCE(json_agg(t),'[]'::json)::text FROM (SELECT host(p.ip) AS ip,p.protocol,n.id::text AS node_id,n.name AS node_name,p.certificate,p.checked_at FROM selected s JOIN node_ip_pool p ON p.protocol=s.protocol AND p.ip=s.ip JOIN active n ON n.config_hash=s.config_hash ORDER BY s.checked_at DESC,s.ip,s.protocol) t";
     let items = json_rows(client, sql, &[&size, &page_offset(page, size)]).await?;
     Ok((items, total, page, size))
@@ -1857,7 +1857,7 @@ async fn available_ip_data_for_pair(
     let hidden: Vec<String> = client.query_one(&visibility_sql, &[]).await
         .map_err(db_failure)?.get(0);
     let base = r#"WITH visible AS (
-         SELECT * FROM available_ip_snapshot WHERE ip NOT IN (SELECT unnest($1::text[]::inet[]))
+         SELECT * FROM available_ip_snapshot WHERE family(ip)=4 AND ip NOT IN (SELECT unnest($1::text[]::inet[]))
        ), filtered AS (
          SELECT s.ip,s.asn,s.provider,s.country,s.protocols,s.checks,s.last_checked_at
          FROM visible s WHERE

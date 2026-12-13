@@ -134,18 +134,14 @@ func lookupCompleteNetworkMetadata(ctx context.Context, client *http.Client, bas
 
 func prefixLastAddress(prefix netip.Prefix) netip.Addr {
 	addr := prefix.Masked().Addr()
-	if addr.Is4() {
-		bytes := addr.As4()
-		for bit := prefix.Bits(); bit < 32; bit++ {
-			bytes[bit/8] |= 1 << (7 - bit%8)
-		}
-		return netip.AddrFrom4(bytes)
+	if !addr.Is4() {
+		return netip.Addr{}
 	}
-	bytes := addr.As16()
-	for bit := prefix.Bits(); bit < 128; bit++ {
+	bytes := addr.As4()
+	for bit := prefix.Bits(); bit < 32; bit++ {
 		bytes[bit/8] |= 1 << (7 - bit%8)
 	}
-	return netip.AddrFrom16(bytes)
+	return netip.AddrFrom4(bytes)
 }
 
 func publicMetadataPrefix(p netip.Prefix) bool {
@@ -153,7 +149,7 @@ func publicMetadataPrefix(p netip.Prefix) bool {
 	if !ip.Is4() || !ip.IsGlobalUnicast() || ip.IsPrivate() {
 		return false
 	}
-	for _, reserved := range []string{"100.64.0.0/10", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "198.18.0.0/15", "2001:db8::/32"} {
+	for _, reserved := range []string{"100.64.0.0/10", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "198.18.0.0/15"} {
 		if netip.MustParsePrefix(reserved).Contains(ip) {
 			return false
 		}
@@ -318,7 +314,7 @@ func nextMetadataRetry(previous metadataRetry, now time.Time) metadataRetry {
 }
 
 func (a *app) fillMissingNetworkMetadata(ctx context.Context, retries map[string]metadataRetry) {
-	rows, err := a.db.Query(ctx, "SELECT id::text,cidr::text,asn,provider,registry_country,registry_holder FROM networks WHERE asn='' OR provider='' OR registry_country='' OR registry_holder='' ORDER BY updated_at,id")
+	rows, err := a.db.Query(ctx, "SELECT id::text,cidr::text,asn,provider,registry_country,registry_holder FROM networks WHERE family(cidr)=4 AND (asn='' OR provider='' OR registry_country='' OR registry_holder='') ORDER BY updated_at,id")
 	if err != nil {
 		log.Printf("网段归属补全读取失败: %v", err)
 		return

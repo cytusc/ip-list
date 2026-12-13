@@ -127,7 +127,7 @@ func (a *app) processAutomaticScan(ctx context.Context, protocol, leaseID string
 	var recheckAfter *time.Time
 	err := a.db.QueryRow(ctx, `SELECT q.network_id::text,q.cidr::text,q.user_id::text,q.created_at,q.recheck_after
   FROM network_auto_scans q JOIN networks w ON w.id=q.network_id
-  WHERE q.protocol=$1 AND w.enabled AND w.cidr=q.cidr
+  WHERE q.protocol=$1 AND w.enabled AND w.cidr=q.cidr AND family(w.cidr)=4
   ORDER BY q.created_at,q.network_id LIMIT 1`, protocol).Scan(&networkID, &cidr, &job.UserID, &createdAt, &recheckAfter)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil

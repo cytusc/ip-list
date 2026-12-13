@@ -19,7 +19,7 @@ func tcpPing(ip netip.Addr, port int, timeout time.Duration, name string) (float
 	if err != nil {
 		return 0, false
 	}
-	source := interfaceAddress(*iface, ip.Is6())
+	source := interfaceAddress(*iface)
 	if source == "" {
 		return 0, false
 	}
@@ -27,22 +27,19 @@ func tcpPing(ip netip.Addr, port int, timeout time.Duration, name string) (float
 }
 
 func tcpConnect(ip netip.Addr, port int, timeout time.Duration, iface net.Interface, source string) (float64, bool) {
-	if port < 1 || port > 65535 {
+	local, err := netip.ParseAddr(source)
+	if !ip.Is4() || err != nil || !local.Is4() || port < 1 || port > 65535 {
 		return 0, false
 	}
-	network := "tcp4"
-	if ip.Is6() {
-		network = "tcp6"
-	}
-	dialer := net.Dialer{Timeout: timeout, LocalAddr: &net.TCPAddr{IP: net.ParseIP(source)},
+	dialer := net.Dialer{Timeout: timeout, LocalAddr: &net.TCPAddr{IP: local.AsSlice()},
 		Control: func(_, _ string, raw syscall.RawConn) error {
-			return bindSocket(raw, iface, ip.Is6())
+			return bindSocket(raw, iface)
 		},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	start := time.Now()
-	conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+	conn, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
 	elapsed := time.Since(start)
 	if err != nil {
 		return 0, false
@@ -65,5 +62,5 @@ func logMeasurementInterface(cfg settings, iface net.Interface) {
 	} else if runtime.GOOS == "windows" {
 		engine = "Windows ICMP API"
 	}
-	log.Printf("%s 检测绑定出口网卡：%s（IPv4=%s，IPv6=%s，%s）", measurementLabel(cfg), iface.Name, interfaceAddress(iface, false), interfaceAddress(iface, true), engine)
+	log.Printf("%s 检测绑定出口网卡：%s（IPv4=%s，%s）", measurementLabel(cfg), iface.Name, interfaceAddress(iface), engine)
 }
