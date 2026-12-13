@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -129,6 +130,10 @@ func main() {
 	} else {
 		spoolDir = filepath.Dir(*configPath)
 	}
+	retryDelay := 15 * time.Second
+	if *once {
+		retryDelay = 0
+	}
 	for {
 		roundStarted := time.Now()
 		settings, err := loadSettings(client, base, *token)
@@ -143,13 +148,17 @@ func main() {
 		if !probeIDPattern.MatchString(settings.ProbeID) {
 			log.Fatal("控制端未返回有效 probe_id，请先升级控制端")
 		}
-		pending := filepath.Join(spoolDir, "pending-"+settings.ProbeID+".json")
-		if err := flushPending(pending, client, base, *token); err != nil {
+		loadedAt := time.Now()
+		path := filepath.Join(spoolDir, "pending-"+settings.ProbeID+".json")
+		if err := flushPending(path, client, base, *token, retryDelay); err != nil {
 			if *once {
 				log.Fatal(err)
 			}
 			log.Printf("待补传批次保留：%v", err)
 			time.Sleep(15 * time.Second)
+			continue
+		}
+		if !*once && time.Since(loadedAt) >= retryDelay {
 			continue
 		}
 		iface, interfaceErr := measurementInterface(settings.InterfaceName)
@@ -170,11 +179,10 @@ func main() {
 		}
 		results := runPings(settings)
 		if len(results) > 0 {
-			if err := savePending(pending, results, settings); err != nil {
+			if err := savePending(path, results, settings); err != nil {
 				log.Fatal(err)
 			}
-			reportErr := flushPending(pending, client, base, *token)
-			if reportErr != nil {
+			if reportErr := flushPending(path, client, base, *token, retryDelay); reportErr != nil {
 				if *once {
 					log.Fatal(reportErr)
 				}
@@ -302,7 +310,7 @@ func savePending(path string, results []result, cfg settings) error {
 	return os.Rename(file.Name(), path)
 }
 
-func flushPending(path string, client *http.Client, base, token string) error {
+func flushPending(path string, client *http.Client, base, token string, retryDelay time.Duration) error {
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return nil
@@ -315,12 +323,22 @@ func flushPending(path string, client *http.Client, base, token string) error {
 		return err
 	}
 	for _, batch := range batches {
-		if err := sendBatch(client, base, token, batch); err != nil {
-			if !strings.HasPrefix(err.Error(), "HTTP 409:") {
+		for {
+			err := sendBatch(client, base, token, batch)
+			if err == nil {
+				break
+			}
+			if strings.HasPrefix(err.Error(), "HTTP 409:") {
+				log.Printf("探针配置已变更，停止补传旧模式：%v", err)
+				return os.Remove(path)
+			}
+			var networkErr net.Error
+			if retryDelay <= 0 || !(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+				(errors.As(err, &networkErr) && networkErr.Timeout()) || strings.HasPrefix(err.Error(), "HTTP 5")) {
 				return err
 			}
-			log.Printf("探针配置已变更，停止补传旧模式：%v", err)
-			break
+			log.Printf("待补传批次保留：%v", err)
+			time.Sleep(retryDelay)
 		}
 	}
 	return os.Remove(path)
