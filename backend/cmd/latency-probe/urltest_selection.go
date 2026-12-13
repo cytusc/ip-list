@@ -171,7 +171,7 @@ func urlTestLoop(client *http.Client, base, token string) {
 
 func runURLTestBatch(client *http.Client, endpoint, token, protocol string, measure func(ipguard.URLTestTask) ([]ipguard.URLTestSample, error)) (time.Duration, error) {
 	var task ipguard.URLTestTask
-	query := "?protocol=" + protocol
+	query := "?protocol=" + protocol + "&quality=1"
 	if err := requestJSON(client, http.MethodPost, endpoint+"claim"+query, token, nil, &task); err != nil {
 		return 0, err
 	}
@@ -209,6 +209,15 @@ func measureURLTestTask(task ipguard.URLTestTask) ([]ipguard.URLTestSample, erro
 				return fmt.Errorf("优选任务需要 IPv4 地址")
 			}
 			samples[index].IP = target.IP
+			if target.Quality {
+				if ipguard.FixedNodeIP(target.Node) != target.IP {
+					return fmt.Errorf("质量任务地址与节点不匹配")
+				}
+				samples[index].Quality, err = ipguard.MeasureFixedQuality(target.Node, iface.Name, selectionURL, func() (float64, bool, error) {
+					return measureTarget(ip, settings{InterfaceName: iface.Name}, time.Second)
+				})
+				return err
+			}
 			factory, err := ipguard.NewURLTestProbe(target.Node, iface.Name)
 			if err != nil {
 				log.Printf("%s 优选节点配置无效", ip)

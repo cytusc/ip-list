@@ -202,8 +202,25 @@ CREATE TABLE IF NOT EXISTS latency_probe_results (
  success boolean NOT NULL,
  checked_at timestamptz NOT NULL
 );
-CREATE INDEX IF NOT EXISTS latency_probe_results_probe_ip_time_idx
- ON latency_probe_results(probe_id,ip,checked_at DESC);
+CREATE TABLE IF NOT EXISTS route_quality (
+ probe_id uuid NOT NULL REFERENCES latency_probes(id) ON DELETE CASCADE,
+ ip inet NOT NULL CHECK (family(ip)=4 AND masklen(ip)=32),
+ protocol text NOT NULL CHECK (protocol IN ('vless','vmess')),
+ node_hash text NOT NULL,
+ measured_at timestamptz NOT NULL DEFAULT now(),
+ recheck_requested boolean NOT NULL DEFAULT false,
+ paired smallint NOT NULL CHECK (paired BETWEEN 3 AND 5),
+ ping_p50_ms float8 NOT NULL CHECK (ping_p50_ms>0),
+ ping_p95_ms float8 NOT NULL CHECK (ping_p95_ms BETWEEN ping_p50_ms AND 60000),
+ urltest_p50_ms float8 NOT NULL CHECK (urltest_p50_ms>0),
+ urltest_p95_ms float8 NOT NULL CHECK (urltest_p95_ms BETWEEN urltest_p50_ms AND 60000),
+ gap_p50_ms float8 NOT NULL CHECK (gap_p50_ms>=0),
+ gap_p95_ms float8 NOT NULL CHECK (gap_p95_ms BETWEEN gap_p50_ms AND 60000),
+ downloads smallint NOT NULL CHECK (downloads BETWEEN 0 AND 3),
+ speed_mib_s float8 CHECK (speed_mib_s>0 AND speed_mib_s<'Infinity'::float8),
+ CHECK ((downloads=0)=(speed_mib_s IS NULL)),
+ PRIMARY KEY(probe_id,protocol,ip,node_hash)
+);
 CREATE INDEX IF NOT EXISTS latency_probe_results_time_idx
  ON latency_probe_results(checked_at);
 CREATE TABLE IF NOT EXISTS website_probe_results (
@@ -650,7 +667,6 @@ CREATE OR REPLACE VIEW available_node_ip_pool AS
 
 -- Detailed measurements serve live decisions; older measurements are compacted.
 CREATE TABLE IF NOT EXISTS latency_probe_rollups (
- id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  probe_id uuid NOT NULL REFERENCES latency_probes(id) ON DELETE CASCADE,
  ip inet NOT NULL,
  mode text NOT NULL CHECK (mode IN ('icmp','tcp')),
@@ -663,6 +679,7 @@ CREATE TABLE IF NOT EXISTS latency_probe_rollups (
  max_delay_ms double precision,
  UNIQUE(probe_id,ip,mode,tcp_port,bucket_start)
 );
+ALTER TABLE latency_probe_rollups DROP COLUMN IF EXISTS id;
 CREATE INDEX IF NOT EXISTS latency_probe_rollups_time_idx ON latency_probe_rollups(bucket_start);
 
 CREATE TABLE IF NOT EXISTS engine_jobs (

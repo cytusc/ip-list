@@ -218,6 +218,16 @@ func TestProbeCompactionRebinsExistingSummaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err = a.db.Exec(ctx, `ALTER TABLE latency_probe_rollups ADD COLUMN id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.db.Exec(ctx, schema); err != nil {
+		t.Fatal(err)
+	}
+	var redundant bool
+	if err = a.db.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid='latency_probe_rollups'::regclass AND attname='id' AND NOT attisdropped) OR to_regclass('latency_probe_results_probe_ip_time_idx') IS NOT NULL`).Scan(&redundant); err != nil || redundant {
+		t.Fatalf("obsolete column or index remains: %v", err)
+	}
 	// An expired summary on the same key is discarded, never added to the new day.
 	_, err = a.db.Exec(ctx, `INSERT INTO latency_probe_rollups(probe_id,ip,mode,tcp_port,bucket_start,sample_count,success_count,delay_sum)
  VALUES($1,'1.1.1.1','icmp',0,now()-interval '25 hours',100,0,0)`, id)

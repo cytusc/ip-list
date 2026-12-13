@@ -118,6 +118,10 @@ func downloadSpeedIP(ctx context.Context, template map[string]any, ip netip.Addr
 		return availableIPSpeedResult{}, err
 	}
 	defer proxy.Close()
+	return downloadProxySpeed(ctx, proxy, target, bytes)
+}
+
+func downloadProxySpeed(ctx context.Context, proxy C.Proxy, target string, bytes int64) (availableIPSpeedResult, error) {
 	stopClose := context.AfterFunc(ctx, func() { _ = proxy.Close() })
 	defer stopClose()
 	transport := &http.Transport{

@@ -2,7 +2,6 @@ package ipguard
 
 import (
 	"encoding/json"
-	"math"
 	"net/http"
 	"os"
 	"sort"
@@ -59,8 +58,9 @@ func loadPreferredConfig(w http.ResponseWriter, r *http.Request) (preferredConfi
 }
 
 type URLTestTarget struct {
-	IP   string `json:"ip"`
-	Node string `json:"node"`
+	Quality bool   `json:"quality,omitempty"`
+	IP      string `json:"ip"`
+	Node    string `json:"node"`
 }
 
 type URLTestTask struct {
@@ -70,9 +70,10 @@ type URLTestTask struct {
 }
 
 type URLTestSample struct {
-	IP    string  `json:"ip"`
-	Ping  float64 `json:"ping_ms"`
-	Delay int     `json:"urltest_ms"`
+	IP      string               `json:"ip"`
+	Ping    float64              `json:"ping_ms"`
+	Delay   int                  `json:"urltest_ms"`
+	Quality *QualityMeasurements `json:"quality,omitempty"`
 }
 
 type URLTestReport struct {
@@ -113,6 +114,11 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	quality := r.URL.Query().Get("quality") == "1"
+	limit := 16
+	if quality {
+		limit = 4
+	}
 	rows, err := a.db.Query(r.Context(), `
  WITH templates AS MATERIALIZED (`+cfg.templates+`), job AS (
  SELECT gen_random_uuid() AS batch,interface_name FROM latency_probes WHERE id=$2 AND enabled
@@ -120,10 +126,12 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
  SELECT s.ip,s.country,n.node_hash FROM available_ip_snapshot s JOIN templates n ON n.country=s.country
  LEFT JOIN `+cfg.table+` u ON u.probe_id=$2 AND u.ip=s.ip
  WHERE family(s.ip)=4 AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
+ AND NOT EXISTS(SELECT 1 FROM route_quality q WHERE q.probe_id=$2 AND q.protocol=$3 AND q.ip=s.ip AND q.node_hash=n.node_hash
+ AND NOT ($5 AND q.recheck_requested))
  AND (u.assigned_at IS NULL OR u.assigned_at < now()-interval '30 minutes'
       OR (u.batch IS NOT NULL AND u.assigned_at < now()-interval '3 minutes')
       OR (u.country,u.node_hash) IS DISTINCT FROM (s.country,n.node_hash))
- ORDER BY u.assigned_at NULLS FIRST,s.ip LIMIT 16
+ ORDER BY u.assigned_at NULLS FIRST,s.ip LIMIT $4
  ), claimed AS (
  INSERT INTO `+cfg.table+` AS old(probe_id,ip,country,node_hash,batch,assigned_at)
  SELECT $2,c.ip,c.country,c.node_hash,j.batch,now() FROM candidates c CROSS JOIN job j
@@ -134,7 +142,7 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
  RETURNING ip,country,batch
  )
  SELECT j.batch::text,j.interface_name,host(c.ip),n.share_uri FROM claimed c
- JOIN job j ON j.batch=c.batch JOIN templates n ON n.country=c.country`, cfg.nodes, id)
+ JOIN job j ON j.batch=c.batch JOIN templates n ON n.country=c.country`, cfg.nodes, id, cfg.protocol, limit, quality)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -147,6 +155,7 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
 			dbError(w, err)
 			return
 		}
+		target.Quality = quality && FixedNodeIP(target.Node) == target.IP
 		task.Targets = append(task.Targets, target)
 	}
 	if err := rows.Err(); err != nil {
@@ -170,7 +179,14 @@ func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	seen := make(map[string]bool)
-	for _, sample := range report.Samples {
+	type measurement struct {
+		URLTestSample
+		qualitySummary
+		Hash string `json:"node_hash,omitempty"`
+	}
+	values := make([]measurement, len(report.Samples))
+	var fixed map[string]string
+	for index, sample := range report.Samples {
 		ip, ok := canonicalIP(sample.IP)
 		if !ok || ip != sample.IP || seen[ip] || sample.Ping < 0 || sample.Ping > 60000 ||
 			sample.Delay < 0 || sample.Delay > 60000 || (sample.Ping == 0) != (sample.Delay == 0) {
@@ -178,14 +194,67 @@ func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		seen[ip] = true
+		values[index].URLTestSample = sample
+		if sample.Quality == nil {
+			continue
+		}
+		summary, valid := sample.Quality.summarize()
+		if !valid || sample.Ping != 0 {
+			apiError(w, 422, "无效的质量样本", nil)
+			return
+		}
+		if fixed == nil {
+			fixed = make(map[string]string)
+			rows, err := a.db.Query(r.Context(), `WITH templates AS (`+cfg.templates+`)
+ SELECT host(u.ip),n.share_uri,n.node_hash FROM templates n JOIN `+cfg.table+` u USING(country,node_hash)
+ WHERE u.probe_id=$2 AND u.batch=$3`, cfg.nodes, id, report.Batch)
+			if err != nil {
+				dbError(w, err)
+				return
+			}
+			for rows.Next() {
+				var address, node, hash string
+				if err := rows.Scan(&address, &node, &hash); err != nil {
+					rows.Close()
+					dbError(w, err)
+					return
+				}
+				if FixedNodeIP(node) == address {
+					fixed[address] = hash
+				}
+			}
+			if err := rows.Err(); err != nil {
+				dbError(w, err)
+				return
+			}
+		}
+		if fixed[ip] == "" {
+			apiError(w, 409, "质量批次已过期或固定节点不匹配", nil)
+			return
+		}
+		values[index].Hash = fixed[ip]
+		values[index].qualitySummary = summary
+		values[index].Quality = nil
 	}
 	result, err := a.db.Exec(r.Context(), `
- WITH samples AS (SELECT * FROM jsonb_to_recordset($3::jsonb) AS x(ip inet,ping_ms float8,urltest_ms int)),
- matched AS (SELECT u.ip,x.ping_ms,x.urltest_ms FROM `+cfg.table+` u JOIN samples x ON u.ip=x.ip
- WHERE u.probe_id=$1 AND u.batch=$2 AND u.assigned_at>now()-interval '3 minutes' FOR UPDATE OF u)
- UPDATE `+cfg.table+` u SET batch=NULL,measured_at=now(),ping_ms=m.ping_ms,urltest_ms=m.urltest_ms
+ WITH samples AS (SELECT * FROM jsonb_to_recordset($3::jsonb) AS x(ip inet,ping_ms float8,urltest_ms int,node_hash text,
+ paired int,ping_p50_ms float8,ping_p95_ms float8,urltest_p50_ms float8,urltest_p95_ms float8,gap_p50_ms float8,gap_p95_ms float8,downloads int,speed_mib_s float8)),
+ matched AS (SELECT x.* FROM `+cfg.table+` u JOIN samples x ON u.ip=x.ip
+ WHERE u.probe_id=$1 AND u.batch=$2 AND (x.node_hash IS NULL OR x.node_hash=u.node_hash)
+ AND u.assigned_at>now()-interval '3 minutes' FOR UPDATE OF u),
+ archived AS (
+ INSERT INTO route_quality(probe_id,ip,protocol,node_hash,paired,ping_p50_ms,ping_p95_ms,urltest_p50_ms,urltest_p95_ms,gap_p50_ms,gap_p95_ms,downloads,speed_mib_s)
+ SELECT $1,ip,$5,node_hash,paired,ping_p50_ms,ping_p95_ms,urltest_p50_ms,urltest_p95_ms,gap_p50_ms,gap_p95_ms,downloads,speed_mib_s
+ FROM matched WHERE paired>=3 AND (SELECT count(*) FROM matched)=$4
+ ON CONFLICT(probe_id,protocol,ip,node_hash) DO UPDATE SET measured_at=now(),recheck_requested=false,
+ paired=excluded.paired,ping_p50_ms=excluded.ping_p50_ms,ping_p95_ms=excluded.ping_p95_ms,
+ urltest_p50_ms=excluded.urltest_p50_ms,urltest_p95_ms=excluded.urltest_p95_ms,
+ gap_p50_ms=excluded.gap_p50_ms,gap_p95_ms=excluded.gap_p95_ms,downloads=excluded.downloads,speed_mib_s=excluded.speed_mib_s
+ WHERE route_quality.recheck_requested AND (excluded.downloads>0 OR route_quality.downloads=0))
+ UPDATE `+cfg.table+` u SET batch=NULL,measured_at=CASE WHEN m.node_hash IS NULL THEN now() END,
+ ping_ms=CASE WHEN m.node_hash IS NULL THEN m.ping_ms END,urltest_ms=CASE WHEN m.node_hash IS NULL THEN m.urltest_ms END
  FROM matched m WHERE u.probe_id=$1 AND u.ip=m.ip AND u.batch=$2
- AND (SELECT count(*) FROM matched)=$4`, id, report.Batch, report.Samples, len(report.Samples))
+ AND (SELECT count(*) FROM matched)=$4`, id, report.Batch, values, len(values), cfg.protocol)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -253,18 +322,33 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 	for code := range cfg.nodes {
 		scores[code] = preferredScores{make(map[string]float64), make(map[string]float64)}
 	}
+	quality := make(map[string]map[string]json.RawMessage)
 	rows, err := a.db.Query(r.Context(), `
- WITH templates AS (`+cfg.templates+`)
- SELECT u.country,u.probe_id::text,host(u.ip),u.ping_ms,u.urltest_ms,
-        COALESCE(o.region,l.location->>'region',''),COALESCE(o.city,l.location->>'city','')
+ WITH templates AS (`+cfg.templates+`), profiles AS MATERIALIZED (
+ SELECT n.country,q.* FROM route_quality q JOIN templates n ON n.node_hash=q.node_hash
+ WHERE q.probe_id IN ($2,$3) AND q.protocol=$4
+ ), live AS (
+ SELECT * FROM ping_tier_samples($3::uuid::text,$2::uuid::text,ARRAY(SELECT ip FROM profiles),'[]'::jsonb)
+ ), results AS (
+ SELECT u.country,u.probe_id,u.ip,u.ping_ms,abs(u.urltest_ms-u.ping_ms) AS gap,NULL::jsonb AS quality,true AS online
  FROM `+cfg.table+` u JOIN templates n ON n.country=u.country AND n.node_hash=u.node_hash
+ WHERE u.probe_id IN ($2,$3) AND u.measured_at > now()-interval '24 hours' AND u.ping_ms>0 AND u.urltest_ms>0
+ AND NOT EXISTS(SELECT 1 FROM profiles q WHERE q.ip=u.ip AND q.probe_id=u.probe_id AND q.country=u.country)
+ UNION ALL
+ SELECT q.country,q.probe_id,q.ip,q.ping_p95_ms,q.gap_p95_ms,
+ (to_jsonb(q)-ARRAY['probe_id','ip','node_hash','country','protocol']) || jsonb_build_object('success_rate',q.paired/5.0,'download_success_rate',q.downloads/3.0),
+ coalesce(CASE WHEN q.probe_id=$2 THEN l.telecom_ok ELSE l.unicom_ok END,false)
+ FROM profiles q LEFT JOIN live l ON l.ip=q.ip
+ )
+ SELECT u.country,u.probe_id::text,host(u.ip),u.ping_ms,u.gap,u.online,u.quality || jsonb_build_object('online',u.online),
+        COALESCE(o.region,l.location->>'region',''),COALESCE(o.city,l.location->>'city','')
+ FROM results u
  JOIN latency_probes p ON p.id=u.probe_id AND p.enabled
  JOIN available_ip_snapshot s ON s.ip=u.ip AND s.country=u.country
  LEFT JOIN ip_location_overrides o ON o.ip=s.ip
  LEFT JOIN dns_ip_locations l ON l.ip=s.ip AND l.policy_version=3
- WHERE u.probe_id IN ($2,$3) AND u.measured_at > now()-interval '24 hours'
- AND u.ping_ms>0 AND u.urltest_ms>0 AND u.country=COALESCE(o.country,l.country,s.country)
- AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)`, cfg.nodes, cfg.telecom, cfg.unicom)
+ WHERE u.country=COALESCE(o.country,l.country,s.country)
+ AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)`, cfg.nodes, cfg.telecom, cfg.unicom, cfg.protocol)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -272,14 +356,25 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	for rows.Next() {
 		var code, probe, ip, region, city string
-		var ping, url float64
-		if err := rows.Scan(&code, &probe, &ip, &ping, &url, &region, &city); err != nil {
+		var ping, gap float64
+		var online bool
+		var profile []byte
+		if err := rows.Scan(&code, &probe, &ip, &ping, &gap, &online, &profile, &region, &city); err != nil {
 			dbError(w, err)
 			return
 		}
+		if profile != nil {
+			if quality[ip] == nil {
+				quality[ip] = make(map[string]json.RawMessage)
+			}
+			carrier := "telecom"
+			if probe == cfg.unicom {
+				carrier = "unicom"
+			}
+			quality[ip][carrier] = profile
+		}
 		maxPing, maxGap := ProtocolURLTestLimits(cfg.protocol, code, region, city)
-		gap := math.Abs(url - ping)
-		if ping > maxPing || gap > maxGap {
+		if !online || ping > maxPing || gap > maxGap {
 			continue
 		}
 		target := scores[code].telecom
@@ -297,5 +392,5 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 		results[code] = group.lists()
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	respond(w, 200, map[string]any{"protocol": cfg.protocol, "requested_country": requested, "fallback": fallback, "countries": results})
+	respond(w, 200, map[string]any{"protocol": cfg.protocol, "requested_country": requested, "fallback": fallback, "countries": results, "quality": quality})
 }

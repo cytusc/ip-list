@@ -78,10 +78,10 @@ func (a *app) compactProbeSamples(ctx context.Context, limit int) (int64, error)
 	// counts, including buckets split across batches or receiving late samples.
 	var rebinned int64
 	err = tx.QueryRow(ctx, `WITH removed AS (
- DELETE FROM latency_probe_rollups WHERE id IN (
- SELECT id FROM latency_probe_rollups
+ DELETE FROM latency_probe_rollups WHERE ctid = ANY(ARRAY(
+ SELECT ctid FROM latency_probe_rollups
  WHERE bucket_start<>date_bin('15 minutes',bucket_start,'2000-01-01'::timestamptz)
- ORDER BY bucket_start LIMIT $1) RETURNING *
+ ORDER BY bucket_start LIMIT $1 FOR UPDATE)) RETURNING *
  ), merged AS (
  INSERT INTO latency_probe_rollups(probe_id,ip,mode,tcp_port,bucket_start,sample_count,success_count,delay_sum,min_delay_ms,max_delay_ms)
  SELECT probe_id,ip,mode,tcp_port,date_bin('15 minutes',bucket_start,'2000-01-01'::timestamptz),
