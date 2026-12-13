@@ -115,9 +115,10 @@ func main() {
 		log.Printf("连接和鉴权成功：%d 个目标，间隔 %d 秒", len(cfg.IPs), cfg.Interval)
 		return
 	}
+	var tasks taskCache
 	if !*once {
 		go heartbeatLoop(client, base, *token)
-		go websiteLoop(client, base, *token)
+		go websiteLoop(client, base, *token, &tasks)
 		go urlTestLoop(client, base, *token)
 	}
 	var spoolDir string
@@ -130,36 +131,37 @@ func main() {
 	} else {
 		spoolDir = filepath.Dir(*configPath)
 	}
-	retryDelay := 15 * time.Second
-	if *once {
-		retryDelay = 0
-	}
+	var queue *windowQueue
 	for {
 		roundStarted := time.Now()
-		settings, err := loadSettings(client, base, *token)
-		if err != nil {
-			if *once {
+		settings := tasks.current(roundStarted)
+		if *once {
+			settings, err = loadSettings(client, base, *token)
+			if err != nil {
 				log.Fatal(err)
 			}
-			log.Printf("读取探针任务失败: %v", err)
-			time.Sleep(30 * time.Second)
+		} else if settings.ProbeID == "" {
+			time.Sleep(time.Second)
 			continue
 		}
 		if !probeIDPattern.MatchString(settings.ProbeID) {
 			log.Fatal("控制端未返回有效 probe_id，请先升级控制端")
 		}
-		loadedAt := time.Now()
 		path := filepath.Join(spoolDir, "pending-"+settings.ProbeID+".json")
-		if err := flushPending(path, client, base, *token, retryDelay); err != nil {
-			if *once {
+		if queue == nil {
+			queue = &windowQueue{legacy: path, dir: filepath.Join(spoolDir, "windows-"+settings.ProbeID)}
+			if err := queue.seal(); err != nil {
 				log.Fatal(err)
 			}
-			log.Printf("待补传批次保留：%v", err)
-			time.Sleep(15 * time.Second)
-			continue
-		}
-		if !*once && time.Since(loadedAt) >= retryDelay {
-			continue
+			if *once {
+				if err := queue.flush(client, base, *token); err != nil {
+					log.Fatal(err)
+				}
+			} else {
+				go queue.run(client, base, *token)
+			}
+		} else if path != queue.legacy {
+			log.Fatal("探针身份已变更，请重启探针")
 		}
 		iface, interfaceErr := measurementInterface(settings.InterfaceName)
 		if interfaceErr != nil {
@@ -179,14 +181,16 @@ func main() {
 		}
 		results := runPings(settings)
 		if len(results) > 0 {
-			if err := savePending(path, results, settings); err != nil {
-				log.Fatal(err)
-			}
-			if reportErr := flushPending(path, client, base, *token, retryDelay); reportErr != nil {
-				if *once {
-					log.Fatal(reportErr)
+			if *once {
+				err = savePending(path, results, settings)
+				if err == nil {
+					err = flushPending(path, client, base, *token, 0)
 				}
-				log.Printf("上报检测结果失败: %v", reportErr)
+			} else {
+				err = queue.append(results, settings)
+			}
+			if err != nil {
+				log.Fatal(err)
 			} else {
 				ok := 0
 				minDelay, maxDelay := math.Inf(1), 0.0
@@ -288,6 +292,10 @@ func savePending(path string, results []result, cfg settings) error {
 	for start := 0; start < len(results); start += 5000 {
 		batches = append(batches, newBatch(results[start:min(start+5000, len(results))], cfg))
 	}
+	return writeBatches(path, batches)
+}
+
+func writeBatches(path string, batches []resultBatch) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
@@ -322,7 +330,7 @@ func flushPending(path string, client *http.Client, base, token string, retryDel
 	if err := json.Unmarshal(data, &batches); err != nil {
 		return err
 	}
-	for _, batch := range batches {
+	for index, batch := range batches {
 		for {
 			err := sendBatch(client, base, token, batch)
 			if err == nil {
@@ -330,7 +338,7 @@ func flushPending(path string, client *http.Client, base, token string, retryDel
 			}
 			if strings.HasPrefix(err.Error(), "HTTP 409:") {
 				log.Printf("探针配置已变更，停止补传旧模式：%v", err)
-				return os.Remove(path)
+				break
 			}
 			var networkErr net.Error
 			if retryDelay <= 0 || !(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
@@ -339,6 +347,11 @@ func flushPending(path string, client *http.Client, base, token string, retryDel
 			}
 			log.Printf("待补传批次保留：%v", err)
 			time.Sleep(retryDelay)
+		}
+		if index+1 < len(batches) {
+			if err := writeBatches(path, batches[index+1:]); err != nil {
+				return err
+			}
 		}
 	}
 	return os.Remove(path)

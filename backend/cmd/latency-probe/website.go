@@ -18,10 +18,11 @@ import (
 	"ipguard/backend/internal/websiteprobe"
 )
 
-func websiteLoop(client *http.Client, base, token string) {
+func websiteLoop(client *http.Client, base, token string, tasks *taskCache) {
 	for {
 		started := time.Now()
 		cfg, err := loadSettings(client, base, token)
+		tasks.update(cfg, err, started)
 		if err != nil {
 			// requestJSON errors may contain a URL or arbitrary control-plane response text.
 			log.Print("HTTPS 检测：读取配置失败，本轮未测量")

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,66 @@ import (
 	"testing"
 	"time"
 )
+
+func TestWindowPreservesRoundsAcrossLostAckAndRestart(t *testing.T) {
+	dir := t.TempDir()
+	queue := &windowQueue{legacy: filepath.Join(dir, "pending.json"), dir: filepath.Join(dir, "windows")}
+	start := time.Now().UTC()
+	add := func(offset time.Duration) {
+		if err := queue.append([]result{{IP: "192.0.2.1", CheckedAt: start.Add(offset)}}, settings{Mode: "icmp"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requests := make(chan resultBatch, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var batch resultBatch
+		if err := json.NewDecoder(request.Body).Decode(&batch); err != nil {
+			t.Error(err)
+		}
+		requests <- batch
+		if len(requests) > 1 {
+			_, _ = writer.Write([]byte(`{"saved":0}`))
+		}
+	}))
+	defer server.Close()
+	flush := func() error { return queue.flush(server.Client(), server.URL, "test") }
+	add(0)
+	add(20 * time.Second)
+	if err := flush(); err != nil || len(requests) != 0 {
+		t.Fatal("open window sent early", err)
+	}
+	if err := queue.seal(); err != nil || flush() == nil {
+		t.Fatal("missing acknowledgement", err)
+	}
+	add(time.Minute)
+	queue = &windowQueue{legacy: queue.legacy, dir: queue.dir}
+	if err := queue.seal(); err != nil {
+		t.Fatal(err)
+	}
+	if err := flush(); err != nil || len(requests) != 3 {
+		t.Fatal("failed replay", err, len(requests))
+	}
+	first, replay, next := <-requests, <-requests, <-requests
+	if first.ID != replay.ID || replay.ID == next.ID || len(replay.Results) != 2 || len(next.Results) != 1 ||
+		!replay.Results[0].CheckedAt.Equal(start) || !replay.Results[1].CheckedAt.Equal(start.Add(20*time.Second)) {
+		t.Fatal("window identity or timestamps changed")
+	}
+}
+
+func TestCachedTaskExpiryAndRevocation(t *testing.T) {
+	var tasks taskCache
+	start := time.Now()
+	cfg := settings{ProbeID: "example"}
+	tasks.update(cfg, nil, start)
+	tasks.update(settings{}, errors.New("HTTP 502: unavailable"), start.Add(time.Minute))
+	if tasks.current(start.Add(time.Minute)).ProbeID != cfg.ProbeID || tasks.current(start.Add(15*time.Minute)).ProbeID != "" {
+		t.Fatal("temporary failure reset or prolonged task")
+	}
+	tasks.update(settings{}, errors.New("HTTP 401: disabled"), start)
+	if tasks.current(start).ProbeID != "" {
+		t.Fatal("revoked task reused")
+	}
+}
 
 func TestPendingRoundReplaysIdenticalBatchesAfterLostAck(t *testing.T) {
 	checkedAt := time.Now().UTC()
