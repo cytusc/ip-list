@@ -116,33 +116,57 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	quality := r.URL.Query().Get("quality") == "1"
 	limit := 16
+	fixed := make(map[string]string)
 	if quality {
 		limit = 4
+		rows, err := a.db.Query(r.Context(), cfg.templates, cfg.nodes)
+		if err != nil {
+			dbError(w, err)
+			return
+		}
+		for rows.Next() {
+			var country, node, hash string
+			if err := rows.Scan(&country, &node, &hash); err != nil {
+				rows.Close()
+				dbError(w, err)
+				return
+			}
+			if ip := FixedNodeIP(node); ip != "" {
+				fixed[hash] = ip
+			}
+		}
+		if err := rows.Err(); err != nil {
+			dbError(w, err)
+			return
+		}
 	}
 	rows, err := a.db.Query(r.Context(), `
- WITH templates AS MATERIALIZED (`+cfg.templates+`), job AS (
+ WITH templates AS MATERIALIZED (SELECT n.*,($6::jsonb ->> n.node_hash)::inet AS fixed_ip FROM (`+cfg.templates+`) n), job AS (
  SELECT gen_random_uuid() AS batch,interface_name FROM latency_probes WHERE id=$2 AND enabled
  ), candidates AS (
- SELECT s.ip,s.country,n.node_hash FROM available_ip_snapshot s JOIN templates n ON n.country=s.country
+ SELECT s.ip,s.country,n.node_hash,u.xmin AS version FROM available_ip_snapshot s JOIN templates n ON n.country=s.country
  LEFT JOIN `+cfg.table+` u ON u.probe_id=$2 AND u.ip=s.ip
  WHERE family(s.ip)=4 AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
  AND NOT EXISTS(SELECT 1 FROM route_quality q WHERE q.probe_id=$2 AND q.protocol=$3 AND q.ip=s.ip AND q.node_hash=n.node_hash
  AND NOT ($5 AND q.recheck_requested))
- AND (u.assigned_at IS NULL OR u.assigned_at < now()-interval '30 minutes'
-      OR (u.batch IS NOT NULL AND u.assigned_at < now()-interval '3 minutes')
-      OR (u.country,u.node_hash) IS DISTINCT FROM (s.country,n.node_hash))
- ORDER BY u.assigned_at NULLS FIRST,s.ip LIMIT $4
+ AND (u.assigned_at IS NULL OR (u.country,u.node_hash) IS DISTINCT FROM (s.country,n.node_hash)
+      OR ((u.batch IS NULL OR u.assigned_at < now()-interval '3 minutes') AND CASE
+          WHEN u.measured_at IS NULL THEN u.batch IS NOT NULL OR u.assigned_at < now()-interval '30 minutes'
+          WHEN s.ip=n.fixed_ip THEN true
+          ELSE u.measured_at < now()-CASE WHEN u.ping_ms>0 AND u.urltest_ms>0 THEN interval '20 hours' ELSE interval '6 hours' END
+      END))
+ ORDER BY (s.ip=n.fixed_ip) IS TRUE DESC,u.assigned_at NULLS FIRST,s.ip LIMIT $4
  ), claimed AS (
  INSERT INTO `+cfg.table+` AS old(probe_id,ip,country,node_hash,batch,assigned_at)
  SELECT $2,c.ip,c.country,c.node_hash,j.batch,now() FROM candidates c CROSS JOIN job j
  ON CONFLICT(probe_id,ip) DO UPDATE SET country=excluded.country,node_hash=excluded.node_hash,
  batch=excluded.batch,assigned_at=now(),
  measured_at=CASE WHEN (old.country,old.node_hash)=(excluded.country,excluded.node_hash) THEN old.measured_at END
- WHERE old.assigned_at < now()-interval '3 minutes' OR (old.country,old.node_hash) IS DISTINCT FROM (excluded.country,excluded.node_hash)
+ WHERE old.xmin=(SELECT version FROM candidates WHERE ip=excluded.ip)
  RETURNING ip,country,batch
  )
  SELECT j.batch::text,j.interface_name,host(c.ip),n.share_uri FROM claimed c
- JOIN job j ON j.batch=c.batch JOIN templates n ON n.country=c.country`, cfg.nodes, id, cfg.protocol, limit, quality)
+ JOIN job j ON j.batch=c.batch JOIN templates n ON n.country=c.country`, cfg.nodes, id, cfg.protocol, limit, quality, fixed)
 	if err != nil {
 		dbError(w, err)
 		return

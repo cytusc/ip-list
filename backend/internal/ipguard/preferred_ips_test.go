@@ -133,6 +133,11 @@ func TestPreferredWorkflow(t *testing.T) {
 	if got := call("?protocol=vmess", "", nil, 200); !strings.Contains(got, `"HK":{"all":["1.1.1.2"],"telecom":["1.1.1.2"],"unicom":["1.1.1.1","1.1.1.2"]}`) || strings.Contains(got, "vmess://") {
 		t.Fatal(got)
 	}
+	exec(`UPDATE vmess_urltest_results SET assigned_at=now()-interval '31 minutes'`)
+	var reused URLTestTask
+	if err := json.Unmarshal([]byte(call("claim?protocol=vmess&quality=1", tokens[0], nil, 200)), &reused); err != nil || len(reused.Targets) != 0 {
+		t.Fatal("repeated VMess measurement", err)
+	}
 	t.Setenv("URLTEST_VMESS_NODES", `{"HK":"`+vmessFixture("new.example.org")+`"}`)
 	if got := call("?protocol=vmess", "", nil, 200); strings.Contains(got, "1.1.1.") {
 		t.Fatal(got)
@@ -164,8 +169,16 @@ func TestPreferredWorkflow(t *testing.T) {
 	stale.Batch = claim(tokens[0], 1).Batch
 	call("results", tokens[0], stale, 200)
 	exec(`UPDATE urltest_results SET assigned_at=now()-interval '31 minutes' WHERE ip='1.1.1.1'`)
+	claim(tokens[0], 0)
+	exec(`UPDATE urltest_results SET batch=gen_random_uuid() WHERE ip='1.1.1.1'`)
+	claim(tokens[0], 0)
+	exec(`UPDATE urltest_results SET measured_at=now()-interval '21 hours' WHERE ip='1.1.1.1'`)
 	next := claim(tokens[0], 1)
 	call("results", tokens[0], URLTestReport{next.Batch, []URLTestSample{{"1.1.1.1", 0, 0, nil}}}, 200)
+	exec(`UPDATE urltest_results SET assigned_at=now()-interval '5 hours',measured_at=now()-interval '5 hours' WHERE ip='1.1.1.1'`)
+	claim(tokens[0], 0)
+	exec(`UPDATE urltest_results SET measured_at=now()-interval '7 hours' WHERE ip='1.1.1.1'`)
+	claim(tokens[0], 1)
 	if got := call("?country=HK", "", nil, 200); !strings.Contains(got, `"all":[],"telecom":[]`) {
 		t.Fatal(got)
 	}
@@ -178,10 +191,17 @@ func TestPreferredWorkflow(t *testing.T) {
 	}
 	t.Setenv("URLTEST_NODES", `{"HK":"hk.example.org"}`)
 	exec(`UPDATE node_test_samples SET share_uri='vless://01234567-89ab-4cde-8123-456789abcdef@192.0.2.1:443?type=grpc&security=tls&sni=hk.example.org' WHERE name='hk';
- INSERT INTO available_ip_snapshot(ip,country) VALUES ('192.0.2.1','HK'),('192.0.2.2','HK')`)
+ INSERT INTO available_ip_snapshot(ip,country) VALUES ('192.0.2.1','HK')`)
+	legacy := claim(tokens[0], 1)
+	call("results", tokens[0], URLTestReport{legacy.Batch, []URLTestSample{{"192.0.2.1", 20, 50, nil}}}, 200)
+	exec(`INSERT INTO available_ip_snapshot(ip,country) VALUES ('192.0.2.2','HK'),('192.0.2.3','HK'),('192.0.2.4','HK'),('192.0.2.5','HK')`)
 	var fixed URLTestTask
-	if err := json.Unmarshal([]byte(call("claim?quality=1", tokens[0], nil, 200)), &fixed); err != nil || len(fixed.Targets) != 2 {
+	if err := json.Unmarshal([]byte(call("claim?quality=1", tokens[0], nil, 200)), &fixed); err != nil || len(fixed.Targets) != 4 {
 		t.Fatal(err, fixed)
+	}
+	exec(`DELETE FROM available_ip_snapshot WHERE ip IN ('192.0.2.3','192.0.2.4','192.0.2.5')`)
+	if err := json.Unmarshal([]byte(call("claim?quality=1", tokens[0], nil, 200)), &reused); err != nil || len(reused.Targets) != 0 {
+		t.Fatal("reclaimed active lease", err)
 	}
 	for _, target := range fixed.Targets {
 		if target.Quality != (target.IP == "192.0.2.1") {
@@ -192,7 +212,7 @@ func TestPreferredWorkflow(t *testing.T) {
 	batch := URLTestReport{fixed.Batch, []URLTestSample{{IP: "192.0.2.2", Quality: measurements}}}
 	call("results", tokens[0], batch, 409)
 	batch.Samples[0].IP = "192.0.2.1"
-	batch.Samples = append(batch.Samples, URLTestSample{IP: "192.0.2.3"})
+	batch.Samples = append(batch.Samples, URLTestSample{IP: "192.0.2.6"})
 	call("results", tokens[0], batch, 409)
 	batch.Samples[1].IP = "192.0.2.2"
 	call("results", tokens[0], batch, 200)
