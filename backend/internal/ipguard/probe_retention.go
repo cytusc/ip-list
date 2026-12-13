@@ -2,14 +2,17 @@ package ipguard
 
 import (
 	"context"
+	"errors"
 	"log"
 	"time"
 )
 
+var errProbeCompactionBusy = errors.New("probe compaction already running")
+
 // A batch moves samples and updates summaries in one transaction. Additive
 // upserts also handle late reports and buckets split across batches safely.
 func (a *app) compactProbeSamples(ctx context.Context, limit int) (int64, error) {
-	if limit == 0 {
+	if limit <= 0 {
 		return 0, nil
 	}
 	tx, err := a.db.Begin(ctx)
@@ -18,26 +21,29 @@ func (a *app) compactProbeSamples(ctx context.Context, limit int) (int64, error)
 	}
 	defer tx.Rollback(ctx)
 	var locked bool
-	if err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(736429102)`).Scan(&locked); err != nil || !locked {
+	if err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(736429102)`).Scan(&locked); err != nil {
 		return 0, err
 	}
-	websiteExpired, err := tx.Exec(ctx, `DELETE FROM website_probe_results WHERE ctid IN (
- SELECT ctid FROM website_probe_results WHERE checked_at<now()-interval '2 hours' ORDER BY checked_at LIMIT $1)`, limit)
+	if !locked {
+		return 0, errProbeCompactionBusy
+	}
+	cleanupLimit := min(limit, 10000)
+	websiteExpired, err := tx.Exec(ctx, `DELETE FROM website_probe_results WHERE ctid = ANY(ARRAY(
+ SELECT ctid FROM website_probe_results WHERE checked_at<now()-interval '2 hours' ORDER BY checked_at LIMIT $1))`, cleanupLimit)
 	if err != nil {
 		return 0, err
 	}
-	if _, err = tx.Exec(ctx, `DELETE FROM latency_probe_batches WHERE received_at<now()-interval '25 hours'`); err != nil {
+	batches, err := tx.Exec(ctx, `DELETE FROM latency_probe_batches WHERE ctid = ANY(ARRAY(
+ SELECT ctid FROM latency_probe_batches WHERE received_at<now()-interval '25 hours' ORDER BY received_at LIMIT $1))`, cleanupLimit)
+	if err != nil {
 		return 0, err
 	}
 	var moved int64
-	err = tx.QueryRow(ctx, `WITH boundary AS MATERIALIZED (
- SELECT checked_at,id FROM latency_probe_results
- WHERE checked_at<date_bin('15 minutes',now()-interval '2 hours','2000-01-01'::timestamptz)
- ORDER BY checked_at,id OFFSET ($1::bigint-1) LIMIT 1
- ), removed AS (
+	err = tx.QueryRow(ctx, `WITH removed AS (
  DELETE FROM latency_probe_results
+ WHERE ctid = ANY(ARRAY(SELECT ctid FROM latency_probe_results
  WHERE checked_at<date_bin('15 minutes',now()-interval '2 hours','2000-01-01'::timestamptz)
- AND (checked_at,id)<=(COALESCE((SELECT checked_at FROM boundary),'infinity'::timestamptz),COALESCE((SELECT id FROM boundary),0))
+ ORDER BY checked_at LIMIT $1))
  RETURNING *
  ), summarized AS (
  INSERT INTO latency_probe_rollups(probe_id,ip,mode,tcp_port,bucket_start,sample_count,success_count,delay_sum,min_delay_ms,max_delay_ms)
@@ -58,11 +64,15 @@ func (a *app) compactProbeSamples(ctx context.Context, limit int) (int64, error)
 		return 0, err
 	}
 	// Bound expiry work as well; disabled probes are included automatically.
-	expired, err := tx.Exec(ctx, `DELETE FROM latency_probe_rollups WHERE id IN (
- SELECT id FROM latency_probe_rollups WHERE bucket_start<date_bin('15 minutes',now()-interval '24 hours','2000-01-01'::timestamptz)
- ORDER BY bucket_start LIMIT $1)`, limit)
+	expired, err := tx.Exec(ctx, `DELETE FROM latency_probe_rollups WHERE ctid = ANY(ARRAY(
+ SELECT ctid FROM latency_probe_rollups WHERE bucket_start<date_bin('15 minutes',now()-interval '24 hours','2000-01-01'::timestamptz)
+ ORDER BY bucket_start LIMIT $1))`, cleanupLimit)
 	if err != nil {
 		return 0, err
+	}
+	total := moved + expired.RowsAffected() + websiteExpired.RowsAffected() + batches.RowsAffected()
+	if total > 0 {
+		return total, tx.Commit(ctx)
 	}
 	// Fold existing five-minute summaries into the new buckets without losing
 	// counts, including buckets split across batches or receiving late samples.
@@ -84,14 +94,16 @@ func (a *app) compactProbeSamples(ctx context.Context, limit int) (int64, error)
  min_delay_ms=LEAST(latency_probe_rollups.min_delay_ms,excluded.min_delay_ms),
  max_delay_ms=GREATEST(latency_probe_rollups.max_delay_ms,excluded.max_delay_ms)
  RETURNING 1
- ) SELECT count(*) FROM removed`, limit).Scan(&rebinned)
+ ) SELECT count(*) FROM removed`, cleanupLimit).Scan(&rebinned)
 	if err != nil {
 		return 0, err
 	}
-	return moved + expired.RowsAffected() + rebinned + websiteExpired.RowsAffected(), tx.Commit(ctx)
+	return rebinned, tx.Commit(ctx)
 }
 
 func (a *app) maintainProbeSamples(ctx context.Context) {
+	const maxBatch = 60000
+	limit := maxBatch
 	lastVacuum := time.Time{}
 	lastLog := time.Time{}
 	var pendingLog int64
@@ -100,20 +112,26 @@ func (a *app) maintainProbeSamples(ctx context.Context) {
 		work, cancel := context.WithTimeout(ctx, 45*time.Second)
 		var total int64
 		drained := false
-		for work.Err() == nil {
-			batch, stop := context.WithTimeout(work, 10*time.Second)
-			n, err := a.compactProbeSamples(batch, 20000)
-			stop()
+		deadline, _ := work.Deadline()
+		for work.Err() == nil && time.Until(deadline) > 0 {
+			started := time.Now()
+			n, err := a.compactProbeSamples(work, limit)
 			if err != nil {
-				// Expiring the pass budget intentionally yields to foreground work.
-				if ctx.Err() == nil && work.Err() == nil {
-					log.Printf("压缩探针采样失败: %v", err)
+				if ctx.Err() == nil && err != errProbeCompactionBusy {
+					log.Printf("压缩探针采样失败 (limit=%d): %v", limit, err)
+					if work.Err() == context.DeadlineExceeded && total == 0 {
+						limit = max(5000, limit/2)
+					}
 				}
 				break
 			}
 			total += n
 			if n == 0 {
+				limit = maxBatch
 				drained = true
+				break
+			}
+			if time.Until(deadline) < time.Since(started)+time.Second {
 				break
 			}
 			// Give foreground queries room during the initial historical backfill.

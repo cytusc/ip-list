@@ -135,6 +135,43 @@ func TestProbeCompactionLimitsEqualTimestamps(t *testing.T) {
 	}
 }
 
+func TestProbeCompactionBusyIsNotDrained(t *testing.T) {
+	app := paginationApp(t)
+	ctx := context.Background()
+	tx, err := app.db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(736429102)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.compactProbeSamples(ctx, 10); err != errProbeCompactionBusy {
+		t.Fatalf("expected busy, got %v", err)
+	}
+}
+
+func TestProbeCompactionBoundsReceiptCleanup(t *testing.T) {
+	app := paginationApp(t)
+	ctx := context.Background()
+	_, err := app.db.Exec(ctx, `WITH probe AS (
+ INSERT INTO latency_probes(name,token_hash) VALUES('receipts','receipts') RETURNING id)
+ INSERT INTO latency_probe_batches(probe_id,batch_id,received_at)
+ SELECT id,lpad(seq::text,26,'0'),now()-seq*interval '1 hour' FROM probe,generate_series(24,28) seq WHERE seq<>25`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int64{2, 1, 0} {
+		if moved, err := app.compactProbeSamples(ctx, 2); err != nil || moved != want {
+			t.Fatalf("removed=%d want=%d err=%v", moved, want, err)
+		}
+	}
+	var remaining int
+	if err := app.db.QueryRow(ctx, `SELECT batch_id::int FROM latency_probe_batches`).Scan(&remaining); err != nil || remaining != 24 {
+		t.Fatalf("recent receipt=%d err=%v", remaining, err)
+	}
+}
+
 func TestProbeCompactionRollbackAndBoundary(t *testing.T) {
 	a := paginationApp(t)
 	ctx := context.Background()
