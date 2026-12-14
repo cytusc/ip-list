@@ -86,7 +86,7 @@ URLTest 结果提交遇到超时、EOF 或 HTTP 5xx 时，在三分钟租约剩�
 
 在 worker 的 `/etc/ip-list.env` 中按 `.env.example` 设置 `URLTEST_NODES`，用大写国家代码映射已购节点的 TLS SNI，必须包含 `HK`。模板取自 `node_proxy_samples` 中启用的 VLESS gRPC TLS 样本。确认 `PING_TIER_PRIMARY_PROBE_ID` 为联通、`PING_TIER_SECONDARY_PROBE_ID` 为电信，两个 ID 必须不同。仅使用可信探针，两台都会通过 HTTPS 收到含凭据的完整节点链接。配置缺失时停止派发，查询返回 503。
 
-在仅供 worker 读取的环境文件中设置 `URLTEST_VMESS_NODES`，用大写国家代码映射完整 `vmess://` 分享链接，必须包含 `HK`。使用 WS + TLS 模板，保留 Host、SNI 和路径。文件权限设为 `0600`。模板应使用固定地址和名称，避免入口轮换导致历史测量失效。两个协议独立派单、上报和排名。VMess 三轮至少两轮有效，按绝对差值取中间一对，两轮时取较大差值。香港 VMess 暂用 Ping ≤50 ms、差值 ≤200 ms，其他地区沿用原限制。
+在仅供 worker 读取的环境文件中设置 `URLTEST_VMESS_NODES`，用大写国家代码映射完整 `vmess://` 分享链接，必须包含 `HK`。使用 WS + TLS 模板，保留 Host、SNI 和路径。文件权限设为 `0600`。模板应使用固定地址和名称，避免入口轮换导致历史测量失效。两个协议独立派单、上报和排名。VMess 三轮至少两轮有效，按绝对差值取中间一对，两轮时取较大差值。
 
 升级前备份数据库并停旧 worker，再用新版本运行 `ipguard-worker -init` 并启动新 worker。迁移会删除 `latency_probe_rollups.id` 及对应的自增序列和主键索引，保留原有五列唯一约束和汇总数据。旧版历史压缩依赖该列，回退旧二进制前须恢复该列。两条线路都要升级到 `npm run probe:build` 生成的 Go 探针，使用 HTTPS 地址并以常驻模式运行。新版探针每批最多 4 个任务并发执行，租约 3 分钟。旧探针每批最多 16 个任务，不生成新档案。
 
@@ -108,13 +108,19 @@ URLTest 结果提交遇到超时、EOF 或 HTTP 5xx 时，在三分钟租约剩�
 
 需要手动复评时，数据库管理员按 `probe_id`、`protocol`、`ip`、`node_hash` 定位单条 `route_quality` 记录，将 `recheck_requested` 设为 `true`。新版探针按原有领取间隔复评。配对不足或已有速度但本轮下载全失败时保留旧档案和复评请求，复评成功后原子替换并清除标记。
 
-请求 `GET /api/available-ips/preferred` 获取全部已配置地区，或用 `?country=GB` 查询单个地区。`countries` 中每个地区返回 `telecom`、`unicom`、`all` 三个 IP 数组。单线按 Ping 加绝对差值升序排列，双线取同一 IP 的交集，按较差一侧的分数升序排列。未配置的地区返回 `countries.HK` 和 `fallback=true`。已配置但无达标结果时返回空数组。查询只读，不触发现场测速或 DNS 更新。
+请求 `GET /api/available-ips/preferred` 获取全部已配置地区，或用 `?country=GB` 查询单个地区。每个地区和协议分别返回 `telecom` 和 `unicom` 两个数组，每个数组最多一个 IPv4。每家运营商独立选择 Ping 加绝对差值最低的候选，同分时取 IP 字符串字典序最小者。两家可选中相同或不同的 IP。未配置的地区返回 `countries.HK` 和 `fallback=true`。没有有效候选的运营商返回空数组。查询只读，不触发现场测速或 DNS 更新。
 
 默认 `protocol=vless`，查询 VMess 可用 `?protocol=vmess&country=HK`。响应中的 `protocol` 标明结果来源。网页登录会话仍可使用。脚本可通过 HTTPS 携带独立的 `Authorization: Bearer <token>` 请求头，仅授权此 GET 接口。用 `openssl rand -hex 32` 生成随机密钥，在 `/etc/ip-list.env` 设置 `PREFERRED_IP_TOKEN` 并重启 `ip-list-web`。更换令牌或清空后重启即可轮换或撤销。未设置、少于 32 个字符或含空格及非可见 ASCII 字符时禁用令牌鉴权。显式提供无效令牌返回 401，即使同时存在有效会话。不要将密钥放入 URL。
 
 ```sh
 curl -fsS -H "Authorization: Bearer $PREFERRED_IP_TOKEN" "$APP_ORIGIN/api/available-ips/preferred?country=HK"
 ```
+
+#### 可用入口归档
+
+在应用数据库中以表所有者执行 `psql -X -v ON_ERROR_STOP=1 -f scripts/archive-entries.sql`。脚本按执行时的可用 IPv4 快照更新 `entry_inventory`，跳过黑名单和无检查时间的入口，离开可用列表时记录 `inactive_at`，恢复后清空该标记。无地区模板的入口也有基础档案。`first_seen_at` 为首次归档时间。
+
+`entry_observations` 保留两张普通测速表中已有回报的成功和失败样本，按入口、地区、探针、协议、模板、测量时间去重。统计时限定当前模板、活跃入口及所需时间窗口。按小时执行只能保存执行时仍可见的结果，间隔内被覆盖的测量无法回溯。脚本不派发探测，不写入 `route_quality`，不改变在线优选。历史样本不会自动清理。
 
 #### 五地区优选订阅定时更新
 
@@ -134,25 +140,9 @@ go -C backend run ./cmd/latency-probe select-urltest -node-file ../node.txt -ip-
 
 每个 IP 在同一物理网卡上配对测三轮 ICMP Ping 和 Mihomo URLTest。三轮共用该 IP 的代理实例，允许复用 gRPC 连接。URLTest 使用 `http://cp.cloudflare.com/generate_204` 和 Mihomo 默认 gRPC User-Agent，连接地址替换为候选 IP，TLS SNI 和 gRPC 服务名沿用分享链接。存在多个物理网卡时用 `-interface` 指定出口。
 
-跳过失败的样本，按有效配对的绝对差值取中间一组（两组时取较大差值）。该组的 Ping 和 |URLTest − Ping| 必须同时满足下表上限，单位为 ms。
+电信和联通分别运行，每批用 `-country` 标记地区。跳过失败的样本，按有效配对的绝对差值取中间一组（两组时取较大差值）。VMess 默认至少需要两组有效配对。命令行输出该线路的候选明细，按 URLTest 延迟排序，供手动复核。
 
-| 地区 | Ping | 绝对差值 |
-| --- | ---: | ---: |
-| 港澳 | 50 | 40 |
-| 台湾 | 60 | 40 |
-| 日韩 | 70 | 40 |
-| 新加坡（SG） | 80 | 40 |
-| 马来西亚、泰国、越南、菲律宾、印度尼西亚、柬埔寨、老挝、缅甸、文莱、东帝汶 | 100 | 40 |
-| 英国（GB） | 200 | 60 |
-| 美国西部 | 160 | 130 |
-| 美国中部 | 180 | 40 |
-| 美国东部 | 200 | 40 |
-| 美国位置未知 | 160 | 40 |
-| 其他地区 | 200 | 40 |
-
-按地区分批提供候选 IP 和对应节点，每批必填 `-country`。美国批次用 `-region` 或 `-city` 指明位置，例如 `-country US -region CA`。仅识别为美西时才放宽到 130 ms。电信、联通分别运行，取两份入选列表的交集即可得到双线达标 IP。
-
-入选 IP 按 URLTest 延迟输出为 CSV，包含代表配对的两个延迟、差值和有效配对数。加 `-all` 可查看所有测得有效配对的 IP 及其差值。
+CSV 包含代表配对的两个延迟、差值和有效配对数。加 `-all` 可查看所有测得有效配对的 IP 及其差值。
 
 ## 每日维护
 

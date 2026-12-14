@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
-	"sort"
 	"strings"
 )
 
@@ -337,33 +336,22 @@ func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
 	respond(w, 200, map[string]int64{"accepted": result.RowsAffected()})
 }
 
-type preferredScores struct {
-	telecom, unicom map[string]float64
+type preferredChoice struct {
+	ip    string
+	score float64
 }
 
-func orderedIPs(scores map[string]float64) []string {
-	ips := make([]string, 0, len(scores))
-	for ip := range scores {
-		ips = append(ips, ip)
+func (c *preferredChoice) consider(ip string, score float64) {
+	if c.ip == "" || score < c.score || (score == c.score && ip < c.ip) {
+		c.ip, c.score = ip, score
 	}
-	sort.Slice(ips, func(left, right int) bool {
-		first, second := ips[left], ips[right]
-		if scores[first] == scores[second] {
-			return first < second
-		}
-		return scores[first] < scores[second]
-	})
-	return ips
 }
 
-func (scores preferredScores) lists() map[string][]string {
-	both := make(map[string]float64)
-	for ip, score := range scores.telecom {
-		if other, ok := scores.unicom[ip]; ok {
-			both[ip] = max(score, other)
-		}
+func (c preferredChoice) list() []string {
+	if c.ip == "" {
+		return []string{}
 	}
-	return map[string][]string{"telecom": orderedIPs(scores.telecom), "unicom": orderedIPs(scores.unicom), "all": orderedIPs(both)}
+	return []string{c.ip}
 }
 
 func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
@@ -389,9 +377,9 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 		}
 		cfg.nodes = map[string]string{code: cfg.nodes[code]}
 	}
-	scores := make(map[string]preferredScores)
+	scores := make(map[string]map[string]*preferredChoice)
 	for code := range cfg.nodes {
-		scores[code] = preferredScores{make(map[string]float64), make(map[string]float64)}
+		scores[code] = map[string]*preferredChoice{"telecom": {}, "unicom": {}}
 	}
 	quality := make(map[string]map[string]json.RawMessage)
 	rows, err := a.db.Query(r.Context(), `
@@ -411,8 +399,7 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
  coalesce(CASE WHEN q.probe_id=$2 THEN l.telecom_ok ELSE l.unicom_ok END,false)
  FROM profiles q LEFT JOIN live l ON l.ip=q.ip
  )
- SELECT u.country,u.probe_id::text,host(u.ip),u.ping_ms,u.gap,u.online,u.quality || jsonb_build_object('online',u.online),
-        COALESCE(o.region,l.location->>'region',''),COALESCE(o.city,l.location->>'city','')
+ SELECT u.country,u.probe_id::text,host(u.ip),u.ping_ms,u.gap,u.online,u.quality || jsonb_build_object('online',u.online)
  FROM results u
  JOIN latency_probes p ON p.id=u.probe_id AND p.enabled
  JOIN available_ip_snapshot s ON s.ip=u.ip AND s.country=u.country
@@ -426,33 +413,27 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var code, probe, ip, region, city string
+		var code, probe, ip string
 		var ping, gap float64
 		var online bool
 		var profile []byte
-		if err := rows.Scan(&code, &probe, &ip, &ping, &gap, &online, &profile, &region, &city); err != nil {
+		if err := rows.Scan(&code, &probe, &ip, &ping, &gap, &online, &profile); err != nil {
 			dbError(w, err)
 			return
+		}
+		carrier := "telecom"
+		if probe == cfg.unicom {
+			carrier = "unicom"
 		}
 		if profile != nil {
 			if quality[ip] == nil {
 				quality[ip] = make(map[string]json.RawMessage)
 			}
-			carrier := "telecom"
-			if probe == cfg.unicom {
-				carrier = "unicom"
-			}
 			quality[ip][carrier] = profile
 		}
-		maxPing, maxGap := ProtocolURLTestLimits(cfg.protocol, code, region, city)
-		if !online || ping > maxPing || gap > maxGap {
-			continue
+		if online {
+			scores[code][carrier].consider(ip, ping+gap)
 		}
-		target := scores[code].telecom
-		if probe == cfg.unicom {
-			target = scores[code].unicom
-		}
-		target[ip] = ping + gap
 	}
 	if err := rows.Err(); err != nil {
 		dbError(w, err)
@@ -460,7 +441,7 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 	}
 	results := make(map[string]map[string][]string)
 	for code, group := range scores {
-		results[code] = group.lists()
+		results[code] = map[string][]string{"telecom": group["telecom"].list(), "unicom": group["unicom"].list()}
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	respond(w, 200, map[string]any{"protocol": cfg.protocol, "requested_country": requested, "fallback": fallback, "countries": results, "quality": quality})

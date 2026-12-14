@@ -8,18 +8,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"reflect"
 	"strings"
 	"testing"
 )
 
 func TestPreferredRanking(t *testing.T) {
-	scores := preferredScores{
-		telecom: map[string]float64{"a": 45, "b": 61, "c": 45},
-		unicom:  map[string]float64{"a": 88, "b": 60, "d": 55},
+	var choice preferredChoice
+	if got := choice.list(); got == nil || len(got) != 0 {
+		t.Fatal(got)
 	}
-	want := map[string][]string{"telecom": {"a", "c", "b"}, "unicom": {"d", "b", "a"}, "all": {"b", "a"}}
-	if got := scores.lists(); !reflect.DeepEqual(got, want) {
+	choice.consider("c", 45)
+	choice.consider("b", 61)
+	choice.consider("a", 45)
+	if got := choice.list(); len(got) != 1 || got[0] != "a" {
 		t.Fatal(got)
 	}
 }
@@ -131,7 +132,7 @@ func TestPreferredWorkflow(t *testing.T) {
 		call("results", token, vmess, 409)
 		call("results?protocol=vmess", token, vmess, 200)
 	}
-	if got := call("?protocol=vmess", "", nil, 200); !strings.Contains(got, `"HK":{"all":["1.1.1.2"],"telecom":["1.1.1.2"],"unicom":["1.1.1.1","1.1.1.2"]}`) || strings.Contains(got, "vmess://") {
+	if got := call("?protocol=vmess", "", nil, 200); !strings.Contains(got, `"HK":{"telecom":["1.1.1.2"],"unicom":["1.1.1.1"]}`) || strings.Contains(got, "vmess://") {
 		t.Fatal(got)
 	}
 	exec(`UPDATE vmess_urltest_results SET assigned_at=now()-interval '31 minutes'`)
@@ -144,8 +145,12 @@ func TestPreferredWorkflow(t *testing.T) {
 		t.Fatal(got)
 	}
 	result := call("?", "", nil, 200)
-	for _, expected := range []string{`"HK":{"all":["1.1.1.1"],"telecom":["1.1.1.1"],"unicom":["1.1.1.2","1.1.1.1"]}`,
-		`"GB":{"all":["1.1.1.3"]`, `"US":{"all":[],"telecom":["1.1.1.4"],"unicom":[]}`, `"SG":{"all":[],"telecom":[],"unicom":[]}`} {
+	if strings.Contains(result, `"all":`) {
+		t.Fatal(result)
+	}
+	for _, expected := range []string{`"HK":{"telecom":["1.1.1.2"],"unicom":["1.1.1.2"]}`,
+		`"GB":{"telecom":["1.1.1.3"],"unicom":["1.1.1.3"]}`,
+		`"US":{"telecom":["1.1.1.4"],"unicom":[]}`, `"SG":{"telecom":["1.1.1.5"],"unicom":["1.1.1.5"]}`} {
 		if !strings.Contains(result, expected) {
 			t.Fatalf("missing %s in %s", expected, result)
 		}
@@ -180,12 +185,12 @@ func TestPreferredWorkflow(t *testing.T) {
 	claim(tokens[0], 0)
 	exec(`UPDATE urltest_results SET measured_at=now()-interval '7 hours' WHERE ip='1.1.1.1'`)
 	claim(tokens[0], 1)
-	if got := call("?country=HK", "", nil, 200); !strings.Contains(got, `"all":[],"telecom":[]`) {
+	if got := call("?country=HK", "", nil, 200); !strings.Contains(got, `"telecom":["1.1.1.2"]`) {
 		t.Fatal(got)
 	}
 	exec(`INSERT INTO ip_blacklist(ip) VALUES('1.1.1.1');
  DELETE FROM available_ip_snapshot WHERE ip='1.1.1.2';
- UPDATE urltest_results SET measured_at=now()-interval '25 hours' WHERE country='GB';
+ UPDATE urltest_results SET measured_at=now()-interval '25 hours' WHERE country IN ('GB','SG');
  UPDATE node_test_samples SET enabled=false WHERE name='us'`)
 	if got := call("?", "", nil, 200); strings.Contains(got, "1.1.1.") {
 		t.Fatal(got)

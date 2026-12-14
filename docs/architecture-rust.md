@@ -44,7 +44,7 @@ Rust `backend/rust/control/src/rest.rs` 已原生接管：
 Go worker 只保留 mihomo 相关动作：
 
 - `POST /available-ips/speed-test`
-- `GET /available-ips/preferred` 读取各地区电信、联通和双线达标 IP。
+- `GET /available-ips/preferred` 按地区和协议分别读取电信、联通各自的首选 IP，每家最多一个。
 - `POST /probe-agent/urltest/claim` 和 `POST /probe-agent/urltest/results` 由 Go worker 验证探针 Bearer 密钥及线路身份，分发任务并接收结果。
 - `GET /health`
 - `engine_jobs` 消费和全部后台维护；DNS 实际同步仍由 worker 执行。

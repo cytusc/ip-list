@@ -28,17 +28,13 @@ type urlTestPair struct {
 
 func (pair urlTestPair) gap() float64 { return math.Abs(pair.urlMS - pair.pingMS) }
 
-func (pair urlTestPair) closeToPing(maxPingMS, maxGapMS float64) bool {
-	return pair.pingMS > 0 && pair.pingMS <= maxPingMS && pair.urlMS > 0 && pair.gap() <= maxGapMS
-}
-
 func runURLTestSelection(args []string, output io.Writer) error {
 	flags := flag.NewFlagSet("select-urltest", flag.ContinueOnError)
 	linkFile := flags.String("node-file", "", "包含一条 VLESS gRPC 或 VMess WS TLS 链接的文件")
 	ipFile := flags.String("ip-file", "", "IPv4 候选文件，每行一个 IP")
 	country := flags.String("country", "", "候选 IP 所属国家或地区的 ISO 两位代码（例如 HK）")
-	region := flags.String("region", "", "候选 IP 所属州或地区（美国分区使用）")
-	city := flags.String("city", "", "候选 IP 所属城市（美国分区使用）")
+	region := flags.String("region", "", "候选 IP 所属州或地区（日志标记）")
+	city := flags.String("city", "", "候选 IP 所属城市（日志标记）")
 	interfaceName := flags.String("interface", "", "Ping 与 URLTest 共用的物理出口网卡")
 	showAll := flags.Bool("all", false, "输出所有测得有效配对的 IP，便于核对差值")
 	if err := flags.Parse(args); err != nil {
@@ -84,12 +80,11 @@ func runURLTestSelection(args []string, output io.Writer) error {
 	}
 	raw := strings.TrimSpace(strings.TrimPrefix(string(node), "\ufeff"))
 	protocol, _, _ := strings.Cut(raw, "://")
-	maxPingMS, maxGapMS := ipguard.ProtocolURLTestLimits(protocol, code, *region, *city)
 	newProxy, err := ipguard.NewURLTestProbe(raw, iface.Name)
 	if err != nil {
 		return err
 	}
-	log.Printf("出口 %s，地区 %s Ping 上限 %.0f ms，差值上限 %.0f ms，%d 个候选，每个 IP 测 3 轮", iface.Name, strings.TrimSpace(code+" "+*region+" "+*city), maxPingMS, maxGapMS, len(targets))
+	log.Printf("出口 %s，地区 %s，%d 个候选，每个 IP 测 3 轮", iface.Name, strings.TrimSpace(code+" "+*region+" "+*city), len(targets))
 	type result struct {
 		ip      netip.Addr
 		median  urlTestPair
@@ -123,7 +118,7 @@ func runURLTestSelection(args []string, output io.Writer) error {
 			continue
 		}
 		measured++
-		matched := (protocol != "vmess" || item.samples >= 2) && item.median.closeToPing(maxPingMS, maxGapMS)
+		matched := protocol != "vmess" || item.samples >= 2
 		if matched {
 			selected++
 		}
@@ -133,7 +128,7 @@ func runURLTestSelection(args []string, output io.Writer) error {
 			}
 		}
 	}
-	log.Printf("入选 %d/%d，Ping 超过 %.0f ms 或差值超过 %.0f ms %d 个，无有效配对 %d 个", selected, len(targets), maxPingMS, maxGapMS, measured-selected, len(targets)-measured)
+	log.Printf("入选 %d/%d，有效配对数不足 %d 个，无有效配对 %d 个", selected, len(targets), measured-selected, len(targets)-measured)
 	return nil
 }
 
