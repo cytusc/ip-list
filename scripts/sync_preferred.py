@@ -4,6 +4,9 @@ import ipaddress
 import json
 import os
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -117,7 +120,7 @@ def preferred():
     return rankings
 
 
-def sync(rankings, apply):
+def sync(rankings, apply, snapshot=None):
     base = os.environ["SUB_STORE_API"].rstrip("/")
     check(urlsplit(base).scheme == "https" and urlsplit(base).hostname == "sub.bycn.de", "invalid store")
 
@@ -127,11 +130,14 @@ def sync(rankings, apply):
         return response.get("data")
 
     pending = {}
+    published = {"vless": {}, "vmess": {}}
     for code, region in REGIONS.items():
         name = region + "优选"
         item = sub(name)
         check(item["source"] == "local" and item["name"] == name, "unexpected subscription")
         content, entries = rewrite(item["content"], code, rankings)
+        for protocol, lines in entries.items():
+            published[protocol][code] = {line: ip for line, (ip, _) in lines.items()}
         if content != item["content"]:
             pending[name] = item, content
         print(code, entries, "update" if name in pending else "unchanged", flush=True)
@@ -145,15 +151,22 @@ def sync(rankings, apply):
             if sub(name)["content"] != content:
                 raise
         check(sub(name)["content"] == content, "subscription verification failed")
+    if snapshot:
+        with NamedTemporaryFile(mode="w", dir=snapshot.parent, delete=False) as output:
+            json.dump(dict(verified_at=datetime.now(timezone.utc).isoformat(), nodes=published), output)
+        temp = Path(output.name)
+        temp.chmod(0o644)
+        temp.replace(snapshot)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--stdin", action="store_true")
+    parser.add_argument("--snapshot", type=Path)
     args = parser.parse_args()
     try:
-        sync(json.load(sys.stdin) if args.stdin else preferred(), args.apply)
+        sync(json.load(sys.stdin) if args.stdin else preferred(), args.apply, args.snapshot)
     except Exception as error:
         detail = error.code if isinstance(error, HTTPError) else type(error).__name__
         sys.exit(f"preferred sync failed: {detail}")

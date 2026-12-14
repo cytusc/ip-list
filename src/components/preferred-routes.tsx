@@ -3,11 +3,12 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { RefreshCw } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpDown, RefreshCw } from "lucide-react";
 import { api } from "@/lib/api";
 import { countryName } from "@/components/ip-location";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ListPagination } from "@/components/list-pagination";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
@@ -32,7 +33,11 @@ type Result = {
   protocol: string;
   countries: Record<string, Record<Carrier, string[]>>;
   quality: Record<string, Partial<Record<Carrier, Profile>>>;
+  published?: { verified_at: string; nodes: Record<string, Record<Carrier, string>> } | null;
 };
+type SortKey = "ip" | "carrier" | "status" | "region" | "node" | "time" | Exclude<keyof Profile, "online" | "recheck_requested" | "measured_at">;
+const initialFilters = { carrier: "all", status: "all", download: "all", region: "all", node: "all" };
+const collator = new Intl.Collator("zh-CN", { numeric: true });
 export function PreferredRoutes({ profiles = false }: { profiles?: boolean }) {
   const params = useSearchParams();
   const protocol = params.get("protocol") === "vmess" ? "vmess" : "vless";
@@ -71,11 +76,13 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
   const [search, setSearch] = useState(initialIP);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
+  const [filters, setFilters] = useState(initialFilters);
+  const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>();
 
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
-    api<Result>(`/available-ips/preferred?protocol=${protocol}`, { signal })
+    api<Result>(`/available-ips/preferred?protocol=${protocol}${profiles ? "&published=1" : ""}`, { signal })
       .then(({ data }) => {
         if (signal.aborted) return;
         if (data.protocol !== protocol || !data.countries || !data.quality)
@@ -87,18 +94,83 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
       .catch(e => { if (!signal.aborted) setError(e.message); })
       .finally(() => { if (!signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [protocol, version]);
+  }, [protocol, profiles, version]);
 
   const regions = Object.entries(result?.countries ?? {}).sort(([a], [b]) => a.localeCompare(b));
-  const records = Object.entries(result?.quality ?? {}).flatMap(([ip, group]) =>
+  const selected = new Map<string, string[]>();
+  for (const [code, group] of regions) {
+    for (const line of lines) {
+      const ip = group[line][0];
+      if (ip) selected.set(ip + line, [...(selected.get(ip + line) ?? []), code]);
+    }
+  }
+  const published = result?.published;
+  const nodes = Object.entries(published?.nodes ?? {}).flatMap(([code, group]) =>
+    lines.map(line => ({ code, line, ip: group[line] }))
+  );
+  const records = Object.entries(profiles ? result?.quality ?? {} : {}).flatMap(([ip, group]) =>
     lines.flatMap(line => {
       const profile = group[line];
-      return profile ? [{ ip, line, profile }] : [];
+      if (!profile) return [];
+      const codes = selected.get(ip + line) ?? [];
+      const node = nodes.filter(n => n.ip === ip && n.line === line).map(n => countryName(n.code)).join("、");
+      return [{ ...profile, ip, codes, carrier: carriers[line], region: codes.join("、"),
+        node, status: profile.online ? "在线" : "未确认在线", time: Date.parse(profile.measured_at) }];
     }),
   );
-  const filtered = records.filter(row => row.ip.includes(search.trim()));
+  const query = search.trim().toLowerCase();
+  const filtered = records.filter(row =>
+    (filters.carrier === "all" || filters.carrier === row.carrier) &&
+    (filters.node === "all" || !published || (filters.node === "已使用") === Boolean(row.node)) &&
+    (filters.status === "all" || (filters.status === "待复测" ? row.recheck_requested : filters.status === row.status)) &&
+    (filters.download === "all" || (filters.download === "有下载样本") === (row.downloads > 0)) &&
+    (filters.region === "all" || (filters.region === "未入选" ? !row.codes.length : row.codes.includes(filters.region))) &&
+    (!query || row.ip.includes(query) || row.carrier.includes(query) || row.node.includes(query) || row.region.toLowerCase().includes(query) ||
+      row.codes.some(code => countryName(code).includes(query)))
+  );
+  if (sort) filtered.sort((a, b) => {
+    const x = a[sort.key], y = b[sort.key];
+    if (x == null || y == null) return Number(x == null) - Number(y == null);
+    const diff = typeof x === "number" && typeof y === "number" ? x - y : collator.compare(String(x), String(y));
+    return sort.desc ? -diff : diff;
+  });
   const currentPage = Math.min(page, Math.max(1, Math.ceil(filtered.length / pageSize)));
   const start = (currentPage - 1) * pageSize;
+
+  function filterSelect(key: keyof typeof filters, label: string, options: string[]) {
+    return (
+      <Select value={filters[key]} onValueChange={value => { setFilters({ ...filters, [key]: value }); setPage(1); }}>
+        <SelectTrigger aria-label={label + "筛选"} className="w-auto"><SelectValue /></SelectTrigger>
+        <SelectContent>
+          <SelectItem value="all">全部{label}</SelectItem>
+          {options.map(value => <SelectItem key={value} value={value}>
+            {key === "region" && value !== "未入选" ? `${countryName(value)} · ${value}` : value}
+          </SelectItem>)}
+        </SelectContent>
+      </Select>
+    );
+  }
+
+  function heading(label: string, key: SortKey, p95?: SortKey, className = "text-right") {
+    const active = sort && (sort.key === key || sort.key === p95);
+    function toggle(column: SortKey, text: string) {
+      const Icon = sort?.key !== column ? ArrowUpDown : sort.desc ? ArrowDown : ArrowUp;
+      return (
+        <Button variant="ghost" size="sm" className="h-7 gap-1 px-1 text-inherit" aria-label={`按${p95 ? label + " " : ""}${text}排序`}
+          onClick={() => {
+            setSort({ key: column, desc: sort?.key === column ? !sort.desc : ["time", "speed_mib_s", "downloads", "paired"].includes(column) });
+            setPage(1);
+          }}>
+          {text}<Icon className="size-3" />
+        </Button>
+      );
+    }
+    return (
+      <TableHead className={className} aria-sort={active ? (sort.desc ? "descending" : "ascending") : "none"}>
+        {p95 ? <>{label} (ms)<div className="text-xs text-muted-foreground">{toggle(key, "P50")}{toggle(p95, "P95")}</div></> : toggle(key, label)}
+      </TableHead>
+    );
+  }
 
   function address(ip: string) {
     return (
@@ -125,41 +197,67 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
       {result && (profiles ? (
         <>
           <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
-            <p>{Object.keys(result.quality).length} 个 IP · {records.length} 条线路 · 当前在线 {records.filter(r => r.profile.online).length} · 有下载样本 {records.filter(r => r.profile.downloads > 0).length}</p>
-            <Input className="max-w-xs" value={search} onChange={e => { setSearch(e.target.value); setPage(1); }}
-              aria-label="搜索档案 IP" placeholder="搜索档案 IP" />
+            <p>{Object.keys(result.quality).length} 个 IP · {records.length} 条线路 · 当前在线 {records.filter(r => r.online).length} · 有下载样本 {records.filter(r => r.downloads > 0).length}</p>
+            {filtered.length !== records.length && <span role="status">匹配 {filtered.length} 条线路</span>}
           </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input type="search" className="sm:max-w-xs" value={search} onChange={e => { setSearch(e.target.value); setPage(1); }}
+              aria-label="搜索档案 IP、运营商或地区" placeholder="搜索 IP、运营商或地区" />
+            {filterSelect("carrier", "运营商", Object.values(carriers))}
+            {published && filterSelect("node", "代理节点", ["已使用", "未使用"])}
+            {filterSelect("status", "状态", ["在线", "未确认在线", "待复测"])}
+            {filterSelect("download", "测速情况", ["有下载样本", "无下载样本"])}
+            {filterSelect("region", "入选地区", ["未入选", ...regions.map(([code]) => code)])}
+            <Button variant="outline" onClick={() => { setSearch(""); setFilters(initialFilters); setSort(undefined); setPage(1); }}>重置</Button>
+          </div>
+          {published ? (
+            <details className="rounded-lg border bg-white px-4 py-2 text-sm">
+              <summary className="cursor-pointer">
+                优选订阅 · {new Set(nodes.map(n => n.ip)).size} 个 IP 用于 {nodes.length} 个代理节点 · 最近核验 {new Date(published.verified_at).toLocaleString("zh-CN")}
+              </summary>
+              <ul className="mt-2 grid gap-2 sm:grid-cols-2">
+                {nodes.map(({ code, line, ip }) => (
+                  <li key={code + line}>
+                    {countryName(code)} · {carriers[line]} {address(ip)}
+                    {!result.quality[ip]?.[line] && <span className="ml-2 text-muted-foreground">暂无档案</span>}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : <p className="text-sm text-muted-foreground">暂无优选订阅核验记录，代理节点使用情况未知。</p>}
           <p className="text-sm text-muted-foreground">按入口 IP 和运营商分别建档。五轮中至少三轮配对成功即建档，下载测速随后独立进行。在线状态取自近期 Ping。点击 IP 可在可用池搜索。</p>
           <div className="overflow-hidden rounded-xl border bg-white">
             <Table aria-label="质量档案" className="tabular-nums">
               <TableHeader className="bg-slate-50">
                 <TableRow>
-                  <TableHead className="sticky left-0 z-10 bg-slate-50 pl-4">入口 IP</TableHead>
-                  <TableHead>运营商</TableHead>
-                  <TableHead>状态</TableHead>
-                  <TableHead>入选地区</TableHead>
-                  {["Ping", "URLTest", "绝对差值"].map(name => (
-                    <TableHead key={name} className="py-2 text-right">
-                      {name} (ms)
-                      <span className="block text-xs font-normal text-muted-foreground">P50 / P95</span>
-                    </TableHead>
-                  ))}
-                  <TableHead className="text-right">配对</TableHead>
-                  <TableHead className="text-right">下载</TableHead>
-                  <TableHead className="text-right">网速中位数 (MiB/s)</TableHead>
-                  <TableHead className="pr-4 text-right">测量时间</TableHead>
+                  {heading("入口 IP", "ip", undefined, "sticky left-0 z-10 bg-slate-50 pl-3")}
+                  {heading("运营商", "carrier", undefined, "text-left")}
+                  {heading("代理节点", "node", undefined, "text-left")}
+                  {heading("状态", "status", undefined, "text-left")}
+                  {heading("入选地区", "region", undefined, "text-left")}
+                  {heading("Ping", "ping_p50_ms", "ping_p95_ms")}
+                  {heading("URLTest", "urltest_p50_ms", "urltest_p95_ms")}
+                  {heading("绝对差值", "gap_p50_ms", "gap_p95_ms")}
+                  {heading("配对", "paired")}
+                  {heading("下载", "downloads")}
+                  {heading("网速中位数 (MiB/s)", "speed_mib_s")}
+                  {heading("测量时间", "time")}
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filtered.slice(start, start + pageSize).map(({ ip, line, profile: q }) => (
-                  <TableRow key={ip + line} className="group">
-                    <TableCell className="sticky left-0 bg-white pl-4 group-hover:bg-slate-50">{address(ip)}</TableCell>
-                    <TableCell>{carriers[line]}</TableCell>
+                {filtered.slice(start, start + pageSize).map(q => (
+                  <TableRow key={q.ip + q.carrier} className="group">
+                    <TableCell className="sticky left-0 bg-white pl-4 group-hover:bg-slate-50">{address(q.ip)}</TableCell>
+                    <TableCell>{q.carrier}</TableCell>
                     <TableCell>
-                      <span className={q.online ? "text-emerald-700" : "text-amber-800"}>{q.online ? "在线" : "未确认在线"}</span>
+                      {q.node ? <span className="rounded bg-blue-50 px-2 py-1 text-blue-800">{q.node}</span>
+                        : <span className="text-muted-foreground">{published ? "未使用" : "未知"}</span>}
+                    </TableCell>
+                    <TableCell>
+                      <span className={q.online ? "text-emerald-700" : "text-amber-800"}>{q.status}</span>
                       {q.recheck_requested && <span className="ml-2 text-xs">待复测</span>}
                     </TableCell>
-                    <TableCell>{regions.filter(([, group]) => group[line][0] === ip).map(([code]) => code).join("、") || "—"}</TableCell>
+                    <TableCell>{q.region || "—"}</TableCell>
                     {[[q.ping_p50_ms, q.ping_p95_ms], [q.urltest_p50_ms, q.urltest_p95_ms], [q.gap_p50_ms, q.gap_p95_ms]].map(([median, high], index) => (
                       <TableCell key={index} className="text-right">
                         <span className="text-muted-foreground">{median.toFixed(2)} / </span>{high.toFixed(2)}

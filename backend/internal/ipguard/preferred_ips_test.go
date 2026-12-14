@@ -8,9 +8,40 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestPublishedNodes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nodes.json")
+	if readPublishedNodes(path, "vless") != nil {
+		t.Fatal("missing snapshot should be unknown")
+	}
+	nodes := map[string]map[string]string{}
+	for _, code := range []string{"HK", "JP", "SG", "GB", "US"} {
+		nodes[code] = map[string]string{"telecom": "1.1.1.1", "unicom": "8.8.8.8"}
+	}
+	save := func() {
+		data, err := json.Marshal(map[string]any{"verified_at": "2026-12-14T08:00:00Z", "nodes": map[string]any{"vless": nodes}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save()
+	if got := readPublishedNodes(path, "vless"); got == nil || got.Nodes["JP"]["unicom"] != "8.8.8.8" || readPublishedNodes(path, "vmess") != nil {
+		t.Fatal("incorrect protocol or carrier")
+	}
+	delete(nodes["JP"], "telecom")
+	save()
+	if readPublishedNodes(path, "vless") != nil {
+		t.Fatal("partial snapshot should be unknown")
+	}
+}
 
 func TestPreferredRanking(t *testing.T) {
 	var choice preferredChoice

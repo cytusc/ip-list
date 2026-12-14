@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"time"
 )
 
 func (a *app) registerPreferredIPs(mux *http.ServeMux) {
@@ -377,6 +378,38 @@ func (c preferredChoice) list() []string {
 	return []string{c.ip}
 }
 
+type publishedNodes struct {
+	VerifiedAt time.Time                    `json:"verified_at"`
+	Nodes      map[string]map[string]string `json:"nodes"`
+}
+
+func readPublishedNodes(path, protocol string) *publishedNodes {
+	var snapshot struct {
+		VerifiedAt time.Time                               `json:"verified_at"`
+		Nodes      map[string]map[string]map[string]string `json:"nodes"`
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || json.Unmarshal(data, &snapshot) != nil || snapshot.VerifiedAt.IsZero() {
+		return nil
+	}
+	nodes := snapshot.Nodes[protocol]
+	if len(nodes) != 5 {
+		return nil
+	}
+	for _, code := range []string{"HK", "JP", "SG", "GB", "US"} {
+		group := nodes[code]
+		if len(group) != 2 {
+			return nil
+		}
+		for _, line := range []string{"telecom", "unicom"} {
+			if ip, err := netip.ParseAddr(group[line]); err != nil || !ip.Is4() {
+				return nil
+			}
+		}
+	}
+	return &publishedNodes{snapshot.VerifiedAt, nodes}
+}
+
 func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 	cfg, enabled := loadPreferredConfig(w, r)
 	if cfg.protocol == "" {
@@ -467,5 +500,9 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 		results[code] = map[string][]string{"telecom": group["telecom"].list(), "unicom": group["unicom"].list()}
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	respond(w, 200, map[string]any{"protocol": cfg.protocol, "requested_country": requested, "fallback": fallback, "countries": results, "quality": quality})
+	payload := map[string]any{"protocol": cfg.protocol, "requested_country": requested, "fallback": fallback, "countries": results, "quality": quality}
+	if requested == "" && query.Get("published") == "1" {
+		payload["published"] = readPublishedNodes("/run/ip-list-preferred-published/nodes.json", cfg.protocol)
+	}
+	respond(w, 200, payload)
 }

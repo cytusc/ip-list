@@ -2,6 +2,7 @@ import base64
 import json
 import sys
 import unittest
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from unittest.mock import patch
 
@@ -48,6 +49,23 @@ class PreferredTest(unittest.TestCase):
             self.countries["vmess"]["HK"]["unicom"] = value
             with self.assertRaises(ValueError):
                 sync.rewrite(self.content, "JP", self.countries)
+
+    def test_snapshot_after_verification_only(self):
+        item = dict(name="日本优选", source="local", content=self.content)
+        content, _ = sync.rewrite(self.content, "JP", self.countries)
+        before = json.dumps(dict(status="success", data=item))
+        after = json.dumps(dict(status="success", data=dict(item, content=content)))
+        with TemporaryDirectory() as directory, patch.object(sync, "REGIONS", {"JP": "日本"}), \
+                patch.dict(sync.os.environ, SUB_STORE_API="https://sub.bycn.de/test"), \
+                patch.object(sync, "fetch", side_effect=[before, before, after, after, before, before, after, before]):
+            path = Path(directory) / "nodes.json"
+            sync.sync(self.countries, True, path)
+            saved = path.read_bytes()
+            self.assertNotIn(b"uuid", saved)
+            self.assertEqual(json.loads(saved)["nodes"]["vmess"]["JP"]["unicom"], "8.8.4.4")
+            with self.assertRaisesRegex(ValueError, "verification failed"):
+                sync.sync(self.countries, True, path)
+            self.assertEqual(path.read_bytes(), saved)
 
     def test_concurrent_edit(self):
         original = dict(name="日本优选", source="local", content=self.content)
