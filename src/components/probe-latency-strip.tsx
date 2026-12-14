@@ -53,13 +53,13 @@ export const ProbeLatencyStrip = React.memo(function ProbeLatencyStrip({
       <Tooltip.Trigger asChild>
         <Link href={`/latency-probes/detail?id=${encodeURIComponent(probe.probe_id)}&ip=${encodeURIComponent(ip)}`} aria-label={summary}
           onPointerLeave={() => setHovered(null)} onFocus={() => setHovered(null)}
-          className="group inline-flex items-center gap-2 rounded-md px-1 py-1.5 text-xs hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
-          <span className="max-w-20 truncate font-medium">{probe.name}</span>
+          className="group grid grid-cols-[1fr_auto] items-center gap-2 rounded-md py-1 text-xs hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+          <span className="font-medium whitespace-normal wrap-anywhere">{probe.name}</span>
           <span className="flex shrink-0 gap-0.5" aria-hidden="true">
             {cells.map((cell, index) => {
               const q = cellQuality(cell);
               return <span key={index} data-quality={q} onPointerEnter={() => setHovered(index)}
-                className={`h-5 w-1.5 rounded-[2px] ${styles[q]} ${cell.unavailable && cell.delay_ms == null ? "bg-[repeating-linear-gradient(135deg,transparent,transparent_2px,rgba(0,0,0,0.15)_2px,rgba(0,0,0,0.15)_4px)]" : ""} ${hovered === index ? "ring-1 ring-slate-500 ring-offset-1" : ""}`} />;
+                className={`h-4 w-[5px] rounded-[2px] ${styles[q]} ${cell.unavailable && cell.delay_ms == null ? "bg-[repeating-linear-gradient(135deg,transparent,transparent_2px,rgba(0,0,0,0.15)_2px,rgba(0,0,0,0.15)_4px)]" : ""} ${hovered === index ? "ring-1 ring-slate-500 ring-offset-1" : ""}`} />;
             })}
           </span>
         </Link>

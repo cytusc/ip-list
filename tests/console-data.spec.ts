@@ -8,6 +8,40 @@ function list(items: unknown[]) {
   return { items, total: items.length, page: 1, pageSize: 50 };
 }
 
+test("可用地址在桌面完整展示，窄屏滚动保留 IP 列", async ({ page }, testInfo) => {
+  const ip = "203.123.123.123";
+  const checked_at = new Date().toISOString();
+  const item = {
+    ip, asn: "AS3258", provider: "XTOM-JAPAN xTom Japan Corporation", probe_tier: "unreachable",
+    node_dns_status: "synced", url_dns_status: "not_synced", checks: [{ checked_at }],
+    speed_test: { success: false, speed_mib_s: 5.92, checked_at, last_success_at: checked_at },
+    probe_delays: ["浙江杭州阿里云", "家里云（联通）", "Aliyun Guangzhou", "当前电脑（电信）"].map((name, i) =>
+      ({ name, probe_id: String(i), online: true, fresh: true, checked_at, success: true, delay_ms: 75 })),
+  };
+  await page.route("**/api/lists/available-ips?*", route => route.fulfill({ json: list([
+    item, { ...item, ip: "2001:db8:1234:5678:abcd:ef01:1234:5678", probe_tier: "t2" },
+  ]) }));
+  await page.route("**/api/available-ips/locations?*", route => route.fulfill({
+    json: [{ ip, location: { country: "JP", city: "Tokyo" } }],
+  }));
+  await page.setViewportSize({ width: 1560, height: 900 });
+  await page.goto("/available-ips/");
+  await expect(page.getByText("Tokyo").first()).toBeVisible();
+  const table = page.locator('[data-slot="table-container"]').last();
+  const copy = page.getByRole("button", { name: `复制 ${ip}`, exact: true });
+  expect((await copy.boundingBox())!.height).toBeLessThan(25);
+  await expect(table.locator("[data-quality]").first()).toBeVisible();
+  expect(await table.evaluate(el => el.scrollWidth <= el.clientWidth)).toBeTruthy();
+  await table.screenshot({ path: testInfo.outputPath("table.png") });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await table.scrollIntoViewIfNeeded();
+  const left = (await copy.boundingBox())!.x;
+  await table.evaluate(el => { el.scrollLeft = el.scrollWidth; });
+  await expect(page.getByRole("button", { name: `生成 ${ip} 节点` })).toBeInViewport();
+  expect((await copy.boundingBox())!.x).toBeCloseTo(left, 0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy();
+});
+
 test("DNS 网站证据区分三地、全部、零值与旧报告", async ({ page }) => {
   const zero = { total: 0, healthy: 0, insufficient: 0, certificate_only: 0,
     sustained_only: 0, certificate_and_sustained: 0, blacklisted: 0 };

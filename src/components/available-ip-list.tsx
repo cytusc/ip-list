@@ -270,9 +270,10 @@ export function AvailableIPList({
                 {data.allTotal ?? data.total} 个 IP
               </span>
             </h2>
-            <p className="mt-1 text-xs leading-5 text-muted-foreground">
-              色条显示最近 16 个自然分钟的成功采样均值；灰格不等于失败。只有启用至少 4 个探针，且全部在线、每个探针的最新采样均未过期、末尾均连续失败至少 4 次并跨满 60 秒，列表才隐藏该 IP。各探针无需在同一分钟上报；任一探针最新成功、离线、缺测或过期时保留显示。
-            </p>
+            <details className="mt-1 max-w-2xl text-xs leading-5 text-muted-foreground">
+              <summary className="cursor-pointer">色条显示最近 16 分钟的成功采样均值，灰格不等于失败。查看隐藏规则</summary>
+              只有启用至少 4 个探针，且全部在线、每个探针的最新采样均未过期、末尾均连续失败至少 4 次并跨满 60 秒，列表才隐藏该 IP。各探针无需在同一分钟上报；任一探针最新成功、离线、缺测或过期时保留显示。
+            </details>
           </div>
           <div className="flex gap-2">
             <Button
@@ -351,32 +352,31 @@ export function AvailableIPList({
           <span className="inline-flex items-center gap-1.5"><i className="size-2.5 rounded-sm bg-slate-200" />待确认 / 缺失 / 过期</span>
           <span>按 IP 地区分级 · 悬停查看阈值</span>
         </div>
-        <Table>
-          <TableHeader>
+        <Table className="min-w-[1232px] table-fixed">
+          <TableHeader className="border-t bg-slate-50 text-xs [&_button]:px-0 [&_button]:text-xs">
             <TableRow>
-              <TableHead className="pl-5">IP 地址</TableHead>
-              <TableHead>归属地</TableHead>
+              <TableHead className="sticky left-0 z-10 w-36 bg-slate-50 pl-4">IP 地址</TableHead>
+              <TableHead className="w-[8.5%]">归属地</TableHead>
               <TableHead>ASN / 服务商</TableHead>
-              <TableHead>Ping 分级</TableHead>
-              <TableHead aria-sort={sort === "probe_delay" ? (direction === "asc" ? "ascending" : "descending") : "none"}>
+              <TableHead className="w-22">Ping 分级</TableHead>
+              <TableHead className="w-[19%]" aria-sort={sort === "probe_delay" ? (direction === "asc" ? "ascending" : "descending") : "none"}>
                 <Button variant="ghost" size="sm" onClick={() => toggleSort("probe_delay")} title="按在线探针最新有效延迟的平均值排序，无有效数据置后">
                   探针延迟{sort === "probe_delay" ? <SortIcon /> : <ArrowUpDown />}
                 </Button>
               </TableHead>
-              <TableHead title="最近 16 分钟所有探针的成功采样，按延迟升序保留前 95%（向上取整）后计算平均值">前 95% 样本均值</TableHead>
-              <TableHead className="pr-5" aria-sort={sort === "checked_at" ? (direction === "asc" ? "ascending" : "descending") : "none"}>
+              <TableHead className="w-28 text-right" title="最近 16 分钟所有探针的成功采样，按延迟升序保留前 95%（向上取整）后计算平均值">前 95% 样本均值</TableHead>
+              <TableHead className="w-24 pl-3" aria-sort={sort === "checked_at" ? (direction === "asc" ? "ascending" : "descending") : "none"}>
                 <Button variant="ghost" size="sm" onClick={() => toggleSort("checked_at")}>
                   最近测通{sort === "checked_at" ? <SortIcon /> : <ArrowUpDown />}
                 </Button>
               </TableHead>
-              <TableHead aria-sort={sort === "speed_test" ? (direction === "asc" ? "ascending" : "descending") : "none"} title="通过 HK2-gRPC 下载 100 MB；成功后每 4 小时复测，每 5 分钟检查缺失或失败的测速并重试">
+              <TableHead className="w-40" aria-sort={sort === "speed_test" ? (direction === "asc" ? "ascending" : "descending") : "none"} title="通过 HK2-gRPC 下载 100 MB；成功后每 4 小时复测，每 5 分钟检查缺失或失败的测速并重试">
                 <Button variant="ghost" size="sm" onClick={() => toggleSort("speed_test")} title="按最新成功测速速度排序；无结果或失败的 IP 排在最后">
                   下载速度{sort === "speed_test" ? <SortIcon /> : <ArrowUpDown />}
                 </Button>
               </TableHead>
-              <TableHead title="依据最近一次节点 DNS 同步结果">节点 DNS</TableHead>
-              <TableHead title="依据最近一次 URL DNS 同步结果">URL DNS</TableHead>
-              <TableHead>操作</TableHead>
+              <TableHead className="w-25" title="最近一次节点和 URL DNS 同步结果">DNS 同步</TableHead>
+              <TableHead className="w-26">操作</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -387,37 +387,37 @@ export function AvailableIPList({
               );
               const speedTestState = speedTests[item.ip];
               return (
-                <TableRow key={item.ip}>
-                  <TableCell className="max-w-44 break-all whitespace-normal pl-5 align-top font-mono text-sm">
+                <TableRow key={item.ip} className="bg-white hover:bg-slate-50 [&>td]:py-3">
+                  <TableCell className="sticky left-0 z-10 bg-inherit pl-4 align-top">
                     <button
                       type="button"
-                      className="cursor-pointer rounded-sm text-left hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      className="cursor-pointer rounded-sm text-left font-mono text-[13px] whitespace-normal wrap-anywhere hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       onClick={() => copyIP(item.ip)}
                       aria-label={`复制 ${item.ip}`}
                       title="点击复制 IP"
                     >
                       {item.ip}
                     </button>
-                    <Link prefetch={false} className="block w-fit text-xs text-primary hover:underline"
+                    <Link prefetch={false} className="mt-1 block w-fit text-xs text-primary hover:underline"
                       href={`/quality?ip=${encodeURIComponent(item.ip)}`}>查询质量档案</Link>
                   </TableCell>
-                  <TableCell className="max-w-44 whitespace-normal align-top text-xs">
+                  <TableCell className="whitespace-normal wrap-anywhere align-top text-xs">
                     <IPLocationCell ip={item.ip} location={locations[item.ip]} onChange={location => {
                       locationCache.current[item.ip] = location;
                       setLocations(current => ({ ...current, [item.ip]: location }));
                       reload();
                     }} />
                   </TableCell>
-                  <TableCell className="max-w-44 whitespace-normal align-top text-xs">
+                  <TableCell className="whitespace-normal wrap-anywhere align-top text-xs">
                     <p className="font-mono">{item.asn || "—"}</p>
                     <p className="mt-1 break-words text-muted-foreground">
                       {item.provider || "未填写"}
                     </p>
                   </TableCell>
                   <TableCell className="align-top text-sm">{({ t1: "T1", t2: "T2", unreachable: "双端无响应", slow: "超标", unknown: "未知" } as const)[item.probe_tier || "unknown"]}</TableCell>
-                  <TableCell className="min-w-36 align-top">
+                  <TableCell className="align-top">
                     {item.probe_delays?.length ? (
-                      <div className="flex flex-wrap gap-1.5">
+                      <div className="grid gap-0.5">
                         {item.probe_delays.map((probe) => (
                           <ProbeLatencyStrip key={probe.probe_id} probe={probe} ip={item.ip} location={locations[item.ip] ?? { country: item.country ?? "", region: "", city: "" }} />
                         ))}
@@ -426,14 +426,14 @@ export function AvailableIPList({
                       <span className="text-xs text-muted-foreground">尚未配置</span>
                     )}
                   </TableCell>
-                  <TableCell className="align-top text-sm tabular-nums">
+                  <TableCell className="text-right align-top text-sm tabular-nums">
                     {average == null ? "—" : `${average.toFixed(2)} ms`}
                   </TableCell>
-                  <TableCell className="pr-5 text-xs text-muted-foreground">
+                  <TableCell className="pl-3 align-top text-xs leading-5 whitespace-normal tabular-nums text-muted-foreground">
                     {formatTime(latest.checked_at)}
                   </TableCell>
                   <TableCell className="align-top">
-                    <div className="space-y-1">
+                    <div className="flex flex-col items-start gap-1 whitespace-normal">
                       <Button variant="outline" size="sm" disabled={speedTestState?.loading} onClick={() => speedTest(item.ip)} aria-label={`测速 ${item.ip}`}>
                         {speedTestState?.loading ? <LoaderCircle className="animate-spin" /> : <Download />}
                         {speedTestState?.loading ? "测速中" : "测速"}
@@ -445,17 +445,21 @@ export function AvailableIPList({
                         </p>
                         <p className="text-xs text-muted-foreground">{formatTime(item.speed_test.checked_at)}</p>
                         {!item.speed_test.success && item.speed_test.last_success_at && <p className="text-xs text-muted-foreground">
-                          上次成功：{item.speed_test.speed_mib_s.toFixed(2)} MiB/s · {formatTime(item.speed_test.last_success_at)}
+                          上次成功：{item.speed_test.speed_mib_s.toFixed(2)} MiB/s<br />{formatTime(item.speed_test.last_success_at)}
                         </p>}
                       </>}
                       {!item.speed_test && <p className="inline-flex items-center gap-1.5 text-xs text-rose-700"><i className="size-2 rounded-full bg-rose-500" aria-hidden="true" />尚无测速结果</p>}
                       {speedTestState?.error && <p className="max-w-36 text-xs text-destructive" title={speedTestState.error}>失败</p>}
                     </div>
                   </TableCell>
-                  <TableCell className="align-top text-xs"><StatusLight status={item.node_dns_status} label={dnsStatusLabel(item.node_dns_status)} /></TableCell>
-                  <TableCell className="align-top text-xs"><StatusLight status={item.url_dns_status} label={dnsStatusLabel(item.url_dns_status)} /></TableCell>
+                  <TableCell className="align-top text-xs">
+                    <div className="grid grid-cols-[auto_1fr] gap-2 leading-5">
+                      <span className="text-muted-foreground">节点</span><StatusLight status={item.node_dns_status} label={dnsStatusLabel(item.node_dns_status)} />
+                      <span className="text-muted-foreground">URL</span><StatusLight status={item.url_dns_status} label={dnsStatusLabel(item.url_dns_status)} />
+                    </div>
+                  </TableCell>
                   <TableCell className="align-top">
-                    <div className="flex flex-wrap gap-2">
+                    <div className="flex flex-col items-start gap-1">
                     <Button
                       variant="outline"
                       size="sm"
@@ -485,7 +489,7 @@ export function AvailableIPList({
             })}
             {!visible.length && (
               <TableRow>
-                <TableCell colSpan={11} className="h-44 text-center">
+                <TableCell colSpan={10} className="h-44 text-center">
                   <p className="font-medium">
                     {data.allTotal ? "没有匹配的 IP" : "暂无可用 IP"}
                   </p>
