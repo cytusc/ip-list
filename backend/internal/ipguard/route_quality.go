@@ -2,6 +2,7 @@ package ipguard
 
 import (
 	"context"
+	"errors"
 	"math"
 	"net/netip"
 	"slices"
@@ -89,10 +90,13 @@ func (measurements QualityMeasurements) summarize() (qualitySummary, bool) {
 	return result, true
 }
 
-func MeasureFixedQuality(raw, iface, target string, ping func() (float64, bool, error)) (*QualityMeasurements, error) {
-	ip, err := netip.ParseAddr(FixedNodeIP(raw))
-	if err != nil {
-		return nil, err
+func validQualityEntry(ip netip.Addr) bool {
+	return ip.Is4() && ip.IsGlobalUnicast() && !ip.IsPrivate()
+}
+
+func MeasureEntryQuality(ip netip.Addr, raw, iface, target string, ping func() (float64, bool, error)) (*QualityMeasurements, error) {
+	if !validQualityEntry(ip) {
+		return nil, errors.New("建档需要公网 IPv4 入口")
 	}
 	measurements := QualityMeasurements{Pairs: make([]QualityPair, 5), Failures: &QualityFailures{}}
 	factory, err := NewURLTestProbe(raw, iface)

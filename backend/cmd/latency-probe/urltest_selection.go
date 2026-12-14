@@ -172,7 +172,7 @@ func urlTestLoop(client *http.Client, base, token string) {
 func runURLTestBatch(client *http.Client, endpoint, token, protocol string, measure func(ipguard.URLTestTask) ([]ipguard.URLTestSample, error)) (time.Duration, error) {
 	var task ipguard.URLTestTask
 	deadline := time.Now().Add(3 * time.Minute)
-	query := "?protocol=" + protocol + "&quality=1"
+	query := "?protocol=" + protocol + "&quality=entry"
 	if err := requestJSON(client, http.MethodPost, endpoint+"claim"+query, token, nil, &task); err != nil {
 		return 0, err
 	}
@@ -221,10 +221,7 @@ func measureURLTestTask(task ipguard.URLTestTask) ([]ipguard.URLTestSample, erro
 			}
 			samples[index].IP = target.IP
 			if target.Quality {
-				if ipguard.FixedNodeIP(target.Node) != target.IP {
-					return fmt.Errorf("质量任务地址与节点不匹配")
-				}
-				samples[index].Quality, err = ipguard.MeasureFixedQuality(target.Node, iface.Name, selectionURL, func() (float64, bool, error) {
+				samples[index].Quality, err = ipguard.MeasureEntryQuality(ip, target.Node, iface.Name, selectionURL, func() (float64, bool, error) {
 					return measureTarget(ip, settings{InterfaceName: iface.Name}, time.Second)
 				})
 				return err

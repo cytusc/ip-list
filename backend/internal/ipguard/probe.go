@@ -183,23 +183,6 @@ func newProbe(template map[string]any, ip netip.Addr) (C.Proxy, error) {
 
 type GRPCProbeFactory func(netip.Addr) (C.Proxy, error)
 
-func FixedNodeIP(raw string) string {
-	var host string
-	if strings.HasPrefix(raw, "vmess://") {
-		configs, err := convert.ConvertsV2Ray([]byte(raw))
-		if err != nil || len(configs) != 1 {
-			return ""
-		}
-		host, _ = configs[0]["server"].(string)
-	} else if _, share, err := parseShare(raw); err == nil && share.Scheme == "vless" {
-		host = share.Hostname()
-	}
-	if ip, err := netip.ParseAddr(host); err == nil && ip.Is4() {
-		return ip.String()
-	}
-	return ""
-}
-
 func NewURLTestProbe(raw, iface string) (GRPCProbeFactory, error) {
 	if !strings.HasPrefix(raw, "vmess://") {
 		return NewVLESSGRPCProbe(raw, iface)

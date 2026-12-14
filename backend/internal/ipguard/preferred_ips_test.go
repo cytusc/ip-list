@@ -49,6 +49,7 @@ func TestVMessProbe(t *testing.T) {
 func TestPreferredWorkflow(t *testing.T) {
 	app := paginationApp(t)
 	handler := app.InternalHandler()
+	t.Setenv("URLTEST_QUALITY_ENTRY", "")
 	t.Setenv("CONTROL_INTERNAL_TOKEN", "test-only")
 	t.Setenv("URLTEST_NODES", `{"HK":"hk","GB":"gb","US":"us","SG":"sg"}`)
 	ctx := context.Background()
@@ -135,7 +136,7 @@ func TestPreferredWorkflow(t *testing.T) {
 	}
 	exec(`UPDATE vmess_urltest_results SET assigned_at=now()-interval '31 minutes'`)
 	var reused URLTestTask
-	if err := json.Unmarshal([]byte(call("claim?protocol=vmess&quality=1", tokens[0], nil, 200)), &reused); err != nil || len(reused.Targets) != 0 {
+	if err := json.Unmarshal([]byte(call("claim?protocol=vmess&quality=entry", tokens[0], nil, 200)), &reused); err != nil || len(reused.Targets) != 0 {
 		t.Fatal("repeated VMess measurement", err)
 	}
 	t.Setenv("URLTEST_VMESS_NODES", `{"HK":"`+vmessFixture("new.example.org")+`"}`)
@@ -190,33 +191,44 @@ func TestPreferredWorkflow(t *testing.T) {
 		t.Fatal(got)
 	}
 	t.Setenv("URLTEST_NODES", `{"HK":"hk.example.org"}`)
-	exec(`UPDATE node_test_samples SET share_uri='vless://01234567-89ab-4cde-8123-456789abcdef@192.0.2.1:443?type=grpc&security=tls&sni=hk.example.org' WHERE name='hk';
+	exec(`UPDATE node_test_samples SET share_uri='vless://01234567-89ab-4cde-8123-456789abcdef@192.0.2.99:443?type=grpc&security=tls&sni=hk.example.org' WHERE name='hk';
  INSERT INTO available_ip_snapshot(ip,country) VALUES ('192.0.2.1','HK')`)
-	legacy := claim(tokens[0], 1)
+	t.Setenv("URLTEST_QUALITY_ENTRY", "192.0.2.1")
+	var legacy URLTestTask
+	if err := json.Unmarshal([]byte(call("claim?quality=1", tokens[0], nil, 200)), &legacy); err != nil || len(legacy.Targets) != 1 || legacy.Targets[0].Quality {
+		t.Fatal("legacy probe must receive an ordinary task", err)
+	}
 	call("results", tokens[0], URLTestReport{legacy.Batch, []URLTestSample{{"192.0.2.1", 20, 50, nil}}}, 200)
 	exec(`INSERT INTO available_ip_snapshot(ip,country) VALUES ('192.0.2.2','HK'),('192.0.2.3','HK'),('192.0.2.4','HK'),('192.0.2.5','HK')`)
-	var fixed URLTestTask
-	if err := json.Unmarshal([]byte(call("claim?quality=1", tokens[0], nil, 200)), &fixed); err != nil || len(fixed.Targets) != 4 {
-		t.Fatal(err, fixed)
+	var entryTask URLTestTask
+	if err := json.Unmarshal([]byte(call("claim?quality=entry", tokens[0], nil, 200)), &entryTask); err != nil || len(entryTask.Targets) != 4 {
+		t.Fatal(err, entryTask)
 	}
 	exec(`DELETE FROM available_ip_snapshot WHERE ip IN ('192.0.2.3','192.0.2.4','192.0.2.5')`)
-	if err := json.Unmarshal([]byte(call("claim?quality=1", tokens[0], nil, 200)), &reused); err != nil || len(reused.Targets) != 0 {
+	if err := json.Unmarshal([]byte(call("claim?quality=entry", tokens[0], nil, 200)), &reused); err != nil || len(reused.Targets) != 0 {
 		t.Fatal("reclaimed active lease", err)
 	}
-	for _, target := range fixed.Targets {
+	for _, target := range entryTask.Targets {
 		if target.Quality != (target.IP == "192.0.2.1") {
 			t.Fatal(target.IP)
 		}
 	}
 	measurements := &QualityMeasurements{Pairs: []QualityPair{{20, 50}, {40, 45}, {30, 35}, {25, 40}, {}}, Speeds: []float64{9, 3, 6}}
-	batch := URLTestReport{fixed.Batch, []URLTestSample{{IP: "192.0.2.2", Quality: measurements}}}
-	call("results", tokens[0], batch, 409)
+	batch := URLTestReport{entryTask.Batch, []URLTestSample{{IP: "192.0.2.2", Quality: measurements}}}
+	call("results?quality=entry", tokens[0], batch, 409)
 	batch.Samples[0].IP = "192.0.2.1"
 	batch.Samples = append(batch.Samples, URLTestSample{IP: "192.0.2.6"})
-	call("results", tokens[0], batch, 409)
+	call("results?quality=entry", tokens[0], batch, 409)
 	batch.Samples[1].IP = "192.0.2.2"
-	call("results", tokens[0], batch, 200)
+	exec(`DELETE FROM available_ip_snapshot WHERE ip='192.0.2.1'`)
+	call("results?quality=entry", tokens[0], batch, 409)
+	exec(`INSERT INTO available_ip_snapshot(ip,country) VALUES ('192.0.2.1','HK')`)
 	call("results", tokens[0], batch, 409)
+	exec(`INSERT INTO ip_blacklist(ip) VALUES ('192.0.2.1')`)
+	call("results?quality=entry", tokens[0], batch, 409)
+	exec(`DELETE FROM ip_blacklist WHERE ip='192.0.2.1'`)
+	call("results?quality=entry", tokens[0], batch, 200)
+	call("results?quality=entry", tokens[0], batch, 409)
 	exec(`UPDATE route_quality SET measured_at=now()-interval '30 days'; UPDATE urltest_results SET assigned_at=now()-interval '2 days' WHERE ip='192.0.2.1'`)
 	claim(tokens[0], 0)
 	check := func(online bool) {
@@ -243,18 +255,18 @@ func TestPreferredWorkflow(t *testing.T) {
 	exec(`UPDATE route_quality SET recheck_requested=true`)
 	claim(tokens[0], 0)
 	for _, valid := range []bool{false, true} {
-		if err := json.Unmarshal([]byte(call("claim?quality=1", tokens[0], nil, 200)), &fixed); err != nil || len(fixed.Targets) != 1 || !fixed.Targets[0].Quality {
-			t.Fatal(err, fixed)
+		if err := json.Unmarshal([]byte(call("claim?quality=entry", tokens[0], nil, 200)), &entryTask); err != nil || len(entryTask.Targets) != 1 || !entryTask.Targets[0].Quality {
+			t.Fatal(err, entryTask)
 		}
 		sample := URLTestSample{IP: "192.0.2.1", Quality: &QualityMeasurements{Pairs: make([]QualityPair, 5), Failures: &QualityFailures{NoReply: 3, URLTest: 2}}}
 		if valid {
 			sample.Quality = measurements
 		}
-		call("results", tokens[0], URLTestReport{fixed.Batch, []URLTestSample{sample}}, 200)
+		call("results?quality=entry", tokens[0], URLTestReport{entryTask.Batch, []URLTestSample{sample}}, 200)
 		if !valid {
 			exec(`UPDATE urltest_results SET assigned_at=now()-interval '31 minutes' WHERE ip='192.0.2.1'`)
 			var retry URLTestTask
-			if err := json.Unmarshal([]byte(call("claim?quality=1", tokens[0], nil, 200)), &retry); err != nil || len(retry.Targets) != 0 {
+			if err := json.Unmarshal([]byte(call("claim?quality=entry", tokens[0], nil, 200)), &retry); err != nil || len(retry.Targets) != 0 {
 				t.Fatal("zero pairs retried too early", err, retry)
 			}
 		}
@@ -277,7 +289,7 @@ func TestPreferredWorkflow(t *testing.T) {
 	call("?", "", nil, 503)
 }
 
-func TestFixedQuality(t *testing.T) {
+func TestEntryQuality(t *testing.T) {
 	measurements := QualityMeasurements{Pairs: []QualityPair{{10, 20}, {20, 40}, {30, 60}, {}, {}}, Speeds: []float64{0, 0, 0}}
 	if got, ok := measurements.summarize(); !ok || got.Downloads != 0 || got.Paired != 3 || got.Gap50 != 20 {
 		t.Fatal(got)
@@ -294,16 +306,12 @@ func TestFixedQuality(t *testing.T) {
 	if _, ok := measurements.summarize(); ok {
 		t.Fatal("short report")
 	}
-	if FixedNodeIP(vmessFixture("hk.example.org")) != "" {
-		t.Fatal("hostname accepted")
-	}
-	raw, _ := base64.StdEncoding.DecodeString(strings.TrimPrefix(vmessFixture("hk.example.org"), "vmess://"))
-	node := "vmess://" + base64.StdEncoding.EncodeToString(bytes.Replace(raw, []byte("example.org"), []byte("192.0.2.1"), 1))
-	if FixedNodeIP(node) != "192.0.2.1" {
-		t.Fatal("missing VMess address")
-	}
+	node := vmessFixture("hk.example.org")
 	count := 0
-	got, err := MeasureFixedQuality(node, "", "", func() (float64, bool, error) {
+	if _, err := MeasureEntryQuality(netip.MustParseAddr("10.0.0.1"), node, "", "", nil); err == nil {
+		t.Fatal("accepted private entry")
+	}
+	got, err := MeasureEntryQuality(netip.MustParseAddr("192.0.2.1"), node, "", "", func() (float64, bool, error) {
 		count++
 		if count == 1 {
 			return 0, false, context.Canceled
