@@ -277,6 +277,43 @@ func TestPreferredWorkflow(t *testing.T) {
 	if err := app.db.QueryRow(ctx, `SELECT recheck_requested OR measured_at<now()-interval '1 day' FROM route_quality`).Scan(&pending); err != nil || pending {
 		t.Fatal(err, pending)
 	}
+	exec(`UPDATE route_quality SET downloads=0,speed_mib_s=NULL;
+ UPDATE urltest_results SET last_quality_attempt=last_quality_attempt-'attempts' WHERE ip='192.0.2.1'`)
+	var before, after string
+	snapshot := func(dest *string) {
+		if err := app.db.QueryRow(ctx, `SELECT (to_jsonb(q)-'downloads'-'speed_mib_s')::text FROM route_quality q`).Scan(dest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshot(&before)
+	speedClaim := func(query string, n int) URLTestTask {
+		var task URLTestTask
+		if err := json.Unmarshal([]byte(call("claim?quality=entry"+query, tokens[0], nil, 200)), &task); err != nil || len(task.Targets) != n || n == 1 && !task.Targets[0].SpeedOnly {
+			t.Fatal(err, task)
+		}
+		return task
+	}
+	speedClaim("", 0)
+	for _, success := range []bool{false, true} {
+		task := speedClaim("&speed=1", 1)
+		speedClaim("&speed=1", 0)
+		m := &QualityMeasurements{SpeedOnly: true, Speeds: []float64{0, 0, 0}, Attempts: []downloadAttempt{{Source: "cloudflare", Status: 429, Reason: "http"}}}
+		if success {
+			m.Speeds = []float64{9, 3, 6}
+		}
+		report := URLTestReport{task.Batch, []URLTestSample{{IP: "192.0.2.1", Quality: m}}}
+		call("results?quality=entry&speed=1", tokens[0], report, 200)
+		call("results?quality=entry&speed=1", tokens[0], report, 409)
+		speedClaim("&speed=1", 0)
+		if !success {
+			exec(`UPDATE urltest_results SET last_quality_attempt=last_quality_attempt-'speed_only'-'attempts' WHERE ip='192.0.2.1'`)
+		}
+	}
+	snapshot(&after)
+	var ok bool
+	if err := app.db.QueryRow(ctx, `SELECT q.downloads=3 AND q.speed_mib_s=6 AND u.last_quality_attempt->'attempts'->0->>'status'='429' FROM route_quality q JOIN urltest_results u USING(probe_id,ip)`).Scan(&ok); err != nil || !ok || before != after {
+		t.Fatal(err, ok, before, after)
+	}
 	exec(`INSERT INTO latency_probe_results(probe_id,ip,success,checked_at) SELECT id,'192.0.2.1',false,now() FROM latency_probes WHERE name='SECONDARY'`)
 	check(false)
 	exec(`UPDATE node_test_samples SET share_uri=share_uri||'&serviceName=new' WHERE name='hk'`)

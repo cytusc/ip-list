@@ -96,7 +96,11 @@ URLTest 结果提交遇到超时、EOF 或 HTTP 5xx 时，在三分钟租约剩�
 
 入口质量按探针、协议、IP、节点配置哈希分别建档。每次采五轮，Ping 失败时跳过该轮 URLTest。至少三组有效配对才保存，分别对 Ping、URLTest、每轮绝对差取中位数和最近秩 P95（三至五个有效值时为最大值）。配对达标后尝试三次下载，每次最多 32 MiB，取成功下载的中位数，全部失败时网速为空。每个探针每协议每次建档最多下载 96 MiB。网速仅作质量展示，不改变 DNS 门槛和优选排序。
 
-两张测速结果表的 `last_quality_attempt` 只记录最近一次建档回报时间、配对数、下载成功数及失败轮数。`probe` 表示本机或初始化错误，`no_reply` 表示 Ping 未成功，`urltest` 表示 Ping 成功后 URLTest 失败。旧探针的 `failures` 为空。零配对且明确无本机错误时，距领取满 6 小时后再试，其他未达标任务仍等 30 分钟。先升级服务端，再升级探针。
+新版探针通过 `quality=entry&speed=1` 领取指定入口的旧档案补测任务。已有配对、下载成功数为零、无新版下载诊断且未请求复评时，两个探针和两种协议串行领取，每条档案只自动领取一次。补测只更新网速和下载成功数，保留配对、延迟及原采样时间。领取后中断也不会自动重试。
+
+下载优先使用 Cloudflare，失败后 DataPacket 只使用本轮剩余字节额度。探针进程按源处理 HTTP 429，按 Retry-After 冷却，缺省为 5 分钟。`last_quality_attempt.attempts` 记录来源、HTTP 状态、读取字节及错误类别，补测时间为 `speed_reported_at`。
+
+两张测速结果表的 `last_quality_attempt` 记录最近一次建档回报时间、配对数、下载成功数及失败轮数。`probe` 表示本机或初始化错误，`no_reply` 表示 Ping 未成功，`urltest` 表示 Ping 成功后 URLTest 失败。旧探针的 `failures` 为空。零配对且明确无本机错误时，距领取满 6 小时后再试，其他未达标任务仍等 30 分钟。先升级服务端，再升级探针。
 
 用 `psql -f scripts/urltest-leases.sql` 按协议、地区和探针统计池内租约。`active` 为有效租约，`expired_reusable` 为普通结果仍在复用期，`expired_unreported` 和 `expired_stale` 分别表示过期未回报和旧结果已过刷新期。实际可领取量还受节点配置、黑名单和档案约束。
 

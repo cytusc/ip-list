@@ -33,8 +33,11 @@ const (
 )
 
 type availableIPSpeedResult struct {
-	Duration  int64   `json:"duration_ms"`
-	SpeedMiBs float64 `json:"speed_mib_s"`
+	status     int
+	bytesRead  int64
+	retryAfter string
+	Duration   int64   `json:"duration_ms"`
+	SpeedMiBs  float64 `json:"speed_mib_s"`
 }
 
 type availableIPSpeedSample struct {
@@ -164,19 +167,21 @@ func downloadThroughput(ctx context.Context, transport http.RoundTripper, target
 		return availableIPSpeedResult{}, err
 	}
 	defer response.Body.Close()
+	result := availableIPSpeedResult{status: response.StatusCode, retryAfter: response.Header.Get("Retry-After")}
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusPartialContent {
-		return availableIPSpeedResult{}, fmt.Errorf("download server returned HTTP %d", response.StatusCode)
+		return result, fmt.Errorf("download server returned HTTP %d", response.StatusCode)
 	}
 	var downloaded int64
 	var firstByte time.Time
 	buffer := make([]byte, 32<<10)
 	for downloaded < maxBytes {
-		n, readErr := response.Body.Read(buffer)
+		n, readErr := response.Body.Read(buffer[:min(int64(len(buffer)), maxBytes-downloaded)])
 		if n > 0 {
 			if firstByte.IsZero() {
 				firstByte = time.Now()
 			}
 			downloaded += int64(n)
+			result.bytesRead = downloaded
 		}
 		if readErr == io.EOF {
 			break
@@ -185,15 +190,15 @@ func downloadThroughput(ctx context.Context, transport http.RoundTripper, target
 			if measureCtx.Err() != nil || errors.Is(readErr, context.DeadlineExceeded) {
 				break
 			}
-			return availableIPSpeedResult{}, readErr
+			return result, readErr
 		}
 	}
 	total := time.Since(started)
 	if downloaded < availableIPSpeedTestMinBytes {
 		if measureCtx.Err() != nil {
-			return availableIPSpeedResult{}, fmt.Errorf("下载测速在 %s 内仅收到 %d 字节", availableIPSpeedMeasureWindow, downloaded)
+			return result, fmt.Errorf("下载测速在 %s 内仅收到 %d 字节: %w", availableIPSpeedMeasureWindow, downloaded, measureCtx.Err())
 		}
-		return availableIPSpeedResult{}, fmt.Errorf("下载测速样本不足：%d 字节", downloaded)
+		return result, fmt.Errorf("下载测速样本不足：%d 字节", downloaded)
 	}
 	transfer := total
 	if !firstByte.IsZero() {
@@ -208,10 +213,9 @@ func downloadThroughput(ctx context.Context, transport http.RoundTripper, target
 	if total < time.Millisecond {
 		total = time.Millisecond
 	}
-	return availableIPSpeedResult{
-		Duration:  total.Milliseconds(),
-		SpeedMiBs: float64(downloaded) / (1 << 20) / transfer.Seconds(),
-	}, nil
+	result.Duration = total.Milliseconds()
+	result.SpeedMiBs = float64(downloaded) / (1 << 20) / transfer.Seconds()
+	return result, nil
 }
 
 func (a *app) maintainAvailableIPSpeedTests(ctx context.Context) {

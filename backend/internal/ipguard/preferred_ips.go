@@ -2,6 +2,8 @@ package ipguard
 
 import (
 	"encoding/json"
+	"errors"
+	"github.com/jackc/pgx/v5"
 	"net/http"
 	"net/netip"
 	"os"
@@ -59,9 +61,10 @@ func loadPreferredConfig(w http.ResponseWriter, r *http.Request) (preferredConfi
 }
 
 type URLTestTarget struct {
-	Quality bool   `json:"quality,omitempty"`
-	IP      string `json:"ip"`
-	Node    string `json:"node"`
+	SpeedOnly bool   `json:"speed_only,omitempty"`
+	Quality   bool   `json:"quality,omitempty"`
+	IP        string `json:"ip"`
+	Node      string `json:"node"`
 }
 
 type URLTestTask struct {
@@ -120,6 +123,41 @@ func qualityEntry(r *http.Request) string {
 	return ip.String()
 }
 
+// Serialize one-off fills across both protocols and both probes for the configured entry.
+func (a *app) claimSpeed(r *http.Request, cfg preferredConfig, id, entry string) (URLTestTask, error) {
+	ctx := r.Context()
+	var task URLTestTask
+	tx, err := a.db.Begin(ctx)
+	if err != nil {
+		return task, err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, "SELECT pg_advisory_xact_lock(736429103)"); err != nil {
+		return task, err
+	}
+	target := URLTestTarget{IP: entry, Quality: true, SpeedOnly: true}
+	err = tx.QueryRow(ctx, `WITH templates AS (`+cfg.templates+`)
+ UPDATE `+cfg.table+` u SET batch=gen_random_uuid(),assigned_at=now(),
+ last_quality_attempt=coalesce(u.last_quality_attempt,'{}') || '{"speed_only":true}'::jsonb
+ FROM templates n, latency_probes p,route_quality q,available_ip_snapshot s
+ WHERE p.id=$2 AND p.enabled AND u.probe_id=p.id AND u.ip=$3 AND s.ip=u.ip AND s.country=u.country
+ AND (u.country,u.node_hash)=(n.country,n.node_hash)
+ AND (q.probe_id,q.protocol,q.ip,q.node_hash)=(p.id,$4,u.ip,u.node_hash)
+ AND q.downloads=0 AND NOT q.recheck_requested AND NOT coalesce(u.last_quality_attempt ?| array['speed_only','attempts'],false)
+ AND NOT EXISTS(SELECT FROM ip_blacklist WHERE ip=u.ip)
+ AND NOT EXISTS(SELECT FROM urltest_results WHERE ip=$3 AND batch IS NOT NULL AND assigned_at>now()-interval '3 minutes')
+ AND NOT EXISTS(SELECT FROM vmess_urltest_results WHERE ip=$3 AND batch IS NOT NULL AND assigned_at>now()-interval '3 minutes')
+ RETURNING u.batch::text,p.interface_name,n.share_uri`, cfg.nodes, id, entry, cfg.protocol).Scan(&task.Batch, &task.Interface, &target.Node)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return task, nil
+	}
+	if err != nil {
+		return task, err
+	}
+	task.Targets = []URLTestTarget{target}
+	return task, tx.Commit(ctx)
+}
+
 func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
 	cfg, id := a.urlTestProbe(w, r)
 	if id == "" {
@@ -130,6 +168,17 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
 	limit := 16
 	if entry != "" {
 		limit = 4
+		if r.URL.Query().Get("speed") == "1" {
+			task, err := a.claimSpeed(r, cfg, id, entry)
+			if err != nil {
+				dbError(w, err)
+				return
+			}
+			if len(task.Targets) > 0 {
+				respond(w, 200, task)
+				return
+			}
+		}
 	}
 	rows, err := a.db.Query(r.Context(), `
  WITH templates AS MATERIALIZED (`+cfg.templates+`), job AS (
@@ -154,7 +203,7 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
  SELECT $2,c.ip,c.country,c.node_hash,j.batch,now() FROM candidates c CROSS JOIN job j
  ON CONFLICT(probe_id,ip) DO UPDATE SET country=excluded.country,node_hash=excluded.node_hash,
  batch=excluded.batch,assigned_at=now(),
- last_quality_attempt=CASE WHEN (old.country,old.node_hash)=(excluded.country,excluded.node_hash) THEN old.last_quality_attempt END,
+ last_quality_attempt=CASE WHEN (old.country,old.node_hash)=(excluded.country,excluded.node_hash) THEN old.last_quality_attempt - 'speed_only' END,
  measured_at=CASE WHEN (old.country,old.node_hash)=(excluded.country,excluded.node_hash) THEN old.measured_at END
  WHERE old.xmin=(SELECT version FROM candidates WHERE ip=excluded.ip)
  RETURNING ip,country,batch
@@ -200,8 +249,10 @@ func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
 	type measurement struct {
 		URLTestSample
 		qualitySummary
-		Hash     string           `json:"node_hash,omitempty"`
-		Failures *QualityFailures `json:"failures,omitempty"`
+		SpeedOnly bool              `json:"speed_only"`
+		Attempts  []downloadAttempt `json:"attempts,omitempty"`
+		Hash      string            `json:"node_hash,omitempty"`
+		Failures  *QualityFailures  `json:"failures,omitempty"`
 	}
 	values := make([]measurement, len(report.Samples))
 	entry := qualityEntry(r)
@@ -218,7 +269,7 @@ func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		summary, valid := sample.Quality.summarize()
-		if !valid || sample.Ping != 0 {
+		if !valid || sample.Ping != 0 || (sample.Quality.SpeedOnly && (len(report.Samples) != 1 || r.URL.Query().Get("speed") != "1")) {
 			apiError(w, 422, "无效的质量样本", nil)
 			return
 		}
@@ -238,17 +289,25 @@ func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		values[index].qualitySummary = summary
+		values[index].SpeedOnly = sample.Quality.SpeedOnly
+		values[index].Attempts = sample.Quality.Attempts
 		values[index].Failures = sample.Quality.Failures
 		values[index].Quality = nil
 	}
 	result, err := a.db.Exec(r.Context(), `
- WITH samples AS (SELECT * FROM jsonb_to_recordset($3::jsonb) AS x(ip inet,ping_ms float8,urltest_ms int,node_hash text,failures jsonb,
+ WITH samples AS (SELECT * FROM jsonb_to_recordset($3::jsonb) AS x(ip inet,ping_ms float8,urltest_ms int,node_hash text,failures jsonb,speed_only bool,attempts jsonb,
  paired int,ping_p50_ms float8,ping_p95_ms float8,urltest_p50_ms float8,urltest_p95_ms float8,gap_p50_ms float8,gap_p95_ms float8,downloads int,speed_mib_s float8)),
  matched AS (SELECT x.* FROM `+cfg.table+` u JOIN samples x ON u.ip=x.ip
  WHERE u.probe_id=$1 AND u.batch=$2 AND (x.node_hash IS NULL OR x.node_hash=u.node_hash)
+ AND x.speed_only=coalesce(u.last_quality_attempt ? 'speed_only',false)
  AND (x.node_hash IS NULL OR (EXISTS(SELECT FROM available_ip_snapshot s WHERE s.ip=u.ip AND s.country=u.country)
  AND NOT EXISTS(SELECT FROM ip_blacklist b WHERE b.ip=u.ip)))
  AND u.assigned_at>now()-interval '3 minutes' FOR UPDATE OF u),
+ filled AS (
+ UPDATE route_quality q SET downloads=m.downloads,speed_mib_s=m.speed_mib_s
+ FROM matched m WHERE m.speed_only AND q.probe_id=$1 AND q.protocol=$5 AND q.ip=m.ip
+ AND q.node_hash=m.node_hash AND q.downloads=0 AND NOT q.recheck_requested
+ RETURNING q.ip),
  archived AS (
  INSERT INTO route_quality(probe_id,ip,protocol,node_hash,paired,ping_p50_ms,ping_p95_ms,urltest_p50_ms,urltest_p95_ms,gap_p50_ms,gap_p95_ms,downloads,speed_mib_s)
  SELECT $1,ip,$5,node_hash,paired,ping_p50_ms,ping_p95_ms,urltest_p50_ms,urltest_p95_ms,gap_p50_ms,gap_p95_ms,downloads,speed_mib_s
@@ -259,10 +318,13 @@ func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
  gap_p50_ms=excluded.gap_p50_ms,gap_p95_ms=excluded.gap_p95_ms,downloads=excluded.downloads,speed_mib_s=excluded.speed_mib_s
  WHERE route_quality.recheck_requested AND (excluded.downloads>0 OR route_quality.downloads=0))
  UPDATE `+cfg.table+` u SET batch=NULL,measured_at=CASE WHEN m.node_hash IS NULL THEN now() END,
- last_quality_attempt=CASE WHEN m.node_hash IS NOT NULL THEN jsonb_build_object(
- 'reported_at',now(),'paired',m.paired,'downloads',m.downloads,'failures',m.failures) END,
+ last_quality_attempt=CASE WHEN m.speed_only THEN u.last_quality_attempt || jsonb_build_object(
+ 'speed_reported_at',now(),'downloads',m.downloads,'attempts',m.attempts)
+ WHEN m.node_hash IS NOT NULL THEN jsonb_build_object(
+ 'reported_at',now(),'paired',m.paired,'downloads',m.downloads,'failures',m.failures,'attempts',m.attempts) END,
  ping_ms=CASE WHEN m.node_hash IS NULL THEN m.ping_ms END,urltest_ms=CASE WHEN m.node_hash IS NULL THEN m.urltest_ms END
  FROM matched m WHERE u.probe_id=$1 AND u.ip=m.ip AND u.batch=$2
+ AND (NOT m.speed_only OR EXISTS(SELECT FROM filled WHERE ip=m.ip))
  AND (SELECT count(*) FROM matched)=$4`, id, report.Batch, values, len(values), cfg.protocol)
 	if err != nil {
 		dbError(w, err)
