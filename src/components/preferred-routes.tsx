@@ -8,6 +8,8 @@ import { api } from "@/lib/api";
 import { countryName } from "@/components/ip-location";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { ListPagination } from "@/components/list-pagination";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 
 const carriers = { telecom: "电信", unicom: "联通" };
 type Carrier = keyof typeof carriers;
@@ -67,6 +69,8 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
   const [version, setVersion] = useState(0);
   const [updated, setUpdated] = useState("");
   const [search, setSearch] = useState(initialIP);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -93,6 +97,8 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
     }),
   );
   const filtered = records.filter(row => row.ip.includes(search.trim()));
+  const currentPage = Math.min(page, Math.max(1, Math.ceil(filtered.length / pageSize)));
+  const start = (currentPage - 1) * pageSize;
 
   function address(ip: string) {
     return (
@@ -119,38 +125,61 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
       {result && (profiles ? (
         <>
           <div className="flex flex-wrap items-center justify-between gap-3 text-sm">
-            <p>共 {records.length} 条线路 · 当前在线 {records.filter(r => r.profile.online).length} · 有下载样本 {records.filter(r => r.profile.downloads > 0).length}</p>
-            <Input className="max-w-xs" value={search} onChange={e => setSearch(e.target.value)}
+            <p>{Object.keys(result.quality).length} 个 IP · {records.length} 条线路 · 当前在线 {records.filter(r => r.profile.online).length} · 有下载样本 {records.filter(r => r.profile.downloads > 0).length}</p>
+            <Input className="max-w-xs" value={search} onChange={e => { setSearch(e.target.value); setPage(1); }}
               aria-label="搜索档案 IP" placeholder="搜索档案 IP" />
           </div>
           <p className="text-sm text-muted-foreground">按入口 IP 和运营商分别建档。五轮中至少三轮配对成功即建档，下载测速随后独立进行。在线状态取自近期 Ping。点击 IP 可在可用池搜索。</p>
-          {!filtered.length && <p>{records.length ? "没有匹配的档案" : "当前协议暂无正式档案，普通配对仍可参与优选。"}</p>}
-          <div className="grid gap-4 xl:grid-cols-2">
-            {filtered.map(({ ip, line, profile: q }) => (
-              <article key={ip + line} className="space-y-3 rounded-xl border bg-white p-4 text-sm">
-                <div className="flex flex-wrap items-center gap-2">
-                  {address(ip)} · {carriers[line]}
-                  <span className={q.online ? "text-emerald-700" : "text-amber-800"}>{q.online ? "在线" : "未确认在线"}</span>
-                  {q.recheck_requested && <span>待复测</span>}
-                  {regions.map(([code, group]) => group[line][0] === ip &&
-                    <span key={code} className="rounded bg-blue-50 px-2 py-1 text-primary">{code} 入选</span>)}
-                </div>
-                <table className="w-full text-right tabular-nums">
-                  <thead className="bg-slate-50 text-xs text-muted-foreground">
-                    <tr><th className="p-2 text-left">延迟 (ms)</th><th>P50</th><th className="pr-2">P95</th></tr>
-                  </thead>
-                  <tbody>
-                    {([["Ping", q.ping_p50_ms, q.ping_p95_ms], ["URLTest", q.urltest_p50_ms, q.urltest_p95_ms], ["绝对差值", q.gap_p50_ms, q.gap_p95_ms]] as const)
-                      .map(([name, median, high]) => (
-                        <tr key={name} className="border-b"><th className="p-2 text-left font-normal">{name}</th>
-                          <td>{median.toFixed(2)}</td><td className="pr-2">{high.toFixed(2)}</td></tr>
-                      ))}
-                  </tbody>
-                </table>
-                <p>配对 {q.paired}/5 · 下载 {q.downloads}/3 · {q.speed_mib_s == null ? "暂无有效网速" : `中位数 ${q.speed_mib_s.toFixed(2)} MiB/s`}</p>
-                <p className="text-xs text-muted-foreground">测量于 {new Date(q.measured_at).toLocaleString("zh-CN")}</p>
-              </article>
-            ))}
+          <div className="overflow-hidden rounded-xl border bg-white">
+            <Table aria-label="质量档案" className="tabular-nums">
+              <TableHeader className="bg-slate-50">
+                <TableRow>
+                  <TableHead className="sticky left-0 z-10 bg-slate-50 pl-4">入口 IP</TableHead>
+                  <TableHead>运营商</TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead>入选地区</TableHead>
+                  {["Ping", "URLTest", "绝对差值"].map(name => (
+                    <TableHead key={name} className="py-2 text-right">
+                      {name} (ms)
+                      <span className="block text-xs font-normal text-muted-foreground">P50 / P95</span>
+                    </TableHead>
+                  ))}
+                  <TableHead className="text-right">配对</TableHead>
+                  <TableHead className="text-right">下载</TableHead>
+                  <TableHead className="text-right">网速中位数 (MiB/s)</TableHead>
+                  <TableHead className="pr-4 text-right">测量时间</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {filtered.slice(start, start + pageSize).map(({ ip, line, profile: q }) => (
+                  <TableRow key={ip + line} className="group">
+                    <TableCell className="sticky left-0 bg-white pl-4 group-hover:bg-slate-50">{address(ip)}</TableCell>
+                    <TableCell>{carriers[line]}</TableCell>
+                    <TableCell>
+                      <span className={q.online ? "text-emerald-700" : "text-amber-800"}>{q.online ? "在线" : "未确认在线"}</span>
+                      {q.recheck_requested && <span className="ml-2 text-xs">待复测</span>}
+                    </TableCell>
+                    <TableCell>{regions.filter(([, group]) => group[line][0] === ip).map(([code]) => code).join("、") || "—"}</TableCell>
+                    {[[q.ping_p50_ms, q.ping_p95_ms], [q.urltest_p50_ms, q.urltest_p95_ms], [q.gap_p50_ms, q.gap_p95_ms]].map(([median, high], index) => (
+                      <TableCell key={index} className="text-right">
+                        <span className="text-muted-foreground">{median.toFixed(2)} / </span>{high.toFixed(2)}
+                      </TableCell>
+                    ))}
+                    <TableCell className="text-right">{q.paired}/5</TableCell>
+                    <TableCell className="text-right">{q.downloads}/3</TableCell>
+                    <TableCell className="text-right">{q.speed_mib_s?.toFixed(2) ?? "—"}</TableCell>
+                    <TableCell className="pr-4 text-right text-xs text-muted-foreground">{new Date(q.measured_at).toLocaleString("zh-CN")}</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+            {!filtered.length && (
+              <p className="p-5 text-center text-sm text-muted-foreground">
+                {records.length ? "没有匹配的档案" : "当前协议暂无正式档案，普通配对仍可参与优选。"}
+              </p>
+            )}
+            <ListPagination data={{ total: filtered.length, page: currentPage, pageSize }} onPage={setPage}
+              onSize={size => { setPageSize(size); setPage(1); }} loading={loading} />
           </div>
         </>
       ) : (
