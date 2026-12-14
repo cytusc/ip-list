@@ -12,8 +12,8 @@ import { ListPagination } from "@/components/list-pagination";
 import { usePagedList } from "@/components/use-paged-list";
 import { Input } from "@/components/ui/input";
 
-export function BlacklistManager({ initialItems }: { initialItems: PageResult<BlacklistedIP> }) {
-  const [search,setSearch]=useState("");
+export function BlacklistManager({ initialItems, initialSearch }: { initialItems: PageResult<BlacklistedIP>; initialSearch: string }) {
+  const [search,setSearch]=useState(initialSearch);
   const { setSize,data,setData,setPage,refresh,loading,error}=usePagedList("blacklist",initialItems,{search});
   const items=data.items;
   const [value, setValue] = useState("");
@@ -67,7 +67,7 @@ export function BlacklistManager({ initialItems }: { initialItems: PageResult<Bl
       <div>
         <h1 className="text-2xl font-semibold tracking-tight">IP 黑名单</h1>
         <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-          黑名单只屏蔽列出的单个 IP，代理扫描和 CF 检测都会跳过这些地址；同网段的其他 IP 不受影响。
+          黑名单只屏蔽列出的单个 IP，代理扫描和 CF 检测都会跳过这些地址；同网段的其他 IP 不受影响。证书隔离单独处理，通过复测后自动恢复，不会自动移除手动屏蔽。
         </p>
       </div>
       <section className="space-y-3 rounded-xl border bg-white p-5">
@@ -110,7 +110,7 @@ export function BlacklistManager({ initialItems }: { initialItems: PageResult<Bl
             ))}
           </ul>
         ) : (
-          <div className="px-5 py-12 text-center text-sm text-muted-foreground">{search ? "没有匹配的 IP" : "黑名单为空"}</div>
+          <div className="px-5 py-12 text-center text-sm text-muted-foreground">{loading ? "正在查询…" : error ? "查询失败" : search ? "没有匹配的 IP" : "黑名单为空"}</div>
         )}
         <ListPagination data={data} onPage={setPage} onSize={setSize} loading={loading}/>
       </section>

@@ -10,21 +10,7 @@ export type Node = {
   created_at: string;
   updated_at: string;
 };
-export type Network = {
-  registry_country: string;
-  registry_holder: string;
-  available_count?: number;
-  disabled_protocols?: string[];
-  asn: string;
-  provider: string;
-  id: string;
-  name: string;
-  cidr: string;
-  enabled: boolean;
-  description: string;
-  created_at: string;
-  updated_at: string;
-};
+export type Network = ScanNetwork & { id: string; enabled: boolean };
 export type ActionResult =
   | { ok: true; warning?: string }
   | { ok: false; error: string; fields?: Record<string, string> };
@@ -75,8 +61,6 @@ export type ScanResult = {
 export type ScanInput = {
   incremental?: boolean;
   node_id: string;
-  network_ids?: string[];
-  /** ASN 地区测试直接使用 CIDR 列表，无需先写入网段配置。 */
   cidrs?: string[];
   url: string;
   timeout_ms: number;
@@ -152,7 +136,7 @@ export type ActiveScan = {
   interval_minutes: number;
   next_run_at?: string | null;
 };
-export type ScanNetwork = Pick<Network, "cidr" | "name" | "provider" | "asn">;
+export type ScanNetwork = { cidr: string; name: string; provider: string; asn: string };
 export type ScanRecordList = {
   networks?: ScanNetwork[];
   network_progress?: { total: number; completed: number; pending: number };

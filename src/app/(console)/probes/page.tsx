@@ -13,5 +13,5 @@ const initial: ScanRecordList & PageResult<ScanRecord> = {
 };
 
 export default function ProbesPage() {
-  return <ProbeList nodes={[]} networks={[]} initial={initial} />;
+  return <ProbeList initial={initial} />;
 }

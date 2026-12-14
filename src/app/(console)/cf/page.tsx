@@ -7,5 +7,5 @@ import type { CFTarget } from "@/lib/types";
 const initial = emptyPage<CFTarget>();
 
 export default function Page() {
-  return <CFTargetList initial={initial} networks={[]} />;
+  return <CFTargetList initial={initial} />;
 }

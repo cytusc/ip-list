@@ -93,10 +93,8 @@ function useCFScan() {
 
 export function CFTargetList({
   initial,
-  networks,
 }: {
   initial: PageResult<CFTarget>;
-  networks: Network[];
 }) {
   const { setSize,data,setPage,refresh,loading,error}=usePagedList("cf-targets",initial);
   const items=data.items;
@@ -108,7 +106,7 @@ export function CFTargetList({
         <div className="min-w-0 sm:flex-1">
           <h1 className="text-2xl font-semibold">CF 优选</h1>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-            配置检测域名，从 ASN 已勾选地区的网段中筛选 HTTPS 可用 IP。所有域名共用同一份检测结果，新增域名无需重新检测。
+            配置检测域名，从 <Link href="/asns" className="text-primary underline">ASN 已勾选地区</Link>的网段中筛选 HTTPS 可用 IP。所有域名共用同一份检测结果，新增域名无需重新检测。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -124,7 +122,7 @@ export function CFTargetList({
               )}
             </Link>
           </Button>
-          <CFScanConfig items={items} networks={networks} job={job} />
+          <CFScanConfig items={items} job={job} />
           <AddDomain onCreated={refresh} />
         </div>
       </div>
@@ -400,11 +398,9 @@ function AddDomain({ onCreated }: { onCreated?: () => void }) {
 
 function CFScanConfig({
   items,
-  networks,
   job,
 }: {
   items: CFTarget[];
-  networks: Network[];
   job: ScanJob | null;
 }) {
   const active = job?.status === "running";
@@ -433,7 +429,7 @@ function CFScanConfig({
           </p>
         )}
         {items.length ? (
-          <ScanConfigForm items={items} networks={networks} job={job} />
+          <ScanConfigForm items={items} job={job} />
         ) : (
           <p className="text-sm text-muted-foreground">
             请先在列表添加一个检测域名，再配置检测网段。
@@ -450,7 +446,6 @@ function ScanConfigForm({
   job,
 }: {
   items: CFTarget[];
-  networks: Network[];
   job: ScanJob | null;
 }) {
   const router = useRouter();

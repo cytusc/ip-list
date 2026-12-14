@@ -89,7 +89,7 @@ test("可用 IP 列展示、排序、搜索筛选、刷新失败恢复与移动�
   const row = page.getByRole("row").filter({ hasText: "192.0.2.25" });
   await expect(row).toHaveCount(1);
   await expect(row).toContainText("42.00 ms");
-  await expect(page.getByRole("columnheader", { name: "P95 平均延迟" })).toBeVisible();
+  await expect(page.getByRole("columnheader", { name: "前 95% 样本均值" })).toBeVisible();
   await expect(row).toContainText("AS13335");
   await expect(row).toContainText("Cloudflare");
   await expect(row.getByRole("img", { name: /香港.*国旗/ })).toBeVisible();
@@ -123,6 +123,7 @@ test("可用 IP 列展示、排序、搜索筛选、刷新失败恢复与移动�
   await page.getByLabel("搜索 IP、节点、ASN 或服务商").fill("不匹配");
   await expect(page.getByText("没有匹配的 IP", { exact: true })).toBeVisible();
   await page.getByLabel("搜索 IP、节点、ASN 或服务商").fill("");
+  await expect(page.getByRole("table")).toContainText(fixtures[1].ip);
   await page.getByRole("button", { name: "清除筛选", exact: true }).click();
   await expect(page.getByLabel("节点 DNS筛选", { exact: true })).toHaveText("全部节点 DNS");
   await expect(page.getByLabel("URL DNS筛选", { exact: true })).toHaveText("全部URL DNS");

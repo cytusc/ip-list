@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import type { CertificateIssue } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import {
@@ -51,7 +52,11 @@ function IssueDetails({ item }: { item: CertificateIssue }) {
           ))}
         </dl>
         <p className="text-xs leading-5 text-muted-foreground">重新检测通过后自动恢复；此隔离不影响手动黑名单。</p>
-        <DialogFooter><DialogClose asChild><Button variant="outline">关闭</Button></DialogClose></DialogFooter>
+        <DialogFooter>
+          <Button asChild variant="outline">
+            <Link href={`/blacklist?ip=${encodeURIComponent(item.ip)}`}>查询手动黑名单</Link>
+          </Button>
+          <DialogClose asChild><Button variant="outline">关闭</Button></DialogClose></DialogFooter>
       </DialogContent>
     </Dialog>
   );
@@ -72,9 +77,10 @@ export function CertificateIssuesTable({ items }: { items: CertificateIssue[] })
         </thead>
         <tbody>
           {items.map(item => (
-            <tr key={`${item.ip}/${item.protocol}`} className="border-b last:border-0 hover:bg-slate-50/50">
+            <tr key={`${item.node_id}/${item.ip}/${item.protocol}`} className="border-b last:border-0 hover:bg-slate-50/50">
               <td className="px-4 py-3"><span className="whitespace-nowrap font-mono font-medium">{item.ip}</span><div className="mt-1 text-xs text-muted-foreground">{item.protocol}</div></td>
-              <td className="hidden max-w-56 px-4 py-3 sm:table-cell"><div className="truncate" title={item.node_name}>{item.node_name}</div></td>
+              <td className="hidden max-w-56 px-4 py-3 sm:table-cell"><div className="whitespace-normal break-all">{item.node_name}</div>
+                <div className="mt-1 break-all text-xs text-muted-foreground">SNI · {item.certificate.server_name || "未配置"}</div></td>
               <td className="px-4 py-3"><span className="inline-flex whitespace-nowrap rounded-full bg-red-50 px-2 py-1 text-xs font-medium text-red-700">证书异常</span></td>
               <td className="hidden whitespace-nowrap px-4 py-3 text-muted-foreground lg:table-cell">{formatTime(item.checked_at)}</td>
               <td className="px-4 py-3 text-right"><IssueDetails item={item} /></td>

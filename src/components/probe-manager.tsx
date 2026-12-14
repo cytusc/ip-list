@@ -30,8 +30,6 @@ import {
 } from "@/components/ui/select";
 import type {
   ActiveScan,
-  Network,
-  Node,
   ScanRecord,
   ScanRecordList,
   ScanNetwork,
@@ -47,12 +45,8 @@ const statusText: Record<string, string> = {
 };
 
 export function ProbeList({
-  nodes,
-  networks,
   initial,
 }: {
-  nodes: Node[];
-  networks: Network[];
   initial: ScanRecordList & PageResult<ScanRecord>;
 }) {
   const [protocol,setProtocol]=useState("");
@@ -81,12 +75,11 @@ export function ProbeList({
             href="/available-ips"
             className="mt-2 inline-block text-sm text-primary underline underline-offset-4"
           >
-            查看可用 IP 与支持的协议
+            查看可用 IP
           </Link>
+          <Link className="ml-4 text-sm text-primary underline" href="/asns">管理 ASN 扫描地区</Link>
         </div>
         <NewProbeDialog
-          nodes={nodes}
-          networks={networks}
           defaults={data.items[0]?.input}
           active={active}
           onStarted={() => refresh()}
@@ -141,7 +134,7 @@ export function ProbeList({
         />
       )}
 
-      {data.items.length ? (
+      {data.items.length || protocol ? (
         <>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <p className="text-sm text-muted-foreground">
@@ -167,6 +160,7 @@ export function ProbeList({
               </SelectContent>
             </Select>
           </div>
+          {!loading && !data.items.length && <p className="text-sm text-muted-foreground">该协议暂无记录，请切换筛选条件。</p>}
           <RecordTable
             items={data.items}
             networks={scanNetworks}

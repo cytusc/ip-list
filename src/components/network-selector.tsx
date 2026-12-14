@@ -80,7 +80,7 @@ export function NetworkSelector({
           <Command shouldFilter={false} className="min-h-0">
             <CommandInput
               aria-label="搜索网段"
-              placeholder="搜索名称、CIDR、ASN、服务商…"
+              placeholder="搜索地区、CIDR、ASN、服务商…"
               value={query}
               onValueChange={setQuery}
               disabled={disabled}
@@ -216,7 +216,7 @@ export function NetworkSelector({
           ))}
         </div>
       )}
-      {!available.length && (
+      {!options.loading && !options.error && !query && !available.length && (
         <p className="text-sm text-muted-foreground">
           暂无可选网段，
           <Link href="/asns" className="text-primary underline">

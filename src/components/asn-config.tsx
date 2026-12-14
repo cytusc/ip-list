@@ -28,7 +28,7 @@ function regionTitle(country: string) {
 }
 
 /**
- * ASN 地区配置：只保存该 ASN 勾选了哪些地区，供后台自动化连通性测试取 IP。
+ * ASN 地区配置：只保存该 ASN 勾选了哪些地区，供后台任务和手动扫描选择网段。
  * 这里不选择节点、不填写检测参数，也不启动或排队任何检测任务。
  */
 export function ASNConfigDialog({
@@ -152,8 +152,7 @@ export function ASNConfigDialog({
             AS{asn.asn_number} 地区配置
           </DialogTitle>
           <DialogDescription>
-            勾选需要纳入后台自动化连通性测试的地区。这里只保存地区选择，不会启动、
-            排队或修改任何检测任务；后台测试会从已保存地区的前缀中取 IP。
+            已选地区决定后台自动检测、手动连通性测试和 CF 优选可用的网段。保存地区选择不会立即启动检测或修改正在运行的任务。
           </DialogDescription>
         </DialogHeader>
 

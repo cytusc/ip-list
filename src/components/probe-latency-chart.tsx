@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -84,6 +86,10 @@ export function ProbeLatencyChart({ probeID, probeName, ip, initial, initialProb
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="font-semibold">{probeName} 到 {ip}</h2>
+          <div className="flex gap-3 text-sm text-primary">
+            <Link href={`/available-ips?ip=${encodeURIComponent(ip)}`}>回查可用池</Link>
+            <Link href={`/quality?ip=${encodeURIComponent(ip)}`}>查看质量档案</Link>
+          </div>
           <p className="mt-1 text-xs text-muted-foreground">{measurement} · 检测间隔 {probe.interval_seconds} 秒 · 每 10 秒刷新</p>
         </div>
         <div className="flex items-center gap-2">

@@ -3,11 +3,6 @@
 import { api, ApiError } from "@/lib/api";
 import type { ActionResult, LatencyProbe } from "@/lib/types";
 
-// The UI is a static export; every mutation is followed by an explicit
-// client-side reload, so server-side revalidation is no longer needed.
-function revalidatePath(...args: unknown[]) {
-  void args;
-}
 function failure(error: unknown): Extract<ActionResult, { ok: false }> {
   if (error instanceof ApiError)
     return { ok: false, error: error.message, fields: error.fields };
@@ -45,121 +40,26 @@ export async function logout(): Promise<ActionResult> {
   window.location.assign("/login/");
   return { ok: true };
 }
-async function save(
-  kind: "nodes" | "networks",
+export async function saveNode(
   id: string | null,
   input: unknown,
 ): Promise<ActionResult> {
   try {
     const { data } = await api<{ warning?: string }>(
-      `/${kind}${id ? `/${encodeURIComponent(id)}` : ""}`,
+      `/nodes${id ? `/${encodeURIComponent(id)}` : ""}`,
       {
         method: id ? "PUT" : "POST",
         body: JSON.stringify(input),
       },
     );
-    revalidatePath("/nodes");
-    revalidatePath("/networks");
-    revalidatePath("/available-ips");
-    revalidatePath("/cf", "layout");
     return { ok: true, warning: data.warning };
   } catch (error) {
     return failure(error);
   }
 }
-export async function saveNode(id: string | null, input: unknown) {
-  return save("nodes", id, input);
-}
-export async function saveNetwork(id: string | null, input: unknown) {
-  return save("networks", id, input);
-}
-export async function saveNetworks(
-  inputCidrs: string[],
-  enabled: boolean,
-  description: string,
-): Promise<
-  | { ok: true; created: number; skipped: number; failures: string[] }
-  | { ok: false; error: string }
-> {
-  if (
-    !Array.isArray(inputCidrs) ||
-    inputCidrs.some((cidr) => typeof cidr !== "string")
-  )
-    return { ok: false, error: "网段列表格式无效" };
-  if (inputCidrs.length > 256)
-    return { ok: false, error: "一次最多批量添加 256 个网段" };
-
-  const unique: string[] = [];
-  const seen = new Set<string>();
-  let skipped = 0;
-  for (const value of inputCidrs) {
-    const cidr = value.trim();
-    if (!cidr) continue;
-    if (seen.has(cidr)) {
-      skipped++;
-      continue;
-    }
-    seen.add(cidr);
-    unique.push(cidr);
-  }
-  if (!unique.length) return { ok: false, error: "请至少输入一个网段" };
-
-  let created = 0;
-  const failures: string[] = [];
-  for (const cidr of unique) {
-    try {
-      await api("/networks", {
-        method: "POST",
-        body: JSON.stringify({
-          name: cidr,
-          cidr,
-          enabled,
-          description,
-          asn: "",
-          provider: "",
-        }),
-      });
-      created++;
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 409) {
-        skipped++;
-        continue;
-      }
-      const detail =
-        error instanceof ApiError
-          ? error.fields?.cidr || error.message
-          : "请求失败，请稍后重试";
-      failures.push(`${cidr}：${detail}`);
-      if (
-        error instanceof ApiError &&
-        (error.status === 401 || error.status >= 500)
-      )
-        break;
-    }
-  }
-
-  if (created) {
-    revalidatePath("/nodes");
-    revalidatePath("/networks");
-    revalidatePath("/available-ips");
-    revalidatePath("/cf", "layout");
-  }
-  if (!created && !skipped && failures.length)
-    return { ok: false, error: failures.slice(0, 5).join("；") };
-  return { ok: true, created, skipped, failures };
-}
-export async function deleteConfig(
-  kind: "nodes" | "networks",
-  id: string,
-): Promise<ActionResult> {
-  if (kind !== "nodes" && kind !== "networks")
-    return { ok: false, error: "无效的配置类型" };
+export async function deleteNode(id: string): Promise<ActionResult> {
   try {
-    await api(`/${kind}/${encodeURIComponent(id)}`, { method: "DELETE" });
-    revalidatePath("/nodes");
-    revalidatePath("/networks");
-    revalidatePath("/available-ips");
-    revalidatePath("/cf", "layout");
+    await api(`/nodes/${encodeURIComponent(id)}`, { method: "DELETE" });
     return { ok: true };
   } catch (error) {
     return failure(error);
@@ -216,7 +116,6 @@ export async function importNodes(links: string): Promise<ActionResult> {
       method: "POST",
       body: JSON.stringify({ links }),
     });
-    revalidatePath("/nodes");
     return { ok: true };
   } catch (error) {
     return failure(error);
@@ -231,9 +130,6 @@ export async function addBlacklist(ips: string[]): Promise<
       method: "POST",
       body: JSON.stringify({ ips }),
     });
-    revalidatePath("/blacklist");
-    revalidatePath("/available-ips");
-    revalidatePath("/cf", "layout");
     return { ok: true, ...data };
   } catch (error) {
     return { ok: false, error: error instanceof ApiError ? error.fields?.ip || error.message : "添加失败，请重试" };
@@ -242,9 +138,6 @@ export async function addBlacklist(ips: string[]): Promise<
 export async function removeBlacklist(ip: string): Promise<ActionResult> {
   try {
     await api("/blacklist", { method: "DELETE", body: JSON.stringify({ ip }) });
-    revalidatePath("/blacklist");
-    revalidatePath("/available-ips");
-    revalidatePath("/cf", "layout");
     return { ok: true };
   } catch (error) {
     return failure(error);
@@ -259,7 +152,6 @@ export async function saveASNConfig(
       `/asns/${encodeURIComponent(id)}/config`,
       { method: "PUT", body: JSON.stringify({ countries }) },
     );
-    revalidatePath("/asns");
     return { ok: true, countries: data.countries ?? countries };
   } catch (error) {
     return {
@@ -280,7 +172,6 @@ export async function startScan(
       method: "POST",
       body: JSON.stringify(input),
     });
-    revalidatePath("/probes");
     return { ok: true, job: data };
   } catch (error) {
     return {
@@ -307,8 +198,6 @@ export async function createLatencyProbe(input: {
       "/latency-probes",
       { method: "POST", body: JSON.stringify(input) },
     );
-    revalidatePath("/latency-probes");
-    revalidatePath("/available-ips");
     return { ok: true, ...data };
   } catch (error) {
     return failure(error);
@@ -333,7 +222,6 @@ export async function updateLatencyProbe(
       method: "PUT",
       body: JSON.stringify(input),
     });
-    revalidatePath("/latency-probes");
     return { ok: true };
   } catch (error) {
     return failure(error);
@@ -342,8 +230,6 @@ export async function updateLatencyProbe(
 export async function deleteLatencyProbe(id: string): Promise<ActionResult> {
   try {
     await api(`/latency-probes/${encodeURIComponent(id)}`, { method: "DELETE" });
-    revalidatePath("/latency-probes");
-    revalidatePath("/available-ips");
     return { ok: true };
   } catch (error) {
     return failure(error);
@@ -393,7 +279,6 @@ export async function createCFTarget(input: { name: string; url: string }) {
       method: "POST",
       body: JSON.stringify(input),
     });
-    revalidatePath("/cf");
     return { ok: true as const, id: data.id };
   } catch (error) {
     return failure(error);
@@ -402,7 +287,6 @@ export async function createCFTarget(input: { name: string; url: string }) {
 export async function deleteCFTarget(id: string): Promise<ActionResult> {
   try {
     await api(`/cf-targets/${encodeURIComponent(id)}`, { method: "DELETE" });
-    revalidatePath("/cf");
     return { ok: true };
   } catch (error) {
     return failure(error);
@@ -417,8 +301,6 @@ export async function startCFScan(
       `/cf-targets/${encodeURIComponent(id)}/scans`,
       { method: "POST", body: JSON.stringify(input) },
     );
-    revalidatePath("/cf");
-    revalidatePath("/cf/progress");
     return { ok: true as const, job: data };
   } catch (error) {
     return failure(error);
@@ -431,37 +313,6 @@ export async function generateIPLinks(ip: string) {
       `/available-ips/links?ip=${encodeURIComponent(ip)}`,
     );
     return { ok: true as const, links: data };
-  } catch (error) {
-    return failure(error);
-  }
-}
-
-export async function restoreProtocolNetwork(
-  id: string,
-  protocol: string,
-): Promise<ActionResult> {
-  try {
-    await api(
-      `/protocol-networks/${encodeURIComponent(id)}?protocol=${encodeURIComponent(protocol)}`,
-      { method: "DELETE" },
-    );
-    revalidatePath("/probes");
-    revalidatePath("/networks");
-    return { ok: true };
-  } catch (error) {
-    return failure(error);
-  }
-}
-
-export async function recheckNetwork(id: string) {
-  try {
-    const { data } = await api<{
-      protocol: string;
-      job_id?: string;
-      error?: string;
-    }[]>(`/networks/${encodeURIComponent(id)}/recheck`, { method: "POST" });
-    revalidatePath("/probes");
-    return { ok: true as const, items: data };
   } catch (error) {
     return failure(error);
   }

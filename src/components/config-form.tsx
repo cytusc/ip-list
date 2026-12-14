@@ -3,8 +3,8 @@
 import { useState, useTransition } from "react";
 import { AlertCircle, Loader2 } from "lucide-react";
 import { toast } from "sonner";
-import { saveNode, saveNetwork, saveNetworks } from "@/app/actions";
-import type { Node, Network } from "@/lib/types";
+import { saveNode } from "@/app/actions";
+import type { Node } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -20,27 +20,19 @@ import {
 } from "@/components/ui/dialog";
 
 export function ConfigForm({
-  kind,
   item,
   onClose,
   onSaved,
 }: {
-  kind: "nodes" | "networks";
-  item: Node | Network | null;
+  item: Node | null;
   onClose: () => void;
   onSaved?: () => void;
 }) {
-  const isNode = kind === "nodes";
-  const isBulkNetwork = !isNode && !item;
-  const label = isNode ? "节点" : "网段";
   const initial = {
-    share_uri: item && "share_uri" in item ? item.share_uri : "",
+    share_uri: item?.share_uri ?? "",
     name: item?.name || "",
-    address: item && "address" in item ? item.address : "",
-    port: item && "port" in item ? String(item.port) : "8080",
-    asn: item && "asn" in item ? item.asn : "",
-    provider: item && "provider" in item ? item.provider : "",
-    cidr: item && "cidr" in item ? item.cidr : "",
+    address: item?.address ?? "",
+    port: String(item?.port ?? 8080),
     enabled: item?.enabled ?? true,
     description: item?.description || "",
   };
@@ -51,7 +43,6 @@ export function ConfigForm({
   const set = (key: keyof typeof values, value: string | boolean) => {
     setValues((previous) => ({
       ...previous,
-      ...(key === "cidr" ? { asn: "", provider: "" } : {}),
       [key]: value,
     }));
     setFields((previous) => ({ ...previous, [key]: "" }));
@@ -66,7 +57,7 @@ export function ConfigForm({
     onClose();
   }
   const field = (
-    key: "name" | "address" | "port" | "cidr",
+    key: "name" | "address" | "port",
     title: string,
     placeholder: string,
     help?: string,
@@ -88,10 +79,10 @@ export function ConfigForm({
             }));
         }}
         placeholder={placeholder}
-        required={!isNode || !values.share_uri || key === "name"}
+        required={!values.share_uri || key === "name"}
         disabled={
           pending ||
-          (isNode &&
+          (
             Boolean(values.share_uri) &&
             (key === "address" || key === "port"))
         }
@@ -137,13 +128,11 @@ export function ConfigForm({
       >
         <DialogHeader>
           <DialogTitle>
-            {isBulkNetwork ? "批量添加" : item ? "编辑" : "新增"}
-            {label}
+            {item ? "编辑" : "新增"}
+            节点
           </DialogTitle>
           <DialogDescription>
-            {isNode
-              ? "填写节点基础信息和用于连通性测试的分享链接。"
-              : "维护独立 IP 地址池，可用于代理节点和 CF 网站检测。"}
+            填写节点基础信息和用于连通性测试的分享链接。
           </DialogDescription>
         </DialogHeader>
         <form
@@ -152,69 +141,13 @@ export function ConfigForm({
             event.preventDefault();
             setError("");
             setFields({});
-            const cidrs = isBulkNetwork
-              ? values.cidr
-                  .split(/\r?\n/)
-                  .map((cidr) => cidr.trim())
-                  .filter(Boolean)
-              : [];
-            if (isBulkNetwork && !cidrs.length) {
-              setFields({ cidr: "请至少输入一个网段" });
-              return;
-            }
-            const data = isNode
-              ? {
-                  share_uri: values.share_uri,
-                  name: values.name,
-                  address: values.address,
-                  port: Number(values.port),
-                  enabled: values.enabled,
-                  description: values.description,
-                }
-              : {
-                  name: values.name,
-                  cidr: values.cidr,
-                  asn: values.asn,
-                  provider: values.provider,
-                  enabled: values.enabled,
-                  description: values.description,
-                };
+            const data = { ...values, port: Number(values.port) };
             startTransition(async () => {
               try {
-                if (isBulkNetwork) {
-                  const result = await saveNetworks(
-                    cidrs,
-                    values.enabled,
-                    values.description,
-                  );
-                  if (!result.ok) {
-                    setError(result.error);
-                    return;
-                  }
-                  toast.success(
-                    `批量添加完成：新增 ${result.created} 条，跳过重复 ${result.skipped} 条`,
-                  );
-                  if (result.failures.length)
-                    toast.error(
-                      `${result.failures.length} 条添加失败：${result.failures.slice(0, 3).join("；")}`,
-                    );
-                  if (onSaved) onSaved();
-                  onClose();
-                  return;
-                }
-                const result = await (isNode ? saveNode : saveNetwork)(
-                  item?.id || null,
-                  data,
-                );
+                const result = await saveNode(item?.id || null, data);
                 if (result.ok) {
                   if (result.warning) toast.warning(result.warning);
-                  else {
-                    toast.success(`${label}已${item ? "更新" : "创建"}`, {
-                      description: !isNode && data.enabled
-                        ? "新增、修改 CIDR 或重新启用网段后会自动增量检测；已有任务时排队处理。"
-                        : undefined,
-                    });
-                  }
+                  else toast.success(`节点已${item ? "更新" : "创建"}`);
                   if (onSaved) onSaved();
                   onClose();
                 } else {
@@ -227,127 +160,35 @@ export function ConfigForm({
             });
           }}
         >
-          {(!isBulkNetwork || isNode) &&
-            field(
-              "name",
-              `${label}名称`,
-              isNode ? "例如：上海主节点" : "例如：办公网络",
+          {field("name", "节点名称", "例如：上海主节点")}
+          <div className="space-y-2">
+            <Label htmlFor="share_uri">VLESS / Trojan 链接（选填）</Label>
+            <Textarea
+              id="share_uri"
+              value={values.share_uri}
+              disabled={pending}
+              maxLength={8192}
+              onChange={(event) => set("share_uri", event.target.value)}
+              className="break-all font-mono text-xs"
+            />
+            <p className="text-xs text-muted-foreground">
+              保存时从链接提取地址和端口。仅启用的 VLESS 或 Trojan gRPC 节点可用于连通性测试。
+            </p>
+            {fields.share_uri && (
+              <p role="alert" className="text-xs text-destructive">
+                {fields.share_uri}
+              </p>
             )}
-          {isNode && (
-            <div className="space-y-2">
-              <Label htmlFor="share_uri">VLESS / Trojan 链接（选填）</Label>
-              <Textarea
-                id="share_uri"
-                value={values.share_uri}
-                disabled={pending}
-                maxLength={8192}
-                onChange={(event) => set("share_uri", event.target.value)}
-                className="break-all font-mono text-xs"
-              />
-              <p className="text-xs text-muted-foreground">
-                用于批量连通性测试；保存时自动从链接提取地址和端口。
-              </p>
-              {fields.share_uri && (
-                <p role="alert" className="text-xs text-destructive">
-                  {fields.share_uri}
-                </p>
-              )}
-            </div>
-          )}
-          {isNode ? (
-            <div className="grid grid-cols-[1fr_110px] items-start gap-4">
-              {field(
-                "address",
-                "节点地址",
-                "192.168.1.10",
-                "支持 IPv4 或域名",
-              )}
-              {field("port", "端口", "8080")}
-            </div>
-          ) : (
-            <>
-              {isBulkNetwork ? (
-                <div className="space-y-2">
-                  <Label htmlFor="cidr">
-                    CIDR 网段（每行一个）
-                    <span className="text-destructive">*</span>
-                  </Label>
-                  <Textarea
-                    id="cidr"
-                    value={values.cidr}
-                    onChange={(event) => set("cidr", event.target.value)}
-                    disabled={pending}
-                    maxLength={65536}
-                    rows={8}
-                    placeholder={
-                      "45.66.129.0/24\n45.66.130.0/24\n45.66.131.0/24"
-                    }
-                    aria-invalid={Boolean(fields.cidr)}
-                    aria-describedby={fields.cidr ? "cidr-error" : "cidr-help"}
-                    className="font-mono text-xs"
-                  />
-                  <p id="cidr-help" className="text-xs text-muted-foreground">
-                    每行一个 IPv4 网段；名称自动使用 CIDR，已存在或重复的网段会跳过。每批最多 256 条。
-                  </p>
-                  {fields.cidr && (
-                    <p id="cidr-error" className="text-xs text-destructive">
-                      {fields.cidr}
-                    </p>
-                  )}
-                </div>
-              ) : (
-                field(
-                  "cidr",
-                  "CIDR 网段",
-                  "192.168.1.0/24",
-                  "仅支持 IPv4，请填写网络地址，主机位需为 0。",
-                )
-              )}
-              <p className="text-xs text-muted-foreground">
-                新增、修改 CIDR 或重新启用网段后，会使用已配置的节点和 CF 域名自动检测未测 IP。已有任务时排队处理，无需手动开始。
-              </p>
-              {!isBulkNetwork && (
-                <>
-                  <p className="text-xs text-muted-foreground">
-                    根据网段自动查询 ASN 和所属机构；修改 CIDR 后会重新查询，
-                    缺失数据由后台自动补全。以下信息可按需手动修正。
-                  </p>
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    {(
-                      [
-                        ["asn", "ASN", "留空自动获取"],
-                        ["provider", "服务商", "留空自动获取"],
-                      ] as const
-                    ).map(([key, title, placeholder]) => (
-                      <div key={key} className="space-y-2">
-                        <Label htmlFor={key}>{title}</Label>
-                        <Input
-                          id={key}
-                          value={values[key]}
-                          placeholder={placeholder}
-                          maxLength={key === "asn" ? 255 : 100}
-                          disabled={pending}
-                          onChange={(e) => set(key, e.target.value)}
-                          aria-invalid={Boolean(fields[key])}
-                          aria-describedby={
-                            fields[key] ? `${key}-error` : undefined
-                          }
-                        />
-                        {fields[key] && (
-                          <p
-                            id={`${key}-error`}
-                            className="text-xs text-destructive"
-                          >
-                            {fields[key]}
-                          </p>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </>
-              )}
-            </>
-          )}
+          </div>
+          <div className="grid grid-cols-[1fr_110px] items-start gap-4">
+            {field(
+              "address",
+              "节点地址",
+              "192.168.1.10",
+              "支持 IPv4 或域名",
+            )}
+            {field("port", "端口", "8080")}
+          </div>
           <div className="space-y-2">
             <Label htmlFor="description">
               备注
@@ -373,7 +214,7 @@ export function ConfigForm({
           </div>
           <div className="flex items-center justify-between rounded-lg border bg-slate-50 p-4">
             <div>
-              <Label htmlFor="enabled">启用{label}</Label>
+              <Label htmlFor="enabled">启用节点</Label>
               <p className="mt-1.5 text-[11px] text-muted-foreground">
                 {values.enabled
                   ? "配置将标记为已启用"
@@ -412,7 +253,7 @@ export function ConfigForm({
                   正在保存…
                 </>
               ) : (
-                isBulkNetwork ? "批量添加" : "保存配置"
+                "保存配置"
               )}
             </Button>
           </DialogFooter>

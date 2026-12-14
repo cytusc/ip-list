@@ -4,7 +4,7 @@ import { useState, useTransition } from "react";
 import { Loader2, Play, Plus } from "lucide-react";
 import { toast } from "sonner";
 import { startScan } from "@/app/actions";
-import { nodeProtocol, protocolLabels, connectivityLabel } from "@/lib/protocol";
+import { canProbe, nodeProtocol, protocolLabels, connectivityLabel } from "@/lib/protocol";
 import { networkAddressCount as size } from "@/lib/network";
 import { NetworkSelector } from "@/components/network-selector";
 import { useListOptions } from "@/components/use-list-options";
@@ -31,14 +31,10 @@ import type { ActiveScan, Node, Network, ScanInput } from "@/lib/types";
 
 /** 检测配置收在弹窗里，列表只负责展示历史记录。 */
 export function NewProbeDialog({
-  nodes,
-  networks,
   defaults,
   active,
   onStarted,
 }: {
-  nodes: Node[];
-  networks: Network[];
   defaults?: ScanInput | null;
   active: ActiveScan | null;
   onStarted?: () => void;
@@ -68,8 +64,6 @@ export function NewProbeDialog({
           </p>
         )}
         <ProbeForm
-          nodes={nodes}
-          networks={networks}
           defaults={defaults}
           activeProtocol={active?.protocol}
           onStarted={onStarted}
@@ -86,8 +80,6 @@ function ProbeForm({
   onStarted,
   onDone,
 }: {
-  nodes: Node[];
-  networks: Network[];
   defaults?: ScanInput | null;
   activeProtocol?: string;
   onStarted?: () => void;
@@ -104,7 +96,7 @@ function ProbeForm({
   const [networkIDs, setNetworkIDs] = useState<string[]>(() =>
     defaults?.cidrs ?? [],
   );
-  const availableNodes=[...new Map([...nodeOptions.data.items,...nodes.filter(node=>node.id===nodeID)].map(node=>[node.id,node])).values()].filter(node=>node.enabled && ["vless/grpc","trojan/grpc"].includes(nodeProtocol(node.share_uri)));
+  const availableNodes=[...new Map([...nodeOptions.data.items,...nodes.filter(node=>node.id===nodeID)].map(node=>[node.id,node])).values()].filter(canProbe);
   const [url, setURL] = useState(
     () => defaults?.url || "https://www.gstatic.com/generate_204",
   );

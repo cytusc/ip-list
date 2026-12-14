@@ -7,5 +7,5 @@ import { ConfigManager } from "@/components/config-manager";
 const initial = emptyPage<Node>();
 
 export default function NodesPage() {
-  return <ConfigManager kind="nodes" initial={initial} />;
+  return <ConfigManager initial={initial} />;
 }

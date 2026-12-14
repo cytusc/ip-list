@@ -124,7 +124,7 @@ export function ASNManager({ initial }: { initial: PageResult<ASNRecord> }) {
           <h1 className="text-[26px] font-semibold tracking-tight">ASN 管理</h1>
           <p className="mt-2 max-w-2xl text-sm text-muted-foreground">
             添加 ASN 后自动拉取 RIPEstat 的 ASN 概况与宣告前缀，仅保留 IPv4，并按 IP
-            归属地区拆分网段；点击“配置”可选择该 ASN 纳入后台自动化测试的地区。
+            归属地区拆分网段。勾选地区后，<Link href="/probes" className="text-primary underline">连通性测试</Link>和 <Link href="/cf" className="text-primary underline">CF 优选</Link>才能选择对应网段。
           </p>
         </div>
         <Button onClick={() => setEditor({ item: null })} className="h-10">
@@ -177,7 +177,7 @@ export function ASNManager({ initial }: { initial: PageResult<ASNRecord> }) {
             </Badge>
           </div>
           <p className="text-xs text-muted-foreground">
-            详情按地区拆分网段；配置只保存后台自动化测试要使用的地区
+            详情列出全部地区，配置决定扫描范围
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
@@ -288,7 +288,7 @@ export function ASNManager({ initial }: { initial: PageResult<ASNRecord> }) {
                       aria-label={`配置 AS${item.asn_number} 地区`}
                       title={
                         item.prefix_count
-                          ? "配置后台自动化测试使用的地区"
+                          ? "配置扫描地区"
                           : "暂无可配置的地区前缀，请先同步"
                       }
                       disabled={!item.prefix_count}

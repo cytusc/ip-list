@@ -4,7 +4,7 @@ import "./globals.css";
 
 export const metadata: Metadata = {
   title: { default: "IP Guard · IP 过滤管理", template: "%s · IP Guard" },
-  description: "节点与网段配置管理平台",
+  description: "IP 连通性检测、线路优选与域名解析",
 };
 
 export default function RootLayout({

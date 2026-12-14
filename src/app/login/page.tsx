@@ -26,17 +26,17 @@ export default function LoginPage() {
         <div className="relative z-10 max-w-lg py-16">
           <div className="mb-6 inline-flex items-center gap-2 rounded-full border border-white/15 px-3 py-1.5 text-xs text-blue-200">
             <span className="size-1.5 rounded-full bg-blue-400" />
-            IP 访问配置管理
+            IP 检测与线路优选
           </div>
           <h1 className="text-4xl leading-snug font-semibold tracking-tight xl:text-5xl">
-            清晰管理节点，
+            检测可用 IP，
             <br />
-            从容配置访问边界。
+            按运营商优选线路。
           </h1>
           <p className="mt-6 max-w-sm text-base leading-8 text-slate-400">
-            让分散的节点与网段配置井然有序。
+            按 ASN 地区扫描，跟踪入口延迟与下载速度。
             <br />
-            一个控制台，专注每一条访问规则。
+            查看网站 HTTPS 检测结果和 DNS 发布记录。
           </p>
           <div className="mt-12 flex gap-8 text-sm text-slate-300">
             <span className="flex items-center gap-2">
@@ -45,7 +45,7 @@ export default function LoginPage() {
             </span>
             <span className="flex items-center gap-2">
               <Network className="size-4 text-blue-400" />
-              网段配置
+              线路优选
             </span>
           </div>
         </div>
@@ -68,7 +68,7 @@ export default function LoginPage() {
           </span>
           <h2 className="text-2xl font-semibold tracking-tight">欢迎回来</h2>
           <p className="mt-3 mb-8 text-sm text-muted-foreground">
-            登录控制台，管理你的节点与网段配置。
+            登录后查看线路质量和域名解析状态。
           </p>
           <LoginForm />
           <p className="mt-8 text-center text-xs leading-6 text-muted-foreground">

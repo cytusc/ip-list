@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+
 import { NodeLinksDialog } from "@/components/node-links-dialog";
 import { countryName, IPLocationCell } from "@/components/ip-location";
 import { useEffect, useRef, useState } from "react";
@@ -51,11 +52,13 @@ const dnsStatusLabel = (status: string) => ({
 
 export function AvailableIPList({
   initialItems,
+  initialSearch,
 }: {
   initialItems: PageResult<AvailableIP>;
+  initialSearch: string;
 }) {
   const [linkIP, setLinkIP] = useState<string | null>(null);
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(initialSearch);
   const [nodeDNS, setNodeDNS] = useState("all");
   const [urlDNS, setURLDNS] = useState("all");
   const [region, setRegion] = useState("all");
@@ -223,18 +226,6 @@ export function AvailableIPList({
           onClose={() => setLinkIP(null)}
         />
       )}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight">可用 IP</h1>
-          <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-            仅显示当前节点检测有效的 IP；启用 DNS 优选时，还须通过探针和地区延迟筛选，并已成功同步到地区域名。页面每 10 秒自动刷新。
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <Button asChild variant="outline"><Link href="/certificate-issues">证书异常 IP</Link></Button>
-          <Button asChild variant="outline"><Link href="/probes">前往连通性测试</Link></Button>
-        </div>
-      </div>
       {error && (
         <div
           role="alert"
@@ -244,7 +235,10 @@ export function AvailableIPList({
         </div>
       )}
       <div className="space-y-3 rounded-xl border bg-white p-4">
-        <h2 className="font-semibold">双探针 Ping 分级</h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-semibold">双探针 Ping 分级</h2>
+          <span className="text-xs text-muted-foreground">当前筛选 · 每 10 秒刷新</span>
+        </div>
         <div className="flex flex-wrap gap-3">
           {(data.tierProbes || []).map(probe => (
             <span key={probe.role} className="text-sm">
@@ -254,9 +248,17 @@ export function AvailableIPList({
             </span>
           ))}
         </div>
-        <p className="text-sm text-muted-foreground">
-          {data.tierCounts ? `当前筛选：T1 ${data.tierCounts.t1} · T2 ${data.tierCounts.t2} · 双端无响应 ${data.tierCounts.unreachable} · 超标 ${data.tierCounts.slow} · 未知 ${data.tierCounts.unknown}` : "暂未获取双探针分级。"}
-        </p>
+        {data.tierCounts ? (
+          <dl className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+            {([["t1", "T1"], ["t2", "T2"], ["unreachable", "双端无响应"], ["slow", "超标"], ["unknown", "未知"]] as const).map(([key, label]) => (
+              <div key={key} className="rounded-lg bg-slate-50 px-3 py-2">
+                <dt className="text-xs text-muted-foreground">{label}</dt>
+                <dd className="mt-1 text-xl font-semibold tabular-nums">{data.tierCounts?.[key]}</dd>
+              </div>
+            ))}
+          </dl>
+        ) : <p className="text-sm text-muted-foreground">暂未获取双探针分级。</p>}
+        <p className="text-sm">可用池包含未同步 DNS 的入口。T1 / T2 用于 DNS 分级，运营商优选按协议单独计算。</p>
         <p className="text-xs text-muted-foreground">联通和电信的近期延迟均达标时进入 T1。入选后即使探针离线或缺测也保留 T1，直到两条线路都明确失败。其余 IP 仅在延迟达标的运营商线路进入 T2。</p>
       </div>
       <div className="overflow-hidden rounded-xl border bg-white">
@@ -361,7 +363,7 @@ export function AvailableIPList({
                   探针延迟{sort === "probe_delay" ? <SortIcon /> : <ArrowUpDown />}
                 </Button>
               </TableHead>
-              <TableHead title="最近 16 分钟所有探针的成功采样，按延迟升序保留前 95%（向上取整）后计算平均值">P95 平均延迟</TableHead>
+              <TableHead title="最近 16 分钟所有探针的成功采样，按延迟升序保留前 95%（向上取整）后计算平均值">前 95% 样本均值</TableHead>
               <TableHead className="pr-5" aria-sort={sort === "checked_at" ? (direction === "asc" ? "ascending" : "descending") : "none"}>
                 <Button variant="ghost" size="sm" onClick={() => toggleSort("checked_at")}>
                   最近测通{sort === "checked_at" ? <SortIcon /> : <ArrowUpDown />}
@@ -396,6 +398,8 @@ export function AvailableIPList({
                     >
                       {item.ip}
                     </button>
+                    <Link prefetch={false} className="block w-fit text-xs text-primary hover:underline"
+                      href={`/quality?ip=${encodeURIComponent(item.ip)}`}>查询质量档案</Link>
                   </TableCell>
                   <TableCell className="max-w-44 whitespace-normal align-top text-xs">
                     <IPLocationCell ip={item.ip} location={locations[item.ip]} onChange={location => {
@@ -488,7 +492,7 @@ export function AvailableIPList({
                   <p className="mt-2 text-sm text-muted-foreground">
                     {data.allTotal
                       ? "调整搜索词、地区、服务商或 DNS 筛选后重试。"
-                      : "完成节点检测后，等待 DNS 优选同步；启用 DNS 优选时，仅显示已成功同步且当前检测仍有效的 IP。"}
+                      : "暂时没有可见入口，请检查节点连通性和探针检测结果。"}
                   </p>
                   {filtersActive && <Button variant="outline" size="sm" className="mt-3" onClick={clearFilters}>清除筛选</Button>}
                 </TableCell>

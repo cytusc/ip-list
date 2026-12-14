@@ -48,7 +48,10 @@ const blank: Config = {
 
 export function LatencyProbeManager({ initial, tlsPin }: { initial: PageResult<LatencyProbe>; tlsPin: string }) {
   const { setSize,data,setData,setPage,refresh,loading,error:statusError}=usePagedList("latency-probes",initial,{},10000);
-  const items=data.items;
+  const items = data.items;
+  const enabled = items.filter(item => item.enabled);
+  const online = enabled.filter(item => item.online);
+  const regions = new Set(online.map(item => item.region?.trim()).filter(Boolean));
   function setItems(update:(items:LatencyProbe[])=>LatencyProbe[]) {setData(current=>({...current,items:update(current.items)}));refresh();}
   const [draft, setDraft] = useState(blank);
   const [deploy, setDeploy] = useState<LatencyProbe | null>(null);
@@ -276,15 +279,22 @@ export function LatencyProbeManager({ initial, tlsPin }: { initial: PageResult<L
           <h2 className="font-semibold">已配置的探针</h2>
           <span className="text-xs text-muted-foreground">{data.total} 个</span>
         </div>
+        {!!items.length && <div className="flex flex-wrap gap-x-5 gap-y-2 rounded-lg border bg-white p-4 text-sm tabular-nums">
+          <span>本页探针</span><span className="text-emerald-700">在线 {online.length}</span>
+          <span>离线 {enabled.length - online.length}</span><span>已停用 {items.length - enabled.length}</span>
+          <span>在线地区 {regions.size}</span>
+          <Link href="/dns" className="text-primary hover:underline">查看 DNS 网站检测结果</Link>
+        </div>}
         <p className="text-xs text-muted-foreground">在线状态每 10 秒刷新；IP 检测超时不代表探针离线。网站优选需升级探针并填写实际地区，至少两个地区持续通过真实 HTTPS 验证；Ping 仅作辅助。</p>
         {statusError && <p role="alert" className="text-sm text-amber-700">{statusError}</p>}
         {items.length ? <div className="overflow-x-auto rounded-xl border bg-white"><table className="w-full whitespace-nowrap text-sm">
-          <thead className="bg-slate-50 text-left text-muted-foreground"><tr>{["名称", "状态", "检测方式", "检测间隔", "出口网卡", "最后连接", "操作"].map((title) => <th key={title} className="px-4 py-3 font-medium">{title}</th>)}</tr></thead>
+          <thead className="bg-slate-50 text-left text-muted-foreground"><tr>{["名称", "状态", "检测方式", "检测间隔", "样本窗口", "出口网卡", "最后连接", "操作"].map((title) => <th key={title} className="px-4 py-3 font-medium">{title}</th>)}</tr></thead>
           <tbody>{items.map((item) => <tr key={item.id} className="border-t">
             <td className="px-4 py-3 font-medium">{item.name}<span className="ml-2 text-xs text-muted-foreground">{item.region || "地区未配置"}</span></td>
-            <td className="px-4 py-3"><Badge variant={item.online ? "default" : "secondary"}>{!item.enabled ? "已停用" : item.online ? "在线" : "离线"}</Badge></td>
+            <td className="px-4 py-3"><Badge variant={item.enabled && item.online ? "default" : "secondary"}>{!item.enabled ? "已停用" : item.online ? "在线" : "离线"}</Badge></td>
             <td className="px-4 py-3">{item.mode === "tcp" ? `TCP :${item.tcp_port}` : "ICMP Ping"}</td>
             <td className="px-4 py-3">{item.interval_seconds} 秒</td>
+            <td className="px-4 py-3">{item.sample_window_seconds} 秒</td>
             <td className="px-4 py-3">{item.interface_name || "自动选择物理网卡"}</td>
             <td className="px-4 py-3 text-muted-foreground">{item.last_seen ? new Date(item.last_seen).toLocaleString("zh-CN", { hour12: false }) : "尚未连接"}</td>
             <td className="px-4 py-3"><div className="flex items-center gap-2">

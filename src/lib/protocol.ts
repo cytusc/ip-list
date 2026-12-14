@@ -17,4 +17,8 @@ export function nodeProtocol(raw: string): string {
   }
 }
 
+export function canProbe(node: { enabled: boolean; share_uri: string }) {
+  return node.enabled && ["vless/grpc", "trojan/grpc"].includes(nodeProtocol(node.share_uri));
+}
+
 export const connectivityLabel = "gRPC · 所有协议共用";
