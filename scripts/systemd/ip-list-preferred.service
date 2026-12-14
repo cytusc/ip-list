@@ -7,11 +7,11 @@ Wants=network-online.target
 Type=oneshot
 DynamicUser=yes
 EnvironmentFile=/etc/ip-list-preferred.env
-RuntimeDirectory=ip-list-preferred-published
+RuntimeDirectory=ip-list-preferred
 RuntimeDirectoryMode=0700
-RuntimeDirectoryPreserve=yes
-ExecStartPre=/usr/bin/chmod 0711 /run/ip-list-preferred-published
-ExecStart=/usr/bin/python3 -I /usr/local/lib/ip-list-preferred/sync_preferred.py --apply --snapshot /run/ip-list-preferred-published/nodes.json
+ExecStart=/usr/bin/python3 -I /usr/local/lib/ip-list-preferred/sync_preferred.py --apply --snapshot /run/ip-list-preferred/nodes.json
+# Publish only the verified snapshot outside the dynamic user's private directory.
+ExecStartPost=+/bin/sh -ec 'cd /run/ip-list-preferred; test -f nodes.json && test ! -L nodes.json || exit 1; /usr/bin/install -o root -g ipguard -m 0640 nodes.json /run/ip-list-preferred-nodes.tmp; /usr/bin/mv -fT /run/ip-list-preferred-nodes.tmp /run/ip-list-preferred-nodes.json'
 TimeoutStartSec=6min
 NoNewPrivileges=yes
 ProtectSystem=strict

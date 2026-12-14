@@ -130,7 +130,7 @@ curl -fsS -H "Authorization: Bearer $PREFERRED_IP_TOKEN" "$APP_ORIGIN/api/availa
 
 与生产服务同机时可安装 `scripts/systemd/ip-list-preferred-local.conf` 到 `/etc/systemd/system/ip-list-preferred.service.d/`。此时只需在专用环境文件设置 `SUB_STORE_API`。预读取进程从 `/etc/ip-list.env` 读取优选令牌，未设置时通过本机 worker 内部认证查询。只把排名结果交给动态用户，任务结束后清除排名文件。执行 `systemctl daemon-reload`、`systemctl enable --now ip-list-preferred.timer` 启用每小时整点和半点更新。用 `journalctl -u ip-list-preferred.service -n 20` 核对结果。
 
-质量档案按协议读取五区优选订阅最近一次完整核验的入口。升级时需同时更新同机的同步脚本、service 和已安装的 local.conf 并执行 `systemctl daemon-reload`。下一次同步成功后，`--snapshot` 原子替换 `/run/ip-list-preferred-published/nodes.json`，只保存核验时间及各协议、地区、运营商的 IP。失败时沿用上次核验结果。主机重启后首次成功同步前显示未知。该记录反映订阅配置，不代表客户端实时流量。
+质量档案按协议读取五区优选订阅最近一次完整核验的入口。升级时需同时更新同机的同步脚本、service 和已安装的 local.conf 并执行 `systemctl daemon-reload`。下一次同步成功后，服务将核验时间及各协议、地区、运营商的 IP 原子发布到 `/run/ip-list-preferred-nodes.json`（root:ipguard，0640）。失败时沿用上次核验结果。主机重启后首次成功同步前显示未知。该记录反映订阅配置，不代表客户端实时流量。
 
 #### 手动复核
 

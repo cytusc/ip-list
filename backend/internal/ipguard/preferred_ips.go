@@ -502,7 +502,7 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	payload := map[string]any{"protocol": cfg.protocol, "requested_country": requested, "fallback": fallback, "countries": results, "quality": quality}
 	if requested == "" && query.Get("published") == "1" {
-		payload["published"] = readPublishedNodes("/run/ip-list-preferred-published/nodes.json", cfg.protocol)
+		payload["published"] = readPublishedNodes("/run/ip-list-preferred-nodes.json", cfg.protocol)
 	}
 	respond(w, 200, payload)
 }
