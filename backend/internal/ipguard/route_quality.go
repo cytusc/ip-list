@@ -84,6 +84,10 @@ func (measurements QualityMeasurements) summarize() (qualitySummary, bool) {
 	}
 	result.Ping50, result.URL50, result.Gap50 = median(pings), median(delays), median(gaps)
 	result.Ping95, result.URL95, result.Gap95 = slices.Max(pings), slices.Max(delays), slices.Max(gaps)
+	if len(measurements.Speeds) == 0 {
+		return result, len(measurements.Attempts) == 0
+	}
+	// Older probes include download samples in the same report.
 	ok := result.summarizeSpeed(measurements.Speeds)
 	return result, ok
 }
@@ -122,7 +126,6 @@ func MeasureEntryQuality(ip netip.Addr, raw, iface, target string, ping func() (
 		measurements.Failures.Probe = len(measurements.Pairs)
 		return &measurements, nil
 	}
-	paired := 0
 	for index := range measurements.Pairs {
 		delay, ok, err := ping()
 		if err != nil || (ok && !(delay > 0 && delay <= 60000)) {
@@ -145,13 +148,9 @@ func MeasureEntryQuality(ip netip.Addr, raw, iface, target string, ping func() (
 		if err == nil && urlMS > 0 && urlMS <= 60000 {
 			pair := &measurements.Pairs[index]
 			pair.Ping, pair.Delay = delay, urlMS
-			paired++
 		} else {
 			measurements.Failures.URLTest++
 		}
-	}
-	if paired >= 3 {
-		measurements.download(ip, factory)
 	}
 	return &measurements, nil
 }

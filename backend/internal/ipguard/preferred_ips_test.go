@@ -205,6 +205,9 @@ func TestPreferredWorkflow(t *testing.T) {
 	}
 	call("results", tokens[0], URLTestReport{legacy.Batch, []URLTestSample{{"192.0.2.1", 20, 50, nil}}}, 200)
 	exec(`INSERT INTO available_ip_snapshot(ip,country) VALUES ('192.0.2.2','HK'),('192.0.2.3','HK'),('192.0.2.4','HK'),('192.0.2.5','HK')`)
+	if err := json.Unmarshal([]byte(call("claim?quality=entry&speed=only", tokens[0], nil, 200)), &reused); err != nil || len(reused.Targets) != 0 {
+		t.Fatal(err, reused)
+	}
 	var entryTask URLTestTask
 	if err := json.Unmarshal([]byte(call("claim?quality=entry", tokens[0], nil, 200)), &entryTask); err != nil || len(entryTask.Targets) != 4 {
 		t.Fatal(err, entryTask)
@@ -265,7 +268,7 @@ func TestPreferredWorkflow(t *testing.T) {
 		}
 		sample := URLTestSample{IP: "192.0.2.1", Quality: &QualityMeasurements{Pairs: make([]QualityPair, 5), Failures: &QualityFailures{NoReply: 3, URLTest: 2}}}
 		if valid {
-			sample.Quality = measurements
+			sample.Quality = &QualityMeasurements{Pairs: measurements.Pairs}
 		}
 		call("results?quality=entry", tokens[0], URLTestReport{entryTask.Batch, []URLTestSample{sample}}, 200)
 		if !valid {
@@ -282,8 +285,7 @@ func TestPreferredWorkflow(t *testing.T) {
 	if err := app.db.QueryRow(ctx, `SELECT recheck_requested OR measured_at<now()-interval '1 day' FROM route_quality`).Scan(&pending); err != nil || pending {
 		t.Fatal(err, pending)
 	}
-	exec(`UPDATE route_quality SET downloads=0,speed_mib_s=NULL;
- UPDATE urltest_results SET last_quality_attempt=last_quality_attempt-'attempts' WHERE ip='192.0.2.1'`)
+	exec(`UPDATE route_quality SET downloads=0,speed_mib_s=NULL`)
 	var before, after string
 	snapshot := func(dest *string) {
 		if err := app.db.QueryRow(ctx, `SELECT (to_jsonb(q)-'downloads'-'speed_mib_s')::text FROM route_quality q`).Scan(dest); err != nil {
@@ -300,15 +302,15 @@ func TestPreferredWorkflow(t *testing.T) {
 	}
 	speedClaim("", 0)
 	for _, success := range []bool{false, true} {
-		task := speedClaim("&speed=1", 1)
+		task := speedClaim("&speed=only", 1)
 		speedClaim("&speed=1", 0)
 		m := &QualityMeasurements{SpeedOnly: true, Speeds: []float64{0, 0, 0}, Attempts: []downloadAttempt{{Source: "cloudflare", Status: 429, Reason: "http"}}}
 		if success {
 			m.Speeds = []float64{9, 3, 6}
 		}
 		report := URLTestReport{task.Batch, []URLTestSample{{IP: "192.0.2.1", Quality: m}}}
-		call("results?quality=entry&speed=1", tokens[0], report, 200)
-		call("results?quality=entry&speed=1", tokens[0], report, 409)
+		call("results?quality=entry&speed=only", tokens[0], report, 200)
+		call("results?quality=entry&speed=only", tokens[0], report, 409)
 		speedClaim("&speed=1", 0)
 		if !success {
 			exec(`UPDATE urltest_results SET last_quality_attempt=last_quality_attempt-'speed_only'-'attempts' WHERE ip='192.0.2.1'`)
@@ -326,6 +328,53 @@ func TestPreferredWorkflow(t *testing.T) {
 		t.Fatal(got)
 	}
 	claim(tokens[0], 2)
+	t.Setenv("URLTEST_QUALITY_ENTRY", "")
+	exec(`INSERT INTO available_ip_snapshot(ip,country)
+ SELECT ('192.0.2.'||i)::inet,'HK' FROM generate_series(10,15) i;
+ INSERT INTO available_ip_snapshot(ip,country) VALUES ('10.0.0.1','HK');
+ INSERT INTO ip_blacklist(ip) VALUES ('192.0.2.15');
+ INSERT INTO urltest_results(probe_id,ip,country,node_hash,assigned_at,measured_at,ping_ms,urltest_ms)
+ SELECT probe_id,'192.0.2.14',country,node_hash,now(),now(),20,30 FROM urltest_results WHERE ip='192.0.2.1' LIMIT 1`)
+	poolClaim := func(query string, count int) URLTestTask {
+		t.Helper()
+		var task URLTestTask
+		if err := json.Unmarshal([]byte(call("claim?quality=pool"+query, tokens[0], nil, 200)), &task); err != nil || len(task.Targets) != count {
+			t.Fatal(err, task)
+		}
+		for _, target := range task.Targets {
+			if !target.Quality || target.SpeedOnly != (query != "") || target.IP == "10.0.0.1" || target.IP == "192.0.2.15" {
+				t.Fatal(target)
+			}
+		}
+		return task
+	}
+	poolClaim("&speed=only", 0)
+	first := poolClaim("", 4)
+	report = URLTestReport{Batch: first.Batch}
+	for _, target := range first.Targets {
+		report.Samples = append(report.Samples, URLTestSample{IP: target.IP, Quality: &QualityMeasurements{Pairs: measurements.Pairs}})
+	}
+	call("results?quality=pool", tokens[0], report, 200)
+	if got := call("?country=HK", "", nil, 200); strings.Count(got, `"downloads":0`) != 4 {
+		t.Fatal(got)
+	}
+	download := poolClaim("&speed=only", 1)
+	poolClaim("&speed=only", 0)
+	second := poolClaim("", 1)
+	missed := URLTestSample{IP: "192.0.2.14", Quality: &QualityMeasurements{Pairs: make([]QualityPair, 5)}}
+	call("results?quality=pool", tokens[0], URLTestReport{second.Batch, []URLTestSample{missed}}, 200)
+	if got := call("?country=HK", "", nil, 200); !strings.Contains(got, `"telecom":["192.0.2.14"]`) {
+		t.Fatal("failed profiling lost ordinary result", got)
+	}
+	poolClaim("", 0)
+	failure := URLTestSample{IP: download.Targets[0].IP, Quality: &QualityMeasurements{SpeedOnly: true, Speeds: []float64{0, 0, 0}}}
+	call("results?quality=pool&speed=only", tokens[0], URLTestReport{download.Batch, []URLTestSample{failure}}, 200)
+	if next := poolClaim("&speed=only", 1); next.Targets[0].IP == failure.IP {
+		t.Fatal("repeated failed download")
+	}
+	if got := call("?country=HK", "", nil, 200); strings.Count(got, `"downloads":0`) != 4 {
+		t.Fatal(got)
+	}
 	t.Setenv("URLTEST_NODES", "")
 	claim(tokens[0], 0)
 	call("?", "", nil, 503)

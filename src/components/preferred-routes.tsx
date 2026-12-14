@@ -123,7 +123,7 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
             <Input className="max-w-xs" value={search} onChange={e => setSearch(e.target.value)}
               aria-label="搜索档案 IP" placeholder="搜索档案 IP" />
           </div>
-          <p className="text-sm text-muted-foreground">按入口 IP 和运营商分别建档。延迟与下载取自建档测量，在线状态取自近期 Ping。点击 IP 可在可用池搜索。</p>
+          <p className="text-sm text-muted-foreground">按入口 IP 和运营商分别建档。五轮中至少三轮配对成功即建档，下载测速随后独立进行。在线状态取自近期 Ping。点击 IP 可在可用池搜索。</p>
           {!filtered.length && <p>{records.length ? "没有匹配的档案" : "当前协议暂无正式档案，普通配对仍可参与优选。"}</p>}
           <div className="grid gap-4 xl:grid-cols-2">
             {filtered.map(({ ip, line, profile: q }) => (

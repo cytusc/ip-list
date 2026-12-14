@@ -150,34 +150,59 @@ func urlTestLoop(client *http.Client, base, token string) {
 	if !strings.HasPrefix(base, "https://") {
 		return
 	}
-	for {
+	poll := func(speedOnly bool) (time.Duration, bool) {
 		delay := time.Minute
+		idle := true
 		for _, protocol := range []string{"vmess", "vless"} {
-			wait, err := runURLTestBatch(client, base+"/api/probe-agent/urltest/", token, protocol, measureURLTestTask)
+			wait, err := runURLTestBatch(client, base+"/api/probe-agent/urltest/", token, protocol, speedOnly, measureURLTestTask)
 			if err != nil {
-				log.Printf("%s 优选配对测速失败: %v", protocol, err)
+				log.Printf("%s 优选任务失败 (speed_only=%t): %v", protocol, speedOnly, err)
+				idle = false
 				continue
 			}
 			delay = min(delay, wait)
+		}
+		return delay, idle && delay == time.Minute
+	}
+	idle := make(chan struct{})
+	go func() {
+		for range idle {
+			poll(true)
+		}
+	}()
+	for {
+		delay, ready := poll(false)
+		// Never queue downloads behind an active download or wait for it.
+		if ready {
+			select {
+			case idle <- struct{}{}:
+			default:
+			}
 		}
 		time.Sleep(delay)
 	}
 }
 
-func runURLTestBatch(client *http.Client, endpoint, token, protocol string, measure func(ipguard.URLTestTask) ([]ipguard.URLTestSample, error)) (time.Duration, error) {
+func runURLTestBatch(client *http.Client, endpoint, token, protocol string, speedOnly bool, measure func(ipguard.URLTestTask) ([]ipguard.URLTestSample, error)) (time.Duration, error) {
 	var task ipguard.URLTestTask
 	deadline := time.Now().Add(3 * time.Minute)
-	query := "?protocol=" + protocol + "&quality=entry&speed=1"
+	query := "?protocol=" + protocol + "&quality=pool"
+	if speedOnly {
+		query += "&speed=only"
+	}
 	if err := requestJSON(client, http.MethodPost, endpoint+"claim"+query, token, nil, &task); err != nil {
 		return 0, err
 	}
 	if len(task.Targets) == 0 {
 		return time.Minute, nil
 	}
-	if len(task.Targets) > 16 || task.Batch == "" {
+	if len(task.Targets) > 4 || task.Batch == "" {
 		return 0, fmt.Errorf("无效的优选任务")
 	}
 	for _, target := range task.Targets {
+		if !target.Quality || target.SpeedOnly != speedOnly || (speedOnly && len(task.Targets) != 1) {
+			return 0, fmt.Errorf("优选任务类型不匹配")
+		}
 		if !strings.HasPrefix(target.Node, protocol+"://") {
 			return 0, fmt.Errorf("优选任务协议不匹配")
 		}

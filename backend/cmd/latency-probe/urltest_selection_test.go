@@ -17,7 +17,7 @@ func TestURLTestBatch(t *testing.T) {
 	sample := ipguard.URLTestSample{IP: "192.0.2.1", Ping: 43, Delay: 63}
 	reported := make(chan bool, 1)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer test" || r.URL.Query().Get("protocol") != "vmess" {
+		if r.Method != "POST" || r.Header.Get("Authorization") != "Bearer test" || r.URL.Query().Get("protocol") != "vmess" || r.URL.Query().Get("quality") != "pool" || r.URL.Query().Has("speed") {
 			w.WriteHeader(401)
 			return
 		}
@@ -25,7 +25,7 @@ func TestURLTestBatch(t *testing.T) {
 		case "/claim":
 			if len(reported) == 0 {
 				json.NewEncoder(w).Encode(ipguard.URLTestTask{Batch: "batch", Interface: "eth0",
-					Targets: []ipguard.URLTestTarget{{IP: sample.IP, Node: "vmess://template"}}})
+					Targets: []ipguard.URLTestTarget{{IP: sample.IP, Node: "vmess://template", Quality: true}}})
 			} else {
 				json.NewEncoder(w).Encode(ipguard.URLTestTask{})
 			}
@@ -49,10 +49,35 @@ func TestURLTestBatch(t *testing.T) {
 		return []ipguard.URLTestSample{sample}, nil
 	}
 	for _, want := range []time.Duration{5 * time.Second, time.Minute} {
-		delay, err := runURLTestBatch(server.Client(), server.URL+"/", "test", "vmess", measure)
+		delay, err := runURLTestBatch(server.Client(), server.URL+"/", "test", "vmess", false, measure)
 		if err != nil || delay != want || len(reported) != 1 {
 			t.Fatalf("delay=%v err=%v reported=%d", delay, err, len(reported))
 		}
+	}
+}
+
+func TestURLTestSpeedOnly(t *testing.T) {
+	reported := make(chan bool, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("quality") != "pool" || r.URL.Query().Get("speed") != "only" {
+			t.Error(r.URL)
+		}
+		if r.URL.Path == "/claim" {
+			json.NewEncoder(w).Encode(ipguard.URLTestTask{Batch: "speed", Targets: []ipguard.URLTestTarget{
+				{IP: "192.0.2.1", Node: "vless://template", Quality: true, SpeedOnly: true},
+			}})
+			return
+		}
+		var report ipguard.URLTestReport
+		reported <- r.URL.Path == "/results" && json.NewDecoder(r.Body).Decode(&report) == nil &&
+			report.Batch == "speed" && len(report.Samples) == 1 && report.Samples[0].Quality.SpeedOnly
+	}))
+	defer server.Close()
+	_, err := runURLTestBatch(server.Client(), server.URL+"/", "test", "vless", true, func(task ipguard.URLTestTask) ([]ipguard.URLTestSample, error) {
+		return []ipguard.URLTestSample{{IP: task.Targets[0].IP, Quality: &ipguard.QualityMeasurements{SpeedOnly: true, Speeds: []float64{0, 0, 0}}}}, nil
+	})
+	if err != nil || len(reported) != 1 || !<-reported {
+		t.Fatal("missing speed report", err)
 	}
 }
 
@@ -68,7 +93,7 @@ func TestURLTestReportRetry(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/claim" {
 					claims++
-					json.NewEncoder(w).Encode(ipguard.URLTestTask{Batch: "original", Targets: []ipguard.URLTestTarget{{IP: sample.IP, Node: "vmess://template"}}})
+					json.NewEncoder(w).Encode(ipguard.URLTestTask{Batch: "original", Targets: []ipguard.URLTestTarget{{IP: sample.IP, Node: "vmess://template", Quality: true}}})
 					return
 				}
 				var report ipguard.URLTestReport
@@ -82,7 +107,7 @@ func TestURLTestReportRetry(t *testing.T) {
 			}))
 			client := server.Client()
 			client.Timeout = time.Second
-			_, err := runURLTestBatch(client, server.URL+"/", "test", "vmess", func(ipguard.URLTestTask) ([]ipguard.URLTestSample, error) {
+			_, err := runURLTestBatch(client, server.URL+"/", "test", "vmess", false, func(ipguard.URLTestTask) ([]ipguard.URLTestSample, error) {
 				measurements++
 				return []ipguard.URLTestSample{sample}, nil
 			})
