@@ -1,5 +1,15 @@
 # 数据库性能检查（2026-10-28）
 
+## 探针索引维护（2026-12-15）
+
+- `compactProbeSamples` 按 15 分钟对齐时间桶。仅索引未对齐的 `bucket_start`，空批次检查从过滤 475,200 行降到访问 1 个缓冲页，单次耗时从 11,034.772 ms 降到 0.231 ms。这个对比只覆盖查找待合并时间桶的步骤。
+- 已在线删除 `node_ip_pool_available_idx`。当时 1,351 行全部可用，统计期内该索引零扫描。旧版本启动可能重新创建它，升级后应复查。回退可在事务外执行 `CREATE INDEX CONCURRENTLY node_ip_pool_available_idx ON node_ip_pool(ip) WHERE available`。
+- 临时表测试中，测量索引追加 `id DESC` 消除了增量排序，1,000 组结果一致，但索引增大约 19%，三轮耗时中位数从 22.18 ms 变为 29.63 ms。保留原定义。
+- 普通日常 VACUUM 使用 `SKIP_LOCKED`。05:00 的失败发生在清理事务提交后，遇到相同情况先查 PostgreSQL 日志和 `pg_stat_user_tables.last_vacuum`、`last_autovacuum`，仅补做缺失的维护。跳过的表由后续维护或 autovacuum 处理。
+- 滚动删除后的空页可复用。按相同保留窗口对比行数、索引大小和查询读页数，确认持续膨胀后再逐个执行 `REINDEX INDEX CONCURRENTLY`。避免在启动事务或每日任务中无条件重建。
+
+- 汇总表设置 `fillfactor=90`，为批次合并留出页内更新空间。临时表 5,000 行中更新相同的 1,000 行，HOT 更新从 0 增到 568，初始表从 520 KiB 增到 576 KiB。线上没有重写旧页，后续用 `n_tup_hot_upd` 和 `n_tup_upd` 的增量评估。
+
 ## 写入审计（2026-11-22）
 
 - `ip_results` 是 `node_ip_pool` 的逐节点副本，运行时没有读取方；扫描结果改为只写共享池，schema 升级时回填旧库后删除该表。

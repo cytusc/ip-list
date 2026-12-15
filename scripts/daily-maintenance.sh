@@ -22,7 +22,8 @@ DELETE FROM dns_sync_runs WHERE id NOT IN (SELECT id FROM dns_sync_runs ORDER BY
 DELETE FROM latency_probe_results WHERE checked_at < date_bin('15 minutes',now()-interval '24 hours','2000-01-01'::timestamptz);
 DELETE FROM latency_probe_rollups WHERE bucket_start < date_bin('15 minutes',now()-interval '24 hours','2000-01-01'::timestamptz);
 COMMIT;
-VACUUM (ANALYZE) node_scan_rounds, dns_sync_runs, latency_probe_results, latency_probe_rollups,
+-- A busy table can wait for autovacuum without aborting maintenance of the rest.
+VACUUM (ANALYZE, SKIP_LOCKED) node_scan_rounds, dns_sync_runs, latency_probe_results, latency_probe_rollups,
  node_ip_pool, cf_ip_pool, cf_results;
 CREATE EXTENSION IF NOT EXISTS pgstattuple;
 SQL

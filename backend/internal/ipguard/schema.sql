@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS node_ip_pool (
 
 ALTER TABLE node_ip_pool ADD COLUMN IF NOT EXISTS config_hash varchar(32) NOT NULL DEFAULT '';
 ALTER TABLE node_ip_pool ADD COLUMN IF NOT EXISTS certificate jsonb NOT NULL DEFAULT '{}'::jsonb;
-CREATE INDEX IF NOT EXISTS node_ip_pool_available_idx ON node_ip_pool(ip) WHERE available;
+-- On existing installations, retire node_ip_pool_available_idx with
+-- DROP INDEX CONCURRENTLY outside this startup transaction.
 -- B-tree equality indexes cannot accelerate subnet membership via <<= ANY.
 CREATE INDEX IF NOT EXISTS node_ip_pool_ip_range_idx ON node_ip_pool USING gist(ip inet_ops);
 -- Per-network progress counts scan this 482k-row table by protocol+IP range. The
@@ -682,7 +683,12 @@ CREATE TABLE IF NOT EXISTS latency_probe_rollups (
  UNIQUE(probe_id,ip,mode,tcp_port,bucket_start)
 );
 ALTER TABLE latency_probe_rollups DROP COLUMN IF EXISTS id;
+-- Leave room for HOT updates when a bucket is merged across batches.
+ALTER TABLE latency_probe_rollups SET (fillfactor=90);
 CREATE INDEX IF NOT EXISTS latency_probe_rollups_time_idx ON latency_probe_rollups(bucket_start);
+-- Match compactProbeSamples so an empty legacy-bucket check skips aligned rows.
+CREATE INDEX IF NOT EXISTS latency_probe_rollups_rebin_idx ON latency_probe_rollups(bucket_start)
+ WHERE bucket_start<>date_bin('15 minutes',bucket_start,'2000-01-01'::timestamptz);
 
 CREATE TABLE IF NOT EXISTS engine_jobs (
     job_id text PRIMARY KEY,
