@@ -65,6 +65,9 @@ CREATE INDEX IF NOT EXISTS node_ip_pool_ip_range_idx ON node_ip_pool USING gist(
 -- narrow partial index avoids repeated heap fetches better than the wider
 -- (protocol,ip) primary-key index.
 CREATE INDEX IF NOT EXISTS node_ip_pool_grpc_ip_idx ON node_ip_pool(ip) WHERE protocol='grpc';
+-- Keep the minute snapshot probe selective when most scan results are unavailable.
+CREATE INDEX IF NOT EXISTS node_ip_pool_snapshot_idx ON node_ip_pool(ip)
+  WHERE protocol='grpc' AND available AND family(ip)=4 AND certificate->>'status' IN ('passed','not_required');
 -- checkedScanIPsSince returns every checked address in one network. This
 -- partial covering index keeps the range scan and the active-config join
 -- index-only instead of fetching thousands of pool heap rows.
