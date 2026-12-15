@@ -1511,7 +1511,7 @@ async fn agent_targets(State(state): State<AppState>, headers: HeaderMap, reques
     };
     let settings = client
         .query_one(
-            "UPDATE latency_probes SET last_seen=now() WHERE id=$1::text::uuid RETURNING interval_seconds,timeout_ms,concurrency,interface_name,mode,tcp_port",
+            "UPDATE latency_probes SET last_seen=GREATEST(last_seen,now()) WHERE id=$1::text::uuid RETURNING interval_seconds,timeout_ms,concurrency,interface_name,mode,tcp_port",
             &[&id],
         )
         .await;
@@ -1649,7 +1649,7 @@ async fn agent_results(State(state): State<AppState>, headers: HeaderMap, body: 
          claimed AS (INSERT INTO latency_probe_batches(probe_id,batch_id) SELECT $1::text::uuid,$5::text WHERE $5<>'' ON CONFLICT DO NOTHING RETURNING 1),
          inserted AS (INSERT INTO latency_probe_results(probe_id,ip,delay_ms,success,checked_at,mode,tcp_port) SELECT $1::text::uuid,received.ip,received.delay_ms,received.success,received.checked_at::timestamptz,$3,$4 FROM received JOIN target_ips pool ON pool.ip=received.ip
          WHERE $5='' OR (received.checked_at::timestamptz>=now()-interval '24 hours' AND EXISTS(SELECT 1 FROM claimed)) RETURNING ip),
-         seen AS (UPDATE latency_probes SET last_seen=now() WHERE id=$1::text::uuid RETURNING id)
+         seen AS (UPDATE latency_probes SET last_seen=GREATEST(last_seen,now()) WHERE id=$1::text::uuid RETURNING id)
          SELECT count(*),array_agg(host(ip)) FILTER (WHERE $6::bool) FROM inserted"
     );
     let write_started = Instant::now();
@@ -1695,7 +1695,7 @@ async fn agent_heartbeat(State(state): State<AppState>, headers: HeaderMap) -> R
     };
     match client
         .execute(
-            "UPDATE latency_probes SET last_seen=now(),heartbeat_at=now() WHERE id=$1::text::uuid",
+            include_str!("../../../internal/ipguard/probe_heartbeat.sql"),
             &[&id],
         )
         .await

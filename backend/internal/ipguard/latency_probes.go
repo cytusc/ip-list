@@ -30,6 +30,9 @@ const probeTargetPoolSQL = `SELECT ip FROM shared_node_ip_pool WHERE available A
 //go:embed probe_result_members.sql
 var probeResultMembersSQL string
 
+//go:embed probe_heartbeat.sql
+var probeHeartbeatSQL string
+
 // Account for worker batches and the system-ping deadline when aging samples.
 const probeSampleWindowSQL = `(interval_seconds + CEIL((SELECT count(*) FROM (` + probeTargetPoolSQL + `) targets)::numeric / concurrency)::integer * (CEIL(timeout_ms::numeric/1000)::integer+2) + 30)`
 
@@ -374,7 +377,7 @@ func (a *app) probeAgentTargets(w http.ResponseWriter, r *http.Request) {
 	var interval, timeout, concurrency int
 	var interfaceName, mode string
 	var port int
-	err := a.db.QueryRow(r.Context(), `UPDATE latency_probes SET last_seen=now() WHERE id=$1
+	err := a.db.QueryRow(r.Context(), `UPDATE latency_probes SET last_seen=GREATEST(last_seen,now()) WHERE id=$1
 RETURNING interval_seconds,timeout_ms,concurrency,interface_name,mode,tcp_port`, id).
 		Scan(&interval, &timeout, &concurrency, &interfaceName, &mode, &port)
 	if err != nil {
@@ -530,7 +533,7 @@ JOIN target_ips pool ON pool.ip=p.ip
 WHERE $5='' OR (p.checked_at>=now()-interval '24 hours' AND EXISTS(SELECT 1 FROM claimed))
 RETURNING ip
 ), seen AS (
-UPDATE latency_probes SET last_seen=now() WHERE id=$1 RETURNING id
+UPDATE latency_probes SET last_seen=GREATEST(last_seen,now()) WHERE id=$1 RETURNING id
 )
 SELECT count(*),array_agg(host(ip)) FILTER (WHERE $6::bool) FROM inserted`, id, string(body), input.Mode, input.TCPPort, input.BatchID, trackT1).Scan(&saved, &savedIPs)
 	if err != nil {
@@ -556,7 +559,7 @@ func (a *app) probeAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusUnauthorized, "探针密钥无效或已停用", nil)
 		return
 	}
-	if _, err := a.db.Exec(r.Context(), "UPDATE latency_probes SET last_seen=now(),heartbeat_at=now() WHERE id=$1", id); err != nil {
+	if _, err := a.db.Exec(r.Context(), probeHeartbeatSQL, id); err != nil {
 		dbError(w, err)
 		return
 	}

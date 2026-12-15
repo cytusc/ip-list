@@ -164,6 +164,27 @@ func TestProbeMonitoringStatus(t *testing.T) {
 	if w.Code != 200 || !getStatus().Online {
 		t.Fatalf("fresh heartbeat must be online: %d", w.Code)
 	}
+	// Simulate an in-flight report on a second connection.
+	report, err := db.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer report.Rollback(ctx)
+	if _, err = report.Exec(ctx, "SELECT id FROM latency_probes WHERE id=$1 FOR NO KEY UPDATE", id); err != nil {
+		t.Fatal(err)
+	}
+	deadline, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	tag, err := db.Exec(deadline, probeHeartbeatSQL, id)
+	if err != nil || tag.RowsAffected() != 0 {
+		t.Fatalf("busy fresh probe should skip the write: %v %v", tag, err)
+	}
+	if err = report.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if tag, err = db.Exec(ctx, probeHeartbeatSQL, id); err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("unlocked probe should accept heartbeat: %v %v", tag, err)
+	}
 	w = httptest.NewRecorder()
 	a.availableIPs(w, httptest.NewRequest("GET", "/available-ips", nil))
 	if w.Code != 200 {
