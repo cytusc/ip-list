@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -341,9 +342,6 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 		nodes     <-chan int
 	}
 	results := make([][]result, len(candidates))
-	for index := range candidates {
-		results[index] = make([]result, len(templates))
-	}
 	jobs := make(chan job)
 	var progressMu sync.Mutex
 	passedSamples := make([]int, len(candidates))
@@ -421,6 +419,7 @@ dispatch:
 			continue
 		}
 		// At most three workers drain this IP's samples. Others can start the next IP immediately.
+		results[index] = make([]result, len(templates))
 		nodes := make(chan int, len(templates))
 		for node := range templates {
 			nodes <- node
@@ -447,20 +446,20 @@ dispatch:
 			controls[node] = controls[node] || r.passed == 2
 		}
 	}
+	allControlled := len(controls) > 0 && !slices.Contains(controls, false)
 	for i := range candidates {
 		item := &candidates[i]
 		if item.Pool == "cf" || item.State == "failed" {
 			continue
 		}
-		passed := len(templates) > 0
-		complete, observedFailure := len(templates) > 0, false
+		passed := len(results[i]) > 0
+		complete, observedFailure := passed, false
 		attempted := false
 		failed, invalid := false, false
-		item.HealthControl = len(templates) > 0
+		item.HealthControl = allControlled
 		item.Delay = 0
 		for node, r := range results[i] {
 			item.Delay = max(item.Delay, r.delay)
-			item.HealthControl = item.HealthControl && controls[node]
 			item.HealthAttempts = append(item.HealthAttempts, r.details...)
 			attempted = attempted || r.attempted > 0 || r.invalid
 			passed = passed && r.passed == 2

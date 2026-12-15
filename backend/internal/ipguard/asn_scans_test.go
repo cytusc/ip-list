@@ -3,6 +3,7 @@ package ipguard
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -272,6 +273,21 @@ func TestCIDRAddressCount(t *testing.T) {
 	}
 }
 
+func BenchmarkDesiredASNChunks(b *testing.B) {
+	prefixes := make([]asnRegionPrefix, 1000)
+	for i := range prefixes {
+		addr := uint32ToAddr(0x0a000000 + uint32(i)*512)
+		prefixes[i] = asnRegionPrefix{prefix: addr.String() + "/24", country: "JP"}
+	}
+	b.ResetTimer()
+	for range b.N {
+		cidrs, _ := desiredASNChunks(prefixes)
+		if len(cidrs) != len(prefixes) {
+			b.Fatal(len(cidrs))
+		}
+	}
+}
+
 func TestDesiredASNChunksDeduplicates(t *testing.T) {
 	cidrs, countries := desiredASNChunks([]asnRegionPrefix{
 		{prefix: "198.51.100.0/24", country: "JP"},
@@ -296,5 +312,19 @@ func TestDesiredASNChunksSkipsCoveredChild(t *testing.T) {
 	})
 	if len(cidrs) != 1 || len(countries) != 1 || cidrs[0] != "203.0.112.0/22" || countries[0] != "SG" {
 		t.Fatalf("got %v/%v, want [203.0.112.0/22]/[SG]", cidrs, countries)
+	}
+}
+
+func TestDesiredASNChunksNestedAndAdjacent(t *testing.T) {
+	cidrs, countries := desiredASNChunks([]asnRegionPrefix{
+		{prefix: "10.0.31.0/24", country: "JP"},
+		{prefix: "10.0.32.0/24", country: "HK"},
+		{prefix: "10.0.0.0/24", country: "JP"},
+		{prefix: "10.0.0.0/19", country: "SG"},
+		{prefix: "10.0.0.0/19", country: "US"},
+	})
+	if !slices.Equal(cidrs, []string{"10.0.0.0/20", "10.0.16.0/20", "10.0.32.0/24"}) ||
+		!slices.Equal(countries, []string{"SG", "SG", "HK"}) {
+		t.Fatalf("unexpected chunks %v/%v", cidrs, countries)
 	}
 }

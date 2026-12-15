@@ -70,14 +70,17 @@ func checkCertificateWithRoots(ctx context.Context, template map[string]any, ip 
 			}
 		}
 	}
+	config := &tls.Config{ServerName: result.ServerName, RootCAs: roots, NextProtos: alpn, MinVersion: tls.VersionTLS12}
+	address := net.JoinHostPort(ip.String(), strconv.Itoa(port))
+	var lastCert *x509.Certificate
 	for i := 0; i < certificateAttempts; i++ {
 		result.Attempts++
-		raw, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(port)), options...)
+		raw, err := dialer.DialContext(ctx, "tcp", address, options...)
 		if err != nil {
 			result.Error = "入口 TLS 连接失败或超时"
 			return result, err
 		}
-		conn := tls.Client(raw, &tls.Config{ServerName: result.ServerName, RootCAs: roots, NextProtos: alpn, MinVersion: tls.VersionTLS12})
+		conn := tls.Client(raw, config)
 		err = conn.HandshakeContext(ctx)
 		state := conn.ConnectionState()
 		_ = conn.Close()
@@ -86,8 +89,9 @@ func checkCertificateWithRoots(ctx context.Context, template map[string]any, ip 
 		if errors.As(err, &verifyError) {
 			certs = verifyError.UnverifiedCertificates
 		}
-		if len(certs) > 0 {
+		if len(certs) > 0 && !certs[0].Equal(lastCert) {
 			cert := certs[0]
+			lastCert = cert
 			result.Fingerprint = fmt.Sprintf("%x", sha256.Sum256(cert.Raw))
 			result.Subject = cert.Subject.String()
 			result.Issuer = cert.Issuer.String()

@@ -39,13 +39,21 @@ func (a *app) pendingDNSLocations(ctx context.Context, config dnsConfig) ([]stri
 	return pending, rows.Err()
 }
 
+func dnsLocationInterval(pending int, err error) time.Duration {
+	if err == nil && pending == 0 {
+		return 30 * time.Second
+	}
+	return 5 * time.Second
+}
+
 func (a *app) maintainDNSLocations(ctx context.Context) {
-	ticker := time.NewTicker(5 * time.Second)
+	interval := dnsLocationInterval(0, nil)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
+		var ips []string
 		config, err := a.loadDNSConfig(ctx)
 		if err == nil && config.Enabled {
-			var ips []string
 			ips, err = a.pendingDNSLocations(ctx, config)
 			if err == nil && len(ips) > 0 {
 				jobs := make(chan string, len(ips))
@@ -75,6 +83,10 @@ func (a *app) maintainDNSLocations(ctx context.Context) {
 		}
 		if err != nil && ctx.Err() == nil {
 			log.Printf("DNS 后台定位失败: %v", err)
+		}
+		if next := dnsLocationInterval(len(ips), err); next != interval {
+			interval = next
+			ticker.Reset(interval)
 		}
 		select {
 		case <-ctx.Done():

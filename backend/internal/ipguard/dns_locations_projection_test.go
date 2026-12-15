@@ -5,7 +5,16 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 )
+
+func TestDNSLocationInterval(t *testing.T) {
+	if dnsLocationInterval(0, nil) != 30*time.Second ||
+		dnsLocationInterval(1, nil) != 5*time.Second ||
+		dnsLocationInterval(0, context.DeadlineExceeded) != 5*time.Second {
+		t.Fatal("only an empty successful poll should slow down location checks")
+	}
+}
 
 // Reference implementation of the former two-query path. Use the real provider
 // candidate expansion as an independent oracle for website/ordinary membership.
