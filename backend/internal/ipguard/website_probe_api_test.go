@@ -171,6 +171,34 @@ INSERT INTO available_ip_snapshot SELECT inet '1.2.3.0'+i FROM generate_series(1
 	if response.Code != 422 {
 		t.Fatalf("blacklisted report accepted: %d", response.Code)
 	}
+	// Concurrent reports share one durable transaction. A cancelled report
+	// must neither be stored nor cancel its peers.
+	cancelled, stop := context.WithCancel(ctx)
+	stop()
+	var writes []websiteWrite
+	for i, ip := range []string{"1.0.0.1", "1.1.1.1", "1.2.3.1"} {
+		report.IP, report.ErrorKind = ip, "timeout"
+		report.CheckedAt = time.Now().Add(time.Second)
+		body, err := json.Marshal([]websiteprobe.Result{report})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requestCtx := ctx
+		if i == 1 {
+			requestCtx = cancelled
+		}
+		writes = append(writes, websiteWrite{requestCtx, "00000000-0000-0000-0000-000000000001", string(body), make(chan error, 1)})
+	}
+	a.flushWebsiteReports(append([]websiteWrite(nil), writes...))
+	for _, write := range writes {
+		if err := <-write.done; err != write.ctx.Err() {
+			t.Fatal(err)
+		}
+	}
+	var transactions int
+	if err := db.QueryRow(ctx, `SELECT count(*),count(DISTINCT xmin::text) FROM website_probe_results WHERE error_kind='timeout'`).Scan(&stored, &transactions); err != nil || stored != 2 || transactions != 1 {
+		t.Fatalf("stored=%d transactions=%d err=%v", stored, transactions, err)
+	}
 	// Rejected reports cannot appear in this accepted-failures window.
 	diagnostics.mu.Lock()
 	defer diagnostics.mu.Unlock()

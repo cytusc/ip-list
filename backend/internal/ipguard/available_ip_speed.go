@@ -351,7 +351,8 @@ func (a *app) measureAvailableIPSpeeds(ctx context.Context, ips []netip.Addr, co
 		wg.Wait()
 		close(samples)
 	}()
-	ticker := time.NewTicker(time.Second)
+	// Under pressure, group short measurements but keep slow batches visible.
+	ticker := time.NewTicker(time.Second * time.Duration(1+a.scanPressure.level.Load()))
 	defer ticker.Stop()
 	for samples != nil {
 		select {

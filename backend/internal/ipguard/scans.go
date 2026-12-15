@@ -431,11 +431,14 @@ func (a *app) runScanTargets(parent context.Context, job scanJob, input scanInpu
 	asnRound := job.Input.Source == "asn_region"
 	var lastRedisAttempt time.Time
 	lastDatabaseAttempt := job.UpdatedAt
+	var heartbeat sync.WaitGroup
 	done := ctx.Done()
 	for {
 		select {
 		case result, ok := <-results:
 			if !ok {
+				// A running snapshot must never overwrite the final state.
+				heartbeat.Wait()
 				if job.Status == "running" {
 					if ctx.Err() != nil {
 						job.Status = "interrupted"
@@ -517,13 +520,27 @@ func (a *app) runScanTargets(parent context.Context, job scanJob, input scanInpu
 					publishedCompleted = job.Completed
 				}
 			}
-			if job.Status != "running" || time.Since(lastDatabaseAttempt) >= scanHeartbeat {
+			interval := scanHeartbeat
+			if asnRound && a.scanPressure.level.Load() > 0 {
+				interval *= 2
+			}
+			if job.Status != "running" || time.Since(lastDatabaseAttempt) >= interval {
 				lastDatabaseAttempt = time.Now()
-				databaseCtx, stopDatabase := context.WithTimeout(context.Background(), 5*time.Second)
-				if err = a.persistScanDatabase(databaseCtx, &job); err != nil {
-					log.Printf("保存扫描数据库心跳失败 job=%s error=%q", job.ID, err)
+				heartbeat.Wait()
+				snapshot := job
+				snapshot.Results = nil
+				write := func() {
+					databaseCtx, stopDatabase := context.WithTimeout(context.Background(), 5*time.Second)
+					defer stopDatabase()
+					if err := a.persistScanDatabase(databaseCtx, &snapshot); err != nil {
+						log.Printf("保存扫描数据库心跳失败 job=%s error=%q", snapshot.ID, err)
+					}
 				}
-				stopDatabase()
+				if asnRound && job.Status == "running" {
+					heartbeat.Go(write)
+				} else {
+					write()
+				}
 			}
 		}
 	}

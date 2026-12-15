@@ -3,11 +3,14 @@ package ipguard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"net/http"
 	"net/netip"
+	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"ipguard/backend/internal/websiteprobe"
 )
 
@@ -146,14 +149,93 @@ func (a *app) reportWebsiteProbeResults(w http.ResponseWriter, r *http.Request, 
 		dbError(w, err)
 		return
 	}
-	_, err = a.db.Exec(r.Context(), `INSERT INTO website_probe_results(probe_id,ip,target_url,success,delay_ms,http_status,error_kind,checked_at)
- SELECT $1,r.ip::inet,r.url,r.success,r.delay_ms,r.http_status,r.error_kind,r.checked_at
- FROM jsonb_to_recordset($2::jsonb) r(ip text,url text,success boolean,delay_ms float8,http_status integer,error_kind text,checked_at timestamptz)
- ON CONFLICT DO NOTHING`, id, string(body))
+	err = a.saveWebsiteReport(r.Context(), id, string(body))
 	if err != nil {
 		dbError(w, err)
 		return
 	}
 	diagnostics.record(items, r.Header.Get(websiteprobe.DiagnosticsHeader))
 	respond(w, 200, map[string]int{"saved": len(items)})
+}
+
+type websiteWrite struct {
+	ctx      context.Context
+	id, body string
+	done     chan error
+}
+
+type websiteWriteQueue struct {
+	mu      sync.Mutex
+	writer  sync.Mutex
+	pending []websiteWrite
+}
+
+// Collect overlapping reports without holding a connection during the wait.
+func (a *app) saveWebsiteReport(ctx context.Context, id, body string) error {
+	q := &a.websiteWrites
+	report := websiteWrite{ctx, id, body, make(chan error, 1)}
+	q.mu.Lock()
+	if len(q.pending) >= 8 {
+		q.mu.Unlock()
+		return a.insertWebsiteReports(ctx, []string{id}, []string{body})
+	}
+	leader := len(q.pending) == 0
+	q.pending = append(q.pending, report)
+	q.mu.Unlock()
+	if leader {
+		time.Sleep(200 * time.Millisecond)
+		q.writer.Lock()
+		q.mu.Lock()
+		pending := q.pending
+		q.pending = nil
+		q.mu.Unlock()
+		a.flushWebsiteReports(pending)
+		q.writer.Unlock()
+	}
+	select {
+	case err := <-report.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (a *app) flushWebsiteReports(pending []websiteWrite) {
+	var ids, bodies []string
+	active := pending[:0]
+	for _, report := range pending {
+		if err := report.ctx.Err(); err != nil {
+			report.done <- err
+			continue
+		}
+		active = append(active, report)
+		ids = append(ids, report.id)
+		bodies = append(bodies, report.body)
+	}
+	if len(active) == 0 {
+		return
+	}
+	// A disconnected caller must not cancel another probe's commit.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	err := a.insertWebsiteReports(ctx, ids, bodies)
+	var pgErr *pgconn.PgError
+	// A probe may have been removed after authentication. Isolate constraint failures.
+	retry := len(active) > 1 && errors.As(err, &pgErr) && pgErr.Code == "23503"
+	for _, report := range active {
+		if retry {
+			report.done <- a.insertWebsiteReports(report.ctx, []string{report.id}, []string{report.body})
+		} else {
+			report.done <- err
+		}
+	}
+}
+
+func (a *app) insertWebsiteReports(ctx context.Context, ids, bodies []string) error {
+	_, err := a.db.Exec(ctx, `INSERT INTO website_probe_results(probe_id,ip,target_url,success,delay_ms,http_status,error_kind,checked_at)
+ SELECT b.id::uuid,r.ip::inet,r.url,r.success,r.delay_ms,r.http_status,r.error_kind,r.checked_at
+ FROM unnest($1::text[],$2::text[]) b(id,body)
+ CROSS JOIN LATERAL jsonb_to_recordset(b.body::jsonb) r(ip text,url text,success boolean,delay_ms float8,http_status integer,error_kind text,checked_at timestamptz)
+ ON CONFLICT DO NOTHING`, ids, bodies)
+	return err
 }

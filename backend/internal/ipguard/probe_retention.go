@@ -101,25 +101,43 @@ func (a *app) compactProbeSamples(ctx context.Context, limit int) (int64, error)
 	return rebinned, tx.Commit(ctx)
 }
 
+const maxProbeBatch = 60000
+
+// Small batches repeatedly update the same 15-minute rollups. Grow back
+// promptly when storage recovers, even if the backlog never empties.
+func nextProbeBatch(limit int, elapsed time.Duration) int {
+	switch {
+	case elapsed >= 20*time.Second:
+		return max(5000, limit/2)
+	case elapsed <= 5*time.Second:
+		return min(maxProbeBatch, limit*2)
+	default:
+		return limit
+	}
+}
+
 func (a *app) maintainProbeSamples(ctx context.Context) {
-	const maxBatch = 60000
-	limit := maxBatch
+	limit := maxProbeBatch
 	lastVacuum := time.Time{}
 	lastLog := time.Time{}
 	var pendingLog int64
 	for {
 		nextPass := time.NewTimer(time.Until(time.Now().Truncate(time.Minute).Add(time.Minute)))
-		work, cancel := context.WithTimeout(ctx, 45*time.Second)
+		deadline := time.Now().Add(45 * time.Second)
 		var total int64
 		drained := false
-		deadline, _ := work.Deadline()
-		for work.Err() == nil && time.Until(deadline) > 0 {
+		for ctx.Err() == nil && time.Until(deadline) > 0 {
 			started := time.Now()
+			// Stop starting batches at the pass deadline. Give an in-flight
+			// transaction its own budget so the last batch can commit.
+			work, cancel := context.WithTimeout(ctx, 45*time.Second)
 			n, err := a.compactProbeSamples(work, limit)
+			timedOut := work.Err() == context.DeadlineExceeded
+			cancel()
 			if err != nil {
 				if ctx.Err() == nil && err != errProbeCompactionBusy {
 					log.Printf("压缩探针采样失败 (limit=%d): %v", limit, err)
-					if work.Err() == context.DeadlineExceeded && total == 0 {
+					if timedOut {
 						limit = max(5000, limit/2)
 					}
 				}
@@ -127,20 +145,21 @@ func (a *app) maintainProbeSamples(ctx context.Context) {
 			}
 			total += n
 			if n == 0 {
-				limit = maxBatch
+				limit = maxProbeBatch
 				drained = true
 				break
 			}
-			if time.Until(deadline) < time.Since(started)+time.Second {
+			elapsed := time.Since(started)
+			limit = nextProbeBatch(limit, elapsed)
+			if time.Until(deadline) < max(10*time.Second, 2*elapsed) {
 				break
 			}
 			// Give foreground queries room during the initial historical backfill.
 			select {
-			case <-work.Done():
+			case <-ctx.Done():
 			case <-time.After(100 * time.Millisecond):
 			}
 		}
-		cancel()
 		pendingLog += total
 		// Compaction runs every minute. Keep one useful summary instead of a
 		// success line per pass, which is mostly repeated fixed-cost noise.

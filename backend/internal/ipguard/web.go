@@ -41,6 +41,7 @@ const sessionTTL = 24 * time.Hour
 
 type app struct {
 	scanPressure       scanPressure
+	websiteWrites      websiteWriteQueue
 	recheckCursor      string // guarded by nodeCheckMu
 	publishedNodesPath string
 	db                 *pgxpool.Pool

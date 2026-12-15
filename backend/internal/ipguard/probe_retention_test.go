@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProbeCompactionPreservesHistory(t *testing.T) {
@@ -266,5 +267,21 @@ func TestProbeCompactionRebinsExistingSummaries(t *testing.T) {
 	}
 	if n, err := a.compactProbeSamples(ctx, 1); err != nil || n != 0 {
 		t.Fatalf("repeat %d %v", n, err)
+	}
+}
+
+func TestProbeCompactionBatchRecovery(t *testing.T) {
+	limit := maxProbeBatch
+	for range 6 {
+		limit = nextProbeBatch(limit, 25*time.Second)
+	}
+	if limit != 5000 || nextProbeBatch(limit, 9*time.Second) != limit {
+		t.Fatal(limit)
+	}
+	for range 4 {
+		limit = nextProbeBatch(limit, 3*time.Second)
+	}
+	if limit != maxProbeBatch {
+		t.Fatal(limit)
 	}
 }
