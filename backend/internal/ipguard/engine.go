@@ -56,7 +56,7 @@ func (a *app) RunEngine(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(time.Second):
+			case <-time.After(time.Second << a.scanPressure.level.Load()):
 			}
 			continue
 		}

@@ -40,6 +40,8 @@ const cookieName = "ipfilter_session"
 const sessionTTL = 24 * time.Hour
 
 type app struct {
+	scanPressure       scanPressure
+	recheckCursor      string // guarded by nodeCheckMu
 	publishedNodesPath string
 	db                 *pgxpool.Pool
 	redis              *redis.Client

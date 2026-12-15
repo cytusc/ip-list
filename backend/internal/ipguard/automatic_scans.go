@@ -216,6 +216,7 @@ func (a *app) processAutomaticScan(ctx context.Context, protocol, leaseID string
 	if err = a.persistScan(ctx, &job); err != nil {
 		return false, err
 	}
+	input.Concurrency = a.scanPressure.limit(input.Concurrency)
 	job = a.runScanTargets(ctx, job, input, template, total, targets, nil)
 	if job.Status == "cancelled" {
 		if ctx.Err() != nil {

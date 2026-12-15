@@ -323,7 +323,20 @@ func (a *app) measureAvailableIPSpeeds(ctx context.Context, ips []netip.Addr, co
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for ip := range jobs {
+			for len(jobs) > 0 {
+				// Retire excess downloads between measurements, never during a sample.
+				if worker >= a.scanPressure.limit(availableIPSpeedTestWorkers) {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(time.Second):
+						continue
+					}
+				}
+				ip, ok := <-jobs
+				if !ok {
+					return
+				}
 				if ctx.Err() != nil {
 					return
 				}

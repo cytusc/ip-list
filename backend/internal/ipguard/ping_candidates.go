@@ -69,7 +69,7 @@ func (a *app) claimASNPingBatches(ctx context.Context) ([]asnPingBatch, error) {
   LIMIT GREATEST(0,$1-(SELECT count(*) FROM asn_region_scan_chunks
    WHERE ping_started_at > now()-interval '3 minutes' AND (ping_completed_at IS NULL OR ping_started_at>ping_completed_at)))
   FOR UPDATE OF p SKIP LOCKED
- ) RETURNING c.asn_id::text,c.cidr::text,c.ping_started_at`, asnPingBatchConcurrency, int(asnRegionChunkRetry/(24*time.Hour)))
+ ) RETURNING c.asn_id::text,c.cidr::text,c.ping_started_at`, a.scanPressure.limit(asnPingBatchConcurrency), int(asnRegionChunkRetry/(24*time.Hour)))
 	if err != nil {
 		return nil, err
 	}

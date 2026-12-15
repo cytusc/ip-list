@@ -49,7 +49,11 @@ func (a *app) runPatrol(job scanJob, template map[string]any, interval time.Dura
 		if !a.savePatrol(&job) {
 			return errors.New("保存扫描任务失败")
 		}
-		job = a.runScanTargets(a.scanContext, job, job.Input, template, len(targets), slices.Values(targets), previous)
+		input := job.Input
+		if input.Source == "asn_region" || interval > 0 {
+			input.Concurrency = a.scanPressure.limit(input.Concurrency)
+		}
+		job = a.runScanTargets(a.scanContext, job, input, template, len(targets), slices.Values(targets), previous)
 		if interval == 0 || job.Status != "completed" {
 			return nil
 		}

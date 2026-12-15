@@ -97,7 +97,7 @@ func (a *app) runASNRegionScanScheduler(ctx context.Context) {
 		log.Printf("刷新 ASN 地区测试分片失败: %v", err)
 		return
 	}
-	maxActive := asnRegionScanLimit()
+	maxActive := a.scanPressure.limit(asnRegionScanLimit())
 	active, err := a.countActiveASNRegionScans(ctx)
 	if err != nil {
 		if ctx.Err() == nil {

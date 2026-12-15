@@ -134,6 +134,38 @@ func (a *app) dnsCheckNodes(ctx context.Context, candidates []dnsCandidate) erro
 	return a.dnsCheckNodesWithin(ctx, candidates, nodePublishBudget, "publish", nil, checkDNSNode)
 }
 
+const nodeGroupSize = nodeCheckWorkers / nodeIPChecks
+
+// Keep the first regional/published group intact, then rotate one slot per group.
+func rotateNodeChecks(items []dnsCandidate, cursor string) {
+	if len(items) <= nodeGroupSize {
+		return
+	}
+	priority := slices.Clone(items)
+	order := make([]int, len(items))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool { return priority[order[i]].IP < priority[order[j]].IP })
+	rotation := sort.Search(len(order), func(i int) bool { return priority[order[i]].IP > cursor })
+	used := make([]bool, len(items))
+	next := 0
+	for i := range items {
+		for used[next] {
+			next++
+		}
+		index := next
+		if i > 0 && i%nodeGroupSize == 0 {
+			for used[order[rotation%len(order)]] {
+				rotation++
+			}
+			index = order[rotation%len(order)]
+		}
+		used[index] = true
+		items[i] = priority[index]
+	}
+}
+
 type dnsNodeCheck func(context.Context, map[string]any, netip.Addr) (*certificateCheck, error)
 
 func checkDNSNode(ctx context.Context, template map[string]any, ip netip.Addr) (*certificateCheck, error) {
@@ -150,7 +182,7 @@ func checkDNSNode(ctx context.Context, template map[string]any, ip netip.Addr) (
 
 func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate, budget time.Duration, source string, regions map[string]string, check dnsNodeCheck) (roundErr error) {
 	roundStart := time.Now()
-	needed, completed, unfinished := 0, 0, 0
+	needed, completed, unfinished, attempted := 0, 0, 0, 0
 	skipped := false
 	for _, item := range candidates {
 		if item.Pool != "cf" && item.State != "failed" {
@@ -158,7 +190,7 @@ func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate
 		}
 	}
 	defer func() {
-		log.Printf("node_recheck source=%s lock_skipped=%t candidates=%d completed=%d budget_unfinished=%d elapsed_ms=%d error=%t", source, skipped, needed, completed, unfinished, time.Since(roundStart).Milliseconds(), roundErr != nil)
+		log.Printf("node_recheck source=%s lock_skipped=%t candidates=%d completed=%d budget_unfinished=%d elapsed_ms=%d error=%t attempted=%d partial=%d", source, skipped, needed, completed, unfinished, time.Since(roundStart).Milliseconds(), roundErr != nil, attempted, attempted-completed)
 	}()
 	if source == "background" {
 		if !nodeCheckMu.TryLock() {
@@ -250,6 +282,9 @@ func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate
 		return err
 	}
 	orderNodeChecks(candidates, checked, published, regions, started)
+	if source == "background" {
+		rotateNodeChecks(candidates, a.recheckCursor)
+	}
 	eligible := map[string]bool{}
 	for _, item := range candidates {
 		if item.Pool != "cf" && item.State == "healthy" {
@@ -268,10 +303,20 @@ func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate
 		}
 	}
 	states, completed, unfinished := dnsCheckNodesBudget(ctx, templates, candidates, check, budget, savePassed)
+	for i := range candidates {
+		if len(candidates[i].HealthAttempts) > 0 {
+			attempted++
+		}
+	}
 	if saveErr != nil {
 		return saveErr
 	}
 	if savePassed != nil {
+		for i := nodeGroupSize; i < len(candidates); i += nodeGroupSize {
+			if len(candidates[i].HealthAttempts) > 0 {
+				a.recheckCursor = candidates[i].IP
+			}
+		}
 		// Successful evidence and its recovery observation already committed together.
 		for i, state := range states {
 			if state == "passed" {
@@ -343,7 +388,7 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 	}
 	results := make([][]result, len(candidates))
 	jobs := make(chan job)
-	var progressMu sync.Mutex
+	var progressMu, saveMu sync.Mutex
 	passedSamples := make([]int, len(candidates))
 	var workers sync.WaitGroup
 	for worker := 0; worker < nodeCheckWorkers; worker++ {
@@ -394,21 +439,32 @@ func dnsCheckNodesBudget(ctx context.Context, templates []map[string]any, candid
 					if onPassed != nil && r.passed == 2 {
 						progressMu.Lock()
 						passedSamples[j.candidate]++
-						if passedSamples[j.candidate] == len(templates) {
+						finished := passedSamples[j.candidate] == len(templates)
+						progressMu.Unlock()
+						if finished {
 							// All jobs for this IP have finished. Only failures need cross-IP controls.
 							var delay float64
 							for _, sample := range results[j.candidate] {
 								delay = max(delay, sample.delay)
 							}
+							saveMu.Lock()
 							onPassed(j.candidate, delay)
+							saveMu.Unlock()
 						}
-						progressMu.Unlock()
 					}
 				}
 			}
 		}()
 	}
 	states := make([]string, len(candidates))
+	var stopDispatch <-chan time.Time
+	if onPassed != nil && len(templates) > nodeIPChecks {
+		// Leave the last third of the background budget for in-flight IPs.
+		timer := time.NewTimer(time.Until(deadline) * 2 / 3)
+		defer timer.Stop()
+		stopDispatch = timer.C
+	}
+	deferred := false
 dispatch:
 	for index, item := range candidates {
 		if item.Pool == "cf" || item.State == "failed" || len(templates) == 0 {
@@ -425,9 +481,16 @@ dispatch:
 			nodes <- node
 		}
 		close(nodes)
-		for range min(nodeIPChecks, len(templates)) {
+		for lane := range min(nodeIPChecks, len(templates)) {
+			var cutoff <-chan time.Time
+			if lane == 0 {
+				cutoff = stopDispatch
+			}
 			select {
 			case jobs <- job{index, ip, nodes}:
+			case <-cutoff:
+				deferred = true
+				break dispatch
 			case <-phase.Done():
 				break dispatch
 			}
@@ -436,7 +499,7 @@ dispatch:
 	close(jobs)
 	workers.Wait()
 	completed, unfinished := 0, 0
-	exhausted := ctx.Err() == nil && !time.Now().Before(deadline)
+	exhausted := ctx.Err() == nil && (deferred || !time.Now().Before(deadline))
 	if parentDeadline, ok := ctx.Deadline(); ok && !deadline.Before(parentDeadline) {
 		exhausted = false
 	}
