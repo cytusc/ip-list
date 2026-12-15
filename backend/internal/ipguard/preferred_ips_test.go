@@ -399,7 +399,7 @@ func TestPreferredWorkflow(t *testing.T) {
 	}
 	poolClaim("&speed=only", 0)
 	first := poolClaim("", 4)
-	if first.Targets[0].IP != "192.0.2.13" {
+	if first.Targets[0].IP != nodes["HK"]["telecom"] {
 		t.Fatal("published telecom IP should be first", first.Targets)
 	}
 	report = URLTestReport{Batch: first.Batch}
@@ -413,9 +413,12 @@ func TestPreferredWorkflow(t *testing.T) {
 	download := poolClaim("&speed=only", 1)
 	poolClaim("&speed=only", 0)
 	second := poolClaim("", 1)
-	missed := URLTestSample{IP: "192.0.2.14", Quality: &QualityMeasurements{Pairs: make([]QualityPair, 5)}}
+	if second.Targets[0].IP != nodes["HK"]["unicom"] {
+		t.Fatal("expected remaining unicom IP", second.Targets)
+	}
+	missed := URLTestSample{IP: second.Targets[0].IP, Quality: &QualityMeasurements{Pairs: make([]QualityPair, 5)}}
 	call("results?quality=pool", tokens[0], URLTestReport{second.Batch, []URLTestSample{missed}}, 200)
-	if got := call("?country=HK", "", nil, 200); !strings.Contains(got, `"telecom":["192.0.2.14"]`) {
+	if got := call("?country=HK", "", nil, 200); !strings.Contains(got, `"telecom":["192.0.2.13"]`) {
 		t.Fatal("failed profiling lost ordinary result", got)
 	}
 	poolClaim("", 0)
