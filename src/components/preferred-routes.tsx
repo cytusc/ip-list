@@ -33,10 +33,11 @@ type Result = {
   protocol: string;
   countries: Record<string, Record<Carrier, string[]>>;
   quality: Record<string, Partial<Record<Carrier, Profile>>>;
+  ip_info?: Record<string, { provider: string; asn: string; country: string }>;
   published?: { verified_at: string; nodes: Record<string, Record<Carrier, string>> } | null;
 };
-type SortKey = "ip" | "carrier" | "status" | "region" | "node" | "time" | Exclude<keyof Profile, "online" | "recheck_requested" | "measured_at">;
-const initialFilters = { carrier: "all", status: "all", download: "all", region: "all", node: "all" };
+type SortKey = "ip" | "provider" | "asn" | "location" | "carrier" | "status" | "region" | "node" | "time" | Exclude<keyof Profile, "online" | "recheck_requested" | "measured_at">;
+const initialFilters = { carrier: "all", provider: "all", status: "all", download: "all", region: "all", node: "all" };
 const collator = new Intl.Collator("zh-CN", { numeric: true });
 export function PreferredRoutes({ profiles = false }: { profiles?: boolean }) {
   const params = useSearchParams();
@@ -105,27 +106,33 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
     }
   }
   const published = result?.published;
+  const info = result?.ip_info ?? {};
   const nodes = Object.entries(published?.nodes ?? {}).flatMap(([code, group]) =>
     lines.map(line => ({ code, line, ip: group[line] }))
   );
-  const records = Object.entries(profiles ? result?.quality ?? {} : {}).flatMap(([ip, group]) =>
-    lines.flatMap(line => {
+  const records = Object.entries(profiles ? result?.quality ?? {} : {}).flatMap(([ip, group]) => {
+    const { provider, asn, country } = info[ip] ?? {};
+    const location = country && /^[A-Z]{2}$/.test(country) ? `${countryName(country)} · ${country}` : "未知";
+    return lines.flatMap(line => {
       const profile = group[line];
       if (!profile) return [];
       const codes = selected.get(ip + line) ?? [];
       const node = nodes.filter(n => n.ip === ip && n.line === line).map(n => countryName(n.code)).join("、");
-      return [{ ...profile, ip, codes, carrier: carriers[line], region: codes.join("、"),
+      return [{ ...profile, ip, codes, provider: provider || "未知", asn: asn || "—", location, carrier: carriers[line], region: codes.join("、"),
         node, status: profile.online ? "在线" : "未确认在线", time: Date.parse(profile.measured_at) }];
-    }),
-  );
+    });
+  });
+  const providers = [...new Set(records.map(row => row.provider))].sort(collator.compare);
   const query = search.trim().toLowerCase();
   const filtered = records.filter(row =>
     (filters.carrier === "all" || filters.carrier === row.carrier) &&
+    (filters.provider === "all" || filters.provider === row.provider) &&
     (filters.node === "all" || !published || (filters.node === "已使用") === Boolean(row.node)) &&
     (filters.status === "all" || (filters.status === "待复测" ? row.recheck_requested : filters.status === row.status)) &&
     (filters.download === "all" || (filters.download === "有下载样本") === (row.downloads > 0)) &&
     (filters.region === "all" || (filters.region === "未入选" ? !row.codes.length : row.codes.includes(filters.region))) &&
-    (!query || row.ip.includes(query) || row.carrier.includes(query) || row.node.includes(query) || row.region.toLowerCase().includes(query) ||
+    (!query || row.ip.includes(query) || row.provider.toLowerCase().includes(query) || row.asn.toLowerCase().includes(query) ||
+      row.location.toLowerCase().includes(query) || row.carrier.includes(query) || row.node.includes(query) || row.region.toLowerCase().includes(query) ||
       row.codes.some(code => countryName(code).includes(query)))
   );
   if (sort) filtered.sort((a, b) => {
@@ -140,7 +147,7 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
   function filterSelect(key: keyof typeof filters, label: string, options: string[]) {
     return (
       <Select value={filters[key]} onValueChange={value => { setFilters({ ...filters, [key]: value }); setPage(1); }}>
-        <SelectTrigger aria-label={label + "筛选"} className="w-auto"><SelectValue /></SelectTrigger>
+        <SelectTrigger aria-label={label + "筛选"} className="w-auto max-w-full sm:max-w-60"><SelectValue /></SelectTrigger>
         <SelectContent>
           <SelectItem value="all">全部{label}</SelectItem>
           {options.map(value => <SelectItem key={value} value={value}>
@@ -202,7 +209,8 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Input type="search" className="sm:max-w-xs" value={search} onChange={e => { setSearch(e.target.value); setPage(1); }}
-              aria-label="搜索档案 IP、运营商或地区" placeholder="搜索 IP、运营商或地区" />
+              aria-label="搜索档案 IP、服务商、ASN、运营商或地区" placeholder="搜索 IP、服务商、ASN、运营商或地区" />
+            {filterSelect("provider", "服务商", providers)}
             {filterSelect("carrier", "运营商", Object.values(carriers))}
             {published && filterSelect("node", "代理节点", ["已使用", "未使用"])}
             {filterSelect("status", "状态", ["在线", "未确认在线", "待复测"])}
@@ -219,6 +227,7 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
                 {nodes.map(({ code, line, ip }) => (
                   <li key={code + line}>
                     {countryName(code)} · {carriers[line]} {address(ip)}
+                    <span className="ml-2 break-words text-muted-foreground">{info[ip]?.provider || "服务商未知"}</span>
                     {!result.quality[ip]?.[line] && <span className="ml-2 text-muted-foreground">暂无档案</span>}
                   </li>
                 ))}
@@ -233,6 +242,9 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
                   {heading("入口 IP", "ip", undefined, "sticky left-0 z-10 bg-slate-50 pl-3")}
                   {heading("运营商", "carrier", undefined, "text-left")}
                   {heading("代理节点", "node", undefined, "text-left")}
+                  {heading("服务商", "provider", undefined, "text-left")}
+                  {heading("ASN", "asn", undefined, "text-left")}
+                  {heading("IP 所属地区", "location", undefined, "text-left")}
                   {heading("状态", "status", undefined, "text-left")}
                   {heading("入选地区", "region", undefined, "text-left")}
                   {heading("Ping", "ping_p50_ms", "ping_p95_ms")}
@@ -253,6 +265,9 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
                       {q.node ? <span className="rounded bg-blue-50 px-2 py-1 text-blue-800">{q.node}</span>
                         : <span className="text-muted-foreground">{published ? "未使用" : "未知"}</span>}
                     </TableCell>
+                    <TableCell className="max-w-56 whitespace-normal break-words">{q.provider}</TableCell>
+                    <TableCell>{q.asn}</TableCell>
+                    <TableCell>{q.location}</TableCell>
                     <TableCell>
                       <span className={q.online ? "text-emerald-700" : "text-amber-800"}>{q.status}</span>
                       {q.recheck_requested && <span className="ml-2 text-xs">待复测</span>}

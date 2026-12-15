@@ -365,7 +365,25 @@ func TestPreferredWorkflow(t *testing.T) {
  INSERT INTO available_ip_snapshot(ip,country) VALUES ('10.0.0.1','HK');
  INSERT INTO ip_blacklist(ip) VALUES ('192.0.2.15');
  INSERT INTO urltest_results(probe_id,ip,country,node_hash,assigned_at,measured_at,ping_ms,urltest_ms)
- SELECT probe_id,'192.0.2.14',country,node_hash,now(),now(),20,30 FROM urltest_results WHERE ip='192.0.2.1' LIMIT 1`)
+ SELECT u.probe_id,s.ip,u.country,u.node_hash,now(),now(),20,30
+ FROM (SELECT * FROM urltest_results WHERE ip='192.0.2.1' LIMIT 1) u
+ CROSS JOIN available_ip_snapshot s WHERE s.ip IN ('192.0.2.13','192.0.2.14');
+ UPDATE available_ip_snapshot SET provider='DMIT',asn='AS906' WHERE ip='192.0.2.13'`)
+	app.publishedNodesPath = filepath.Join(t.TempDir(), "nodes.json")
+	nodes := map[string]map[string]string{}
+	for _, code := range []string{"HK", "JP", "SG", "GB", "US"} {
+		nodes[code] = map[string]string{"telecom": "192.0.2.14", "unicom": "192.0.2.13"}
+	}
+	publishedJSON, err := json.Marshal(map[string]any{"verified_at": "2026-12-14T08:00:00Z", "nodes": map[string]any{"vless": nodes}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(app.publishedNodesPath, publishedJSON, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := call("?published=1", "", nil, 200); !strings.Contains(got, `"provider":"DMIT"`) || !strings.Contains(got, `"asn":"AS906"`) {
+		t.Fatal("missing unprofiled subscription metadata", got)
+	}
 	poolClaim := func(query string, count int) URLTestTask {
 		t.Helper()
 		var task URLTestTask
@@ -381,6 +399,9 @@ func TestPreferredWorkflow(t *testing.T) {
 	}
 	poolClaim("&speed=only", 0)
 	first := poolClaim("", 4)
+	if first.Targets[0].IP != "192.0.2.13" {
+		t.Fatal("published telecom IP should be first", first.Targets)
+	}
 	report = URLTestReport{Batch: first.Batch}
 	for _, target := range first.Targets {
 		report.Samples = append(report.Samples, URLTestSample{IP: target.IP, Quality: &QualityMeasurements{Pairs: measurements.Pairs}})

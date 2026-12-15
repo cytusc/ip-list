@@ -189,6 +189,18 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	priority := []string{}
+	if pool {
+		if published := readPublishedNodes(a.publishedNodesPath, cfg.protocol); published != nil {
+			line := "telecom"
+			if id == cfg.unicom {
+				line = "unicom"
+			}
+			for _, group := range published.Nodes {
+				priority = append(priority, group[line])
+			}
+		}
+	}
 	rows, err := a.db.Query(r.Context(), `
  WITH templates AS MATERIALIZED (`+cfg.templates+`), job AS (
  SELECT gen_random_uuid() AS batch,interface_name FROM latency_probes WHERE id=$2 AND enabled
@@ -209,7 +221,8 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
           WHEN $6 OR s.ip=NULLIF($5,'')::inet THEN true
           ELSE u.measured_at < now()-CASE WHEN u.ping_ms>0 AND u.urltest_ms>0 THEN interval '20 hours' ELSE interval '6 hours' END
       END))
- ORDER BY (s.ip=NULLIF($5,'')::inet) IS TRUE DESC,u.assigned_at NULLS FIRST,s.ip LIMIT $4
+ ORDER BY (s.ip=NULLIF($5,'')::inet) IS TRUE DESC, (s.ip=ANY($7::text[]::inet[])) DESC,
+          u.assigned_at NULLS FIRST,s.ip LIMIT $4
  ), claimed AS (
  INSERT INTO `+cfg.table+` AS old(probe_id,ip,country,node_hash,batch,assigned_at)
  SELECT $2,c.ip,c.country,c.node_hash,j.batch,now() FROM candidates c CROSS JOIN job j
@@ -221,7 +234,8 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
  RETURNING ip,country,batch
  )
  SELECT j.batch::text,j.interface_name,host(c.ip),n.share_uri FROM claimed c
- JOIN job j ON j.batch=c.batch JOIN templates n ON n.country=c.country`, cfg.nodes, id, cfg.protocol, limit, entry, pool)
+ JOIN job j ON j.batch=c.batch JOIN templates n ON n.country=c.country
+ ORDER BY (c.ip=ANY($7::text[]::inet[])) DESC, c.ip`, cfg.nodes, id, cfg.protocol, limit, entry, pool, priority)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -502,7 +516,28 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	payload := map[string]any{"protocol": cfg.protocol, "requested_country": requested, "fallback": fallback, "countries": results, "quality": quality}
 	if requested == "" && query.Get("published") == "1" {
-		payload["published"] = readPublishedNodes("/run/ip-list-preferred-nodes.json", cfg.protocol)
+		published := readPublishedNodes(a.publishedNodesPath, cfg.protocol)
+		payload["published"] = published
+		ips := make([]string, 0, len(quality)+10)
+		for ip := range quality {
+			ips = append(ips, ip)
+		}
+		if published != nil {
+			for _, group := range published.Nodes {
+				for _, ip := range group {
+					ips = append(ips, ip)
+				}
+			}
+		}
+		var info json.RawMessage
+		err := a.db.QueryRow(r.Context(), `
+ SELECT coalesce(jsonb_object_agg(host(ip),jsonb_build_object('provider',provider,'asn',asn,'country',country)), '{}')
+ FROM available_ip_snapshot WHERE ip=ANY($1::text[]::inet[])`, ips).Scan(&info)
+		if err != nil {
+			dbError(w, err)
+			return
+		}
+		payload["ip_info"] = info
 	}
 	respond(w, 200, payload)
 }

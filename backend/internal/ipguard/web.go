@@ -40,13 +40,14 @@ const cookieName = "ipfilter_session"
 const sessionTTL = 24 * time.Hour
 
 type app struct {
-	db             *pgxpool.Pool
-	redis          *redis.Client
-	sessions       *scs.SessionManager
-	loginLimiter   *limiter.Limiter
-	scanContext    context.Context
-	origin         string
-	progressFlight singleflight.Group
+	publishedNodesPath string
+	db                 *pgxpool.Pool
+	redis              *redis.Client
+	sessions           *scs.SessionManager
+	loginLimiter       *limiter.Limiter
+	scanContext        context.Context
+	origin             string
+	progressFlight     singleflight.Group
 }
 type user struct {
 	ID       string `json:"id"`
@@ -79,6 +80,7 @@ func newApp(db *pgxpool.Pool, rdb *redis.Client) (*app, error) {
 		return nil, err
 	}
 	a := &app{scanContext: context.Background(), db: db, redis: rdb, sessions: sessions, loginLimiter: limiter.New(store, limiter.Rate{Period: 15 * time.Minute, Limit: 10}), origin: env("APP_ORIGIN", "http://localhost:3000")}
+	a.publishedNodesPath = "/run/ip-list-preferred-nodes.json"
 	return a, nil
 }
 
