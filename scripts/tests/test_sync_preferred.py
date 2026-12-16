@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sync_preferred as sync
+import read_preferred_local as reader
 
 
 class PreferredTest(unittest.TestCase):
@@ -66,6 +67,20 @@ class PreferredTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "verification failed"):
                 sync.sync(self.countries, True, path)
             self.assertEqual(path.read_bytes(), saved)
+
+    def test_home_controls_unicom_only(self):
+        content, _ = sync.rewrite(self.content, "JP", self.countries)
+        self.countries["vmess"]["JP"]["unicom"] = ["9.9.9.9"]
+        active = {"vmess-JP": dict(ip="1.1.1.1", timestamp=20000)}
+        with patch.object(reader, "read_local", side_effect=lambda p: self.countries[p]), \
+                patch.object(reader, "home_rankings", return_value=active), patch.object(reader.time, "time", return_value=34000):
+            _, entries = sync.rewrite(content, "JP", reader.rankings(True))
+            active["vmess-JP"]["timestamp"] = 0
+            self.assertEqual(sync.rewrite(content, "JP", reader.rankings(True))[0], content)
+            with patch.object(reader, "home_rankings", side_effect=TimeoutError):
+                self.assertEqual(sync.rewrite(content, "JP", reader.rankings(True))[0], content)
+        self.assertEqual(entries["vmess"]["unicom"], ("1.1.1.1", "JP"))
+        self.assertEqual(entries["vmess"]["telecom"], ("1.0.0.1", "JP"))
 
     def test_concurrent_edit(self):
         original = dict(name="日本优选", source="local", content=self.content)

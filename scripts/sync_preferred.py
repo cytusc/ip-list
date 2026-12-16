@@ -100,6 +100,7 @@ def rewrite(content, code, rankings):
             elif label in previous:
                 ip, source = previous[label], "keep"
             else:
+                check(key != "unicom" or not countries[code].get("home_managed"), "missing home entry")
                 check(fallback, "no initial carrier IP")
                 ip, source = address(fallback[0]), "HK"
             entries[protocol][key] = ip, source

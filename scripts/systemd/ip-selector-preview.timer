@@ -1,0 +1,5 @@
+[Timer]
+OnCalendar=*-*-* 00,04,08,12,16..23:40:00 Asia/Shanghai
+
+[Install]
+WantedBy=timers.target

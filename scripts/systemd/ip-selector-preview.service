@@ -1,0 +1,17 @@
+[Unit]
+Description=Compare home rankings with Sub-Store subscriptions
+After=network-online.target
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+RuntimeDirectory=ip-selector-preview
+RuntimeDirectoryMode=0700
+EnvironmentFile=/etc/ip-list-preferred.env
+ExecStartPre=+/bin/sh -ec 'set -C; umask 022; /usr/bin/python3 -I /usr/local/lib/ip-selector-preview/read_preferred_local.py --home > /run/ip-selector-preview/entries.json'
+ExecStart=/bin/sh -ec 'exec /usr/bin/python3 -I /usr/local/lib/ip-selector-preview/sync_preferred.py --stdin < /run/ip-selector-preview/entries.json'
+TimeoutStartSec=4min
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

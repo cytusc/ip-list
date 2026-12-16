@@ -1,6 +1,10 @@
+import argparse
+import ipaddress
 import json
+import socket
 import sys
-from http.client import HTTPConnection
+import time
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 
@@ -29,5 +33,49 @@ def read_local(protocol):
     return data["countries"]
 
 
+def home_rankings():
+    with socket.create_connection(("100.64.0.2", 28199), timeout=5) as connection:
+        with connection.makefile("rb") as stream:
+            result = json.loads(stream.read(65536))
+    if not isinstance(result, dict):
+        raise ValueError("invalid home snapshot")
+    return result
+
+
+def rankings(home):
+    try:
+        measured = home_rankings() if home else {}
+    except (OSError, ValueError):
+        print("home measurement unavailable, retaining Unicom entries", file=sys.stderr)
+        measured = {}
+    result = {}
+    for protocol in ("vless", "vmess"):
+        try:
+            countries = read_local(protocol)
+        except (OSError, HTTPException, RuntimeError, ValueError, KeyError):
+            if not measured:
+                raise
+            print("local ranking unavailable, retaining Telecom entries", file=sys.stderr)
+            countries = {}
+        if home:
+            for code in ("HK", "JP", "SG", "GB", "US"):
+                group = protocol + "-" + code
+                entries = countries.setdefault(code, {"telecom": []})
+                entries["unicom"] = []
+                entries["home_managed"] = True
+                try:
+                    row = measured[group]
+                    ip = ipaddress.IPv4Address(row["ip"])
+                    # Four hours between daytime runs, plus one hour for scheduling delays.
+                    if ip.is_global and not ip.is_multicast and 0 <= time.time() - row["timestamp"] <= 18000:
+                        entries["unicom"] = [str(ip)]
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+        result[protocol] = countries
+    return result
+
+
 if __name__ == "__main__":
-    json.dump({protocol: read_local(protocol) for protocol in ("vless", "vmess")}, sys.stdout)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--home", action="store_true")
+    json.dump(rankings(parser.parse_args().home), sys.stdout)
