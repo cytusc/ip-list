@@ -57,7 +57,12 @@ fn sample(port: u16) -> Option<f64> {
             "https://www.google.com/generate_204",
         ],
     )?;
-    Some(result.strip_prefix("204 ")?.parse::<f64>().ok()? * 1000.)
+    verified_delay(&result)
+}
+
+fn verified_delay(result: &str) -> Option<f64> {
+    let seconds = result.strip_prefix("204 ")?.parse::<f64>().ok()?;
+    (seconds.is_finite() && seconds > 0.).then_some(seconds * 1000.)
 }
 
 fn score(samples: &mut [f64], tcp: f64) -> Option<f64> {
@@ -137,4 +142,16 @@ fn main() {
 fn requires_four_successes_and_penalizes_tail_latency() {
     assert!(score(&mut [100.; 3], 50.).is_none());
     assert!(score(&mut [100.; 5], 50.) > score(&mut [100., 100., 100., 100., 900.], 50.));
+}
+
+#[test]
+fn status_and_latency_must_come_from_the_same_success() {
+    for value in ["200 0.01", "302 0.01", "503 0.01", "204 NaN", "204 0"] {
+        assert_eq!(verified_delay(value), None);
+    }
+    assert_eq!(verified_delay("204 0.125"), Some(125.));
+    assert!(
+        score(&mut [1201., 163., 167., 168., 170.], 30.)
+            < score(&mut [180., 176., 171., 178., 180.], 30.)
+    );
 }

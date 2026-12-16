@@ -135,11 +135,12 @@ func (tt *probeTestTunnel) HandleTCPConn(conn net.Conn, metadata *C.Metadata) {
 		return
 	}
 	defer request.Body.Close()
-	if (metadata.Host != "probe.example" && metadata.Host != "cp.cloudflare.com") || request.Method != "HEAD" {
+	if (metadata.Host != "probe.example" && metadata.Host != "cp.cloudflare.com") ||
+		(request.Method != http.MethodHead && request.Method != http.MethodGet) {
 		return
 	}
 	tt.hits.Add(1)
-	fmt.Fprintf(conn, "HTTP/1.1 %d Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", tt.status.Load())
+	fmt.Fprintf(conn, "HTTP/1.1 %d Test\r\nLocation: /redirect\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", tt.status.Load())
 }
 func (*probeTestTunnel) HandleUDPPacket(packet C.UDPPacket, _ *C.Metadata) { packet.Drop() }
 func (*probeTestTunnel) NatTable() C.NatTable                              { return nil }
@@ -262,6 +263,13 @@ func TestProbeThroughRealMihomoTransports(t *testing.T) {
 				}
 				if tunnel.hits.Load() != 12 {
 					t.Fatalf("lost requests: %d", tunnel.hits.Load())
+				}
+				for _, status := range []int{200, 302, 429, 503} {
+					tunnel.status.Store(int32(status))
+					delay, err := MeasureProxyURLTest(ctx, proxy, "http://probe.example/generate_204")
+					if err == nil || delay != 0 || !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", status)) {
+						t.Fatalf("non-204 response counted as success: status=%d delay=%d err=%v", status, delay, err)
+					}
 				}
 			}
 			wrong := strings.Replace(raw, "sni=sni.example", "sni=wrong.example", 1)

@@ -2,13 +2,17 @@ package ipguard
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"maps"
+	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/common/convert"
@@ -247,10 +251,48 @@ func probeMihomo(ctx context.Context, template map[string]any, ip netip.Addr, ta
 		return 0, errors.New("节点配置加载失败")
 	}
 	defer proxy.Close()
-	return MeasureProxyURLTest(ctx, proxy, target)
+	// Reachability scans intentionally accept any HTTP response. Preferred
+	// quality, unlike connectivity, requires a genuine HTTP 204.
+	return withProxyCancellation(ctx, proxy, func() (int, error) {
+		delay, err := proxy.URLTest(ctx, target, nil)
+		return int(delay), err
+	})
 }
 
 func MeasureProxyURLTest(ctx context.Context, proxy C.Proxy, target string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return 0, err
+	}
+	transport := &http.Transport{
+		TLSClientConfig:    &tls.Config{MinVersion: tls.VersionTLS12},
+		DisableKeepAlives:  true,
+		DisableCompression: true,
+		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
+			metadata := &C.Metadata{NetWork: C.TCP}
+			if err := metadata.SetRemoteAddress(address); err != nil {
+				return nil, err
+			}
+			return proxy.Adapter().DialContext(ctx, metadata)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	return withProxyCancellation(ctx, proxy, func() (int, error) {
+		started := time.Now()
+		// RoundTrip does not follow redirects or consult the environment proxy.
+		response, err := transport.RoundTrip(req)
+		if err != nil {
+			return 0, err
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusNoContent {
+			return 0, fmt.Errorf("优选测速需要 HTTP 204，实际为 HTTP %d", response.StatusCode)
+		}
+		return max(1, int(time.Since(started).Milliseconds())), nil
+	})
+}
+
+func withProxyCancellation(ctx context.Context, proxy C.Proxy, measure func() (int, error)) (int, error) {
 	// The gRPC transport owns a background context. Closing it on cancellation
 	// interrupts its dial/handshake as well as the outer HTTP request.
 	closed := make(chan struct{})
@@ -258,7 +300,7 @@ func MeasureProxyURLTest(ctx context.Context, proxy C.Proxy, target string) (int
 		_ = proxy.Close()
 		close(closed)
 	})
-	delay, err := proxy.URLTest(ctx, target, nil)
+	delay, err := measure()
 	if !stopClose() {
 		<-closed
 		return 0, ctx.Err()
@@ -266,5 +308,5 @@ func MeasureProxyURLTest(ctx context.Context, proxy C.Proxy, target string) (int
 	if err != nil {
 		return 0, err
 	}
-	return int(delay), nil
+	return delay, nil
 }

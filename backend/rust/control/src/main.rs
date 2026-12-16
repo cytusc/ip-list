@@ -751,11 +751,11 @@ fn header_number_opt(headers: &HeaderMap, name: &str) -> Option<i64> {
         .and_then(|value| value.parse().ok())
 }
 
-fn preferred_token_valid(request: &Request, path: &str, expected: &str) -> bool {
+fn scoped_token_valid(request: &Request, path: &str, scope: &str, expected: &str) -> bool {
     use subtle::ConstantTimeEq;
 
     if request.method() != Method::GET
-        || path != "/available-ips/preferred"
+        || path != scope
         || expected.len() < 32
         || !expected.bytes().all(|byte| byte.is_ascii_graphic())
     {
@@ -781,17 +781,30 @@ async fn proxy(
 ) -> Response {
     let path = uri.path().strip_prefix("/api").unwrap_or(uri.path());
     let is_probe = path.starts_with("/probe-agent/");
-    let user = if path == "/available-ips/preferred"
-        && request.headers().contains_key(header::AUTHORIZATION)
-    {
-        let token = env::var("PREFERRED_IP_TOKEN").unwrap_or_default();
-        if !preferred_token_valid(&request, path, &token) {
-            return error(StatusCode::UNAUTHORIZED, "优选 IP 令牌无效");
+    let scope = match path {
+        "/available-ips/preferred" if request.headers().contains_key(header::AUTHORIZATION) => {
+            Some((
+                "PREFERRED_IP_TOKEN",
+                "preferred-reader",
+                "/available-ips/preferred",
+            ))
+        }
+        "/home-selector/candidates" => Some((
+            "HOME_SELECTOR_TOKEN",
+            "home-selector-reader",
+            "/home-selector/candidates",
+        )),
+        _ => None,
+    };
+    let user = if let Some((env_key, reader, scope)) = scope {
+        let token = env::var(env_key).unwrap_or_default();
+        if !scoped_token_valid(&request, path, scope, &token) {
+            return error(StatusCode::UNAUTHORIZED, "优选只读令牌无效");
         }
         request.headers_mut().remove(header::AUTHORIZATION);
         Some(User {
-            id: "preferred-reader".into(),
-            username: "preferred-reader".into(),
+            id: reader.into(),
+            username: reader.into(),
         })
     } else if is_probe {
         if request.headers().get(header::AUTHORIZATION).is_none() {
@@ -943,7 +956,7 @@ mod tests {
         let token = "a".repeat(64);
         let path = "/available-ips/preferred";
         let mut request = Request::new(Body::empty());
-        assert!(!preferred_token_valid(&request, path, &token));
+        assert!(!scoped_token_valid(&request, path, path, &token));
         for value in [
             "Bearer wrong".into(),
             format!("Basic {token}"),
@@ -952,20 +965,29 @@ mod tests {
             request
                 .headers_mut()
                 .insert(header::AUTHORIZATION, value.parse().unwrap());
-            assert!(!preferred_token_valid(&request, path, &token));
+            assert!(!scoped_token_valid(&request, path, path, &token));
         }
         let auth = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
         request
             .headers_mut()
             .insert(header::AUTHORIZATION, auth.clone());
-        assert!(preferred_token_valid(&request, path, &token));
-        assert!(!preferred_token_valid(&request, "/available-ips", &token));
-        assert!(!preferred_token_valid(&request, path, ""));
+        assert!(scoped_token_valid(&request, path, path, &token));
+        assert!(!scoped_token_valid(
+            &request,
+            "/available-ips",
+            path,
+            &token
+        ));
+        assert!(!scoped_token_valid(&request, path, path, ""));
+        let home = "/home-selector/candidates";
+        assert!(scoped_token_valid(&request, home, home, &token));
+        assert!(!scoped_token_valid(&request, path, home, &token));
+        assert!(!scoped_token_valid(&request, home, path, &token));
         *request.method_mut() = Method::POST;
-        assert!(!preferred_token_valid(&request, path, &token));
+        assert!(!scoped_token_valid(&request, path, path, &token));
         *request.method_mut() = Method::GET;
         request.headers_mut().append(header::AUTHORIZATION, auth);
-        assert!(!preferred_token_valid(&request, path, &token));
+        assert!(!scoped_token_valid(&request, path, path, &token));
     }
 
     #[test]

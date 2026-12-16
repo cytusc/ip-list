@@ -9,6 +9,7 @@ User=ip-selector
 StateDirectory=ip-selector
 RuntimeDirectory=ip-selector-%i
 WorkingDirectory=/run/ip-selector-%i
+EnvironmentFile=-/etc/ip-selector-candidates.env
 LoadCredential=provider:/var/lib/bowel/providers/d3c9d9.txt
 LoadCredential=local:/var/lib/bowel/core/local-selector.yaml
 ExecStart=/usr/bin/flock /var/lib/ip-selector/measure.lock /usr/bin/python3 -I /usr/local/lib/ip-selector/measure.py %i

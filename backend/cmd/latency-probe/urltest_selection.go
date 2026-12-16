@@ -21,6 +21,7 @@ import (
 )
 
 const selectionURL = "http://cp.cloudflare.com/generate_204"
+const onlineQualityURL = "https://www.google.com/generate_204"
 
 type urlTestPair struct {
 	pingMS, urlMS float64
@@ -245,7 +246,7 @@ func measureURLTestTask(task ipguard.URLTestTask) ([]ipguard.URLTestSample, erro
 				return err
 			}
 			if target.Quality {
-				samples[index].Quality, err = ipguard.MeasureEntryQuality(ip, target.Node, iface.Name, selectionURL, func() (float64, bool, error) {
+				samples[index].Quality, err = ipguard.MeasureEntryQuality(ip, target.Node, iface.Name, onlineQualityURL, func() (float64, bool, error) {
 					return measureTarget(ip, settings{InterfaceName: iface.Name}, time.Second)
 				})
 				return err

@@ -227,6 +227,7 @@ CREATE TABLE IF NOT EXISTS route_quality (
  CHECK ((downloads=0)=(speed_mib_s IS NULL)),
  PRIMARY KEY(probe_id,protocol,ip,node_hash)
 );
+ALTER TABLE route_quality ADD COLUMN IF NOT EXISTS http_204_at timestamptz;
 CREATE INDEX IF NOT EXISTS latency_probe_results_time_idx
  ON latency_probe_results(checked_at);
 CREATE TABLE IF NOT EXISTS website_probe_results (

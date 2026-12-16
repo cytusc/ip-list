@@ -82,11 +82,18 @@ def readback(sock, names, suffix):
 
 
 def healthy(sock, name):
-    query = urlencode(dict(url='https://www.google.com/generate_204', timeout=3000, expected=204))
-    path = PROVIDER + '/' + quote(name, safe='') + '/healthcheck?' + query
+    target = 'https://www.google.com/generate_204?ip_list_publish=1'
+    query = urlencode(dict(url=target, timeout=3000, expected=204))
+    path = PROVIDER + '/' + quote(name, safe='')
     try:
-        return guard.api(path, sock=str(sock)).get('delay', 0) > 0
-    except OSError:
+        previous = guard.api(path, sock=str(sock)).get('extra', {}).get(target, {}).get('history') or []
+        delay = guard.api(path + '/healthcheck?' + query, sock=str(sock)).get('delay', 0)
+        state = guard.api(path, sock=str(sock))['extra'][target]
+        latest = state['history'][-1]
+        # Mihomo can return a numeric delay on unexpected HTTP status.
+        return (delay > 0 and state['alive'] is True and latest['delay'] == delay
+                and (not previous or latest['time'] != previous[-1]['time']))
+    except (OSError, KeyError, IndexError, TypeError):
         return False
 
 
@@ -150,13 +157,13 @@ def apply(mode, region='all'):
             protocol, country = group.split('-')
             if region not in ('all', country):
                 continue
-            ranked = result['rankings'][protocol][country]['unicom']
+            ranked = result['rankings'][protocol].get(country, {}).get('unicom', [])
             sampled = [r for r in result['measurements'] if r['key'] == group]
             if ranked and sampled and sampled[0]['current'] == current:
                 allowed = {r['ip'] for r in sampled if r.get('verified') and r.get('exit') == country}
                 if len(ranked) > 3 or not set(ranked) <= allowed:
                     raise ValueError('invalid ranking')
-                pool[group] = ranked
+                pool[group] = [ip for ip in ranked if not any(r['ip'] == ip and r.get('imported') for r in sampled)]
                 node['server'] = ranked[0]
         elif mode == group:
             choices = pool.get(group, [])
@@ -193,7 +200,7 @@ def apply(mode, region='all'):
             protocol, country = group.split('-')
             if region not in ('all', country) or name not in old:
                 continue
-            ranked = result['rankings'][protocol][country]['unicom']
+            ranked = result['rankings'][protocol].get(country, {}).get('unicom', [])
             if not ranked or ranked[0] != ip:
                 continue
         elif mode != group or name not in changed:

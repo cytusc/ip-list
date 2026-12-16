@@ -38,8 +38,46 @@ func TestPublishedNodes(t *testing.T) {
 	}
 	delete(nodes["JP"], "telecom")
 	save()
+	if got := readPublishedNodes(path, "vless"); got == nil || len(got.Nodes["JP"]) != 1 {
+		t.Fatal("verified single-carrier region should remain visible")
+	}
+	nodes["JP"]["unknown"] = "1.1.1.1"
+	save()
 	if readPublishedNodes(path, "vless") != nil {
-		t.Fatal("partial snapshot should be unknown")
+		t.Fatal("unknown carrier should be rejected")
+	}
+}
+
+func TestPreferredBlacklistCheck(t *testing.T) {
+	app := paginationApp(t)
+	t.Setenv("CONTROL_INTERNAL_TOKEN", "test-only")
+	t.Setenv("URLTEST_NODES", "")
+	if _, err := app.db.Exec(context.Background(), "INSERT INTO ip_blacklist(ip) VALUES('1.1.1.1'),('8.8.8.8')"); err != nil {
+		t.Fatal(err)
+	}
+	handler := app.InternalHandler()
+	for _, tc := range []struct {
+		query string
+		token string
+		code  int
+	}{
+		{"?check_ip=1.1.1.1&check_ip=9.9.9.9&check_ip=1.1.1.1", "test-only", 200},
+		{"?check_ip=1.1.1.1", "", 401},
+		{"?check_ip=1.1.1.1/16", "test-only", 422},
+		{"?" + strings.Repeat("check_ip=1.1.1.1&", 65), "test-only", 422},
+		{"?check_ip=", "test-only", 422},
+	} {
+		req := httptest.NewRequest("GET", "/available-ips/preferred"+tc.query, nil)
+		req.Header.Set("X-Internal-Auth", tc.token)
+		req.Header.Set("X-Internal-User-ID", "preferred-reader")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != tc.code {
+			t.Fatalf("%s: got %d %s", tc.query, w.Code, w.Body.String())
+		}
+		if w.Code == 200 && strings.TrimSpace(w.Body.String()) != `{"blocked":["1.1.1.1"],"checked":["1.1.1.1","9.9.9.9"]}` {
+			t.Fatal(w.Body.String())
+		}
 	}
 }
 
@@ -163,7 +201,7 @@ func TestPreferredWorkflow(t *testing.T) {
 		call("results", token, vmess, 409)
 		call("results?protocol=vmess", token, vmess, 200)
 	}
-	if got := call("?protocol=vmess", "", nil, 200); !strings.Contains(got, `"HK":{"telecom":["1.1.1.2"],"unicom":["1.1.1.1"]}`) || strings.Contains(got, "vmess://") {
+	if got := call("?protocol=vmess", "", nil, 200); !strings.Contains(got, `"HK":{"telecom":[],"unicom":[]}`) || strings.Contains(got, "vmess://") {
 		t.Fatal(got)
 	}
 	exec(`UPDATE vmess_urltest_results SET assigned_at=now()-interval '31 minutes'`)
@@ -179,9 +217,9 @@ func TestPreferredWorkflow(t *testing.T) {
 	if strings.Contains(result, `"all":`) {
 		t.Fatal(result)
 	}
-	for _, expected := range []string{`"HK":{"telecom":["1.1.1.2"],"unicom":["1.1.1.2"]}`,
-		`"GB":{"telecom":["1.1.1.3"],"unicom":["1.1.1.3"]}`,
-		`"US":{"telecom":["1.1.1.4"],"unicom":[]}`, `"SG":{"telecom":["1.1.1.5"],"unicom":["1.1.1.5"]}`} {
+	for _, expected := range []string{`"HK":{"telecom":[],"unicom":[]}`,
+		`"GB":{"telecom":[],"unicom":[]}`,
+		`"US":{"telecom":[],"unicom":[]}`, `"SG":{"telecom":[],"unicom":[]}`} {
 		if !strings.Contains(result, expected) {
 			t.Fatalf("missing %s in %s", expected, result)
 		}
@@ -216,7 +254,7 @@ func TestPreferredWorkflow(t *testing.T) {
 	claim(tokens[0], 0)
 	exec(`UPDATE urltest_results SET measured_at=now()-interval '7 hours' WHERE ip='1.1.1.1'`)
 	claim(tokens[0], 1)
-	if got := call("?country=HK", "", nil, 200); !strings.Contains(got, `"telecom":["1.1.1.2"]`) {
+	if got := call("?country=HK", "", nil, 200); !strings.Contains(got, `"telecom":[]`) {
 		t.Fatal(got)
 	}
 	exec(`INSERT INTO ip_blacklist(ip) VALUES('1.1.1.1');
@@ -268,30 +306,32 @@ func TestPreferredWorkflow(t *testing.T) {
 	exec(`DELETE FROM ip_blacklist WHERE ip='192.0.2.1'`)
 	call("results?quality=entry", tokens[0], batch, 200)
 	call("results?quality=entry", tokens[0], batch, 409)
-	exec(`UPDATE route_quality SET measured_at=now()-interval '30 days'; UPDATE urltest_results SET assigned_at=now()-interval '2 days' WHERE ip='192.0.2.1'`)
-	claim(tokens[0], 0)
-	check := func(online bool) {
+	check := func(online, eligible, fresh, verified bool) {
 		t.Helper()
 		got := call("?country=HK", "", nil, 200)
 		var response struct {
 			Quality map[string]map[string]struct {
 				qualitySummary
-				Online  bool
-				Success float64 `json:"success_rate"`
+				Online   bool
+				Fresh    bool
+				Verified bool    `json:"http_204_verified"`
+				Success  float64 `json:"success_rate"`
 			}
 		}
 		if err := json.Unmarshal([]byte(got), &response); err != nil {
 			t.Fatal(err)
 		}
 		profile := response.Quality["192.0.2.1"]["telecom"]
-		if profile.Online != online || profile.Success != 0.8 || profile.Ping95 != 40 || profile.URL95 != 50 || profile.Gap95 != 30 || profile.Ping50 != 27.5 || profile.Speed != 6 || strings.Contains(got, `"telecom":["192.0.2.1"]`) != online {
+		if profile.Online != online || profile.Fresh != fresh || profile.Verified != verified ||
+			profile.Success != 0.8 || profile.Ping95 != 40 || profile.URL95 != 50 || profile.Gap95 != 30 || profile.Ping50 != 27.5 || profile.Speed != 6 ||
+			strings.Contains(got, `"telecom":["192.0.2.1"]`) != eligible {
 			t.Fatal(got)
 		}
 	}
-	check(false)
 	exec(`UPDATE latency_probes SET last_seen=now(); INSERT INTO latency_probe_results(probe_id,ip,success,checked_at) SELECT id,'192.0.2.1',true,now() FROM latency_probes WHERE name='SECONDARY'`)
-	check(true)
-	exec(`UPDATE route_quality SET recheck_requested=true`)
+	check(true, false, true, false)
+	exec(`UPDATE route_quality SET measured_at=now()-interval '30 days'; UPDATE urltest_results SET assigned_at=now()-interval '2 days' WHERE ip='192.0.2.1'`)
+	check(true, false, false, false)
 	claim(tokens[0], 0)
 	for _, valid := range []bool{false, true} {
 		if err := json.Unmarshal([]byte(call("claim?quality=entry", tokens[0], nil, 200)), &entryTask); err != nil || len(entryTask.Targets) != 1 || !entryTask.Targets[0].Quality {
@@ -299,7 +339,7 @@ func TestPreferredWorkflow(t *testing.T) {
 		}
 		sample := URLTestSample{IP: "192.0.2.1", Quality: &QualityMeasurements{Pairs: make([]QualityPair, 5), Failures: &QualityFailures{NoReply: 3, URLTest: 2}}}
 		if valid {
-			sample.Quality = &QualityMeasurements{Pairs: measurements.Pairs}
+			sample.Quality = &QualityMeasurements{HTTP204: true, Pairs: measurements.Pairs}
 		}
 		call("results?quality=entry", tokens[0], URLTestReport{entryTask.Batch, []URLTestSample{sample}}, 200)
 		if !valid {
@@ -309,13 +349,17 @@ func TestPreferredWorkflow(t *testing.T) {
 				t.Fatal("zero pairs retried too early", err, retry)
 			}
 		}
-		check(true)
+		check(true, valid, valid, valid)
 		exec(`UPDATE urltest_results SET assigned_at=now()-interval '2 days' WHERE ip='192.0.2.1'`)
 	}
 	var pending bool
 	if err := app.db.QueryRow(ctx, `SELECT recheck_requested OR measured_at<now()-interval '1 day' FROM route_quality`).Scan(&pending); err != nil || pending {
 		t.Fatal(err, pending)
 	}
+	exec(`UPDATE route_quality SET measured_at=measured_at+interval '1 second'`)
+	check(true, false, true, false)
+	exec(`UPDATE route_quality SET measured_at=http_204_at`)
+	check(true, true, true, true)
 	exec(`UPDATE route_quality SET downloads=0,speed_mib_s=NULL`)
 	var before, after string
 	snapshot := func(dest *string) {
@@ -353,7 +397,7 @@ func TestPreferredWorkflow(t *testing.T) {
 		t.Fatal(err, ok, before, after)
 	}
 	exec(`INSERT INTO latency_probe_results(probe_id,ip,success,checked_at) SELECT id,'192.0.2.1',false,now() FROM latency_probes WHERE name='SECONDARY'`)
-	check(false)
+	check(false, false, true, true)
 	exec(`UPDATE node_test_samples SET share_uri=share_uri||'&serviceName=new' WHERE name='hk'`)
 	if got := call("?country=HK", "", nil, 200); strings.Contains(got, "192.0.2.1") {
 		t.Fatal(got)
@@ -404,7 +448,7 @@ func TestPreferredWorkflow(t *testing.T) {
 	}
 	report = URLTestReport{Batch: first.Batch}
 	for _, target := range first.Targets {
-		report.Samples = append(report.Samples, URLTestSample{IP: target.IP, Quality: &QualityMeasurements{Pairs: measurements.Pairs}})
+		report.Samples = append(report.Samples, URLTestSample{IP: target.IP, Quality: &QualityMeasurements{HTTP204: true, Pairs: measurements.Pairs}})
 	}
 	call("results?quality=pool", tokens[0], report, 200)
 	if got := call("?country=HK", "", nil, 200); strings.Count(got, `"downloads":0`) != 4 {
@@ -418,8 +462,8 @@ func TestPreferredWorkflow(t *testing.T) {
 	}
 	missed := URLTestSample{IP: second.Targets[0].IP, Quality: &QualityMeasurements{Pairs: make([]QualityPair, 5)}}
 	call("results?quality=pool", tokens[0], URLTestReport{second.Batch, []URLTestSample{missed}}, 200)
-	if got := call("?country=HK", "", nil, 200); !strings.Contains(got, `"telecom":["192.0.2.13"]`) {
-		t.Fatal("failed profiling lost ordinary result", got)
+	if got := call("?country=HK", "", nil, 200); !strings.Contains(got, `"telecom":[]`) {
+		t.Fatal("ordinary delay must not replace missing 204 evidence", got)
 	}
 	poolClaim("", 0)
 	failure := URLTestSample{IP: download.Targets[0].IP, Quality: &QualityMeasurements{SpeedOnly: true, Speeds: []float64{0, 0, 0}}}
@@ -475,5 +519,77 @@ func TestEntryQuality(t *testing.T) {
 		if _, valid := got.summarize(); valid {
 			t.Fatal("invalid failure counts accepted", failures)
 		}
+	}
+}
+
+func TestPreferredScoreBalancesLatencyGapAndFailures(t *testing.T) {
+	app := paginationApp(t)
+	var best string
+	if err := app.db.QueryRow(context.Background(), `
+ SELECT name FROM (VALUES
+ ('many failures',70.,90.,40.,3),
+ ('large gap',60.,300.,240.,5),
+ ('all slow',500.,510.,10.,5),
+ ('balanced',62.,150.,88.,5)
+ ) q(name,ping_p95_ms,urltest_p95_ms,gap_p95_ms,paired)
+ ORDER BY `+qualityScoreSQL+` LIMIT 1`).Scan(&best); err != nil || best != "balanced" {
+		t.Fatal(best, err)
+	}
+}
+
+func TestPreferredRenewalShortlistBound(t *testing.T) {
+	app := paginationApp(t)
+	ctx := context.Background()
+	token := strings.Repeat("x", 40)
+	for _, line := range []string{"PRIMARY", "SECONDARY"} {
+		var id string
+		if err := app.db.QueryRow(ctx, "INSERT INTO latency_probes(name,token_hash) VALUES($1,$2) RETURNING id::text",
+			line, probeTokenHash(token+line)).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PING_TIER_"+line+"_PROBE_ID", id)
+	}
+	t.Setenv("URLTEST_NODES", `{"HK":"hk.example.org"}`)
+	if _, err := app.db.Exec(ctx, `
+ INSERT INTO node_test_samples(name,share_uri)
+ VALUES('hk','vless://test@hk.example.org:443?type=grpc&security=tls&sni=hk.example.org');
+ INSERT INTO available_ip_snapshot(ip,country)
+ SELECT ('203.0.114.'||x)::inet,'HK' FROM generate_series(1,12) x;
+ INSERT INTO route_quality(probe_id,ip,protocol,node_hash,measured_at,http_204_at,
+ paired,ping_p50_ms,ping_p95_ms,urltest_p50_ms,urltest_p95_ms,gap_p50_ms,gap_p95_ms,downloads)
+ SELECT p.id,s.ip,'vless',n.config_hash,now()-interval '25 hours',now()-interval '25 hours',
+ 5,20,25,30,50+(s.ip-'203.0.114.0'::inet),10,25,0
+ FROM latency_probes p CROSS JOIN available_ip_snapshot s CROSS JOIN node_proxy_samples n
+ WHERE p.name='SECONDARY'`); err != nil {
+		t.Fatal(err)
+	}
+	app.publishedNodesPath = filepath.Join(t.TempDir(), "published.json")
+	if err := os.WriteFile(app.publishedNodesPath, []byte(`{"verified_at":"2026-12-14T08:00:00Z","nodes":{"vless":{"HK":{"telecom":"203.0.114.10"}}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(n int) []URLTestTarget {
+		t.Helper()
+		req := httptest.NewRequest("POST", "/probe-agent/urltest/claim?quality=pool", nil)
+		req.Header.Set("Authorization", "Bearer "+token+"SECONDARY")
+		w := httptest.NewRecorder()
+		app.InternalHandler().ServeHTTP(w, req)
+		var task URLTestTask
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &task) != nil || len(task.Targets) != n {
+			t.Fatal(w.Code, w.Body.String())
+		}
+		return task.Targets
+	}
+	targets := claim(4)
+	for i, ip := range []string{"203.0.114.10", "203.0.114.1", "203.0.114.2", "203.0.114.3"} {
+		if targets[i].IP != ip || !targets[i].Quality {
+			t.Fatal(targets)
+		}
+	}
+	claim(0)
+	if _, err := app.db.Exec(ctx, `UPDATE route_quality SET recheck_requested=true WHERE ip='203.0.114.12'`); err != nil {
+		t.Fatal(err)
+	}
+	if targets := claim(1); targets[0].IP != "203.0.114.12" {
+		t.Fatal(targets)
 	}
 }

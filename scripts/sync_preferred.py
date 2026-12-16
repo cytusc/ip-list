@@ -8,12 +8,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 REGIONS = {"HK": "香港", "GB": "英国", "SG": "新加坡", "JP": "日本", "US": "美国"}
 LINES = {"telecom": "电信", "unicom": "联通"}
+PROTOCOLS = ("vless", "vmess")
+PREFERRED_API = "http://127.0.0.1:3000/api/available-ips/preferred"
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -65,13 +67,8 @@ def encode(template, name, ip):
     return uri._replace(netloc=uri.netloc + ip + ":" + str(port), fragment=quote(name, safe="")).geturl()
 
 
-def rewrite(content, code, rankings):
-    rows = content.splitlines()
-    replacements = {}
-    entries = {}
-    for protocol in ("vless", "vmess"):
-        countries = rankings[protocol]
-        entries[protocol] = {}
+def templates(rows, code):
+    for protocol in PROTOCOLS:
         indices = [index for index, row in enumerate(rows) if row.startswith(protocol + "://")]
         check(len(indices) in (1, 2), "unexpected template count")
         previous = {}
@@ -80,44 +77,93 @@ def rewrite(content, code, rankings):
             if protocol == "vless":
                 template = template, urlsplit(rows[index]).port
             base, _, suffix = name.rpartition("-")
-            if len(indices) == 1:
-                check(suffix not in LINES.values(), "incomplete carrier pair")
-                base = name
-            else:
-                check(suffix in LINES.values() and suffix not in previous, "unexpected carrier pair")
+            if suffix in LINES.values():
+                check(suffix not in previous, "unexpected carrier pair")
                 previous[suffix] = address(server)
+            else:
+                check(len(indices) == 1, "unexpected carrier pair")
+                base = name
             if index == indices[0]:
                 original = base, template
             check((base, template) == original, "carrier templates differ")
+        yield protocol, indices, base, template, previous
+
+
+def choices(countries, code, key):
+    ranked = countries.get(code, {}).get(key, [])
+    check(isinstance(ranked, list) and len(ranked) <= 1, "invalid ranking")
+    return [address(ip) for ip in ranked]
+
+
+class PolicyHold(ValueError):
+    pass
+
+
+class SyncIncomplete(ValueError):
+    pass
+
+
+def rewrite(content, code, rankings, blocked=frozenset()):
+    rows = content.splitlines()
+    replacements = {}
+    entries = {}
+    for protocol, indices, base, template, previous in templates(rows, code):
+        countries = rankings[protocol]
+        entries[protocol] = {}
         for index in indices:
             replacements[index] = []
         for key, label in LINES.items():
-            ranked = countries[code][key]
-            fallback = countries["HK"][key]
-            check(isinstance(ranked, list) and isinstance(fallback, list), "invalid ranking")
+            ranked = [ip for ip in choices(countries, code, key) if ip not in blocked]
+            fallback = [ip for ip in choices(countries, "HK", key) if ip not in blocked]
+            incumbent = previous.get(label)
+            home = key == "unicom" and countries.get(code, {}).get("home_managed")
             if ranked:
-                ip, source = address(ranked[0]), code
-            elif label in previous:
-                ip, source = previous[label], "keep"
+                ip, source = ranked[0], code
+            elif incumbent and incumbent not in blocked:
+                ip, source = incumbent, "keep"
+            elif fallback and (not home or incumbent in blocked):
+                ip, source = fallback[0], "HK"
+            elif incumbent in blocked or previous:
+                # Do not include a denied address in a new payload. A surviving
+                # carrier retains the template so this lane can be restored later.
+                continue
             else:
-                check(key != "unicom" or not countries[code].get("home_managed"), "missing home entry")
-                check(fallback, "no initial carrier IP")
-                ip, source = address(fallback[0]), "HK"
+                raise PolicyHold("no initial carrier IP")
             entries[protocol][key] = ip, source
             replacements[indices[0]].append(encode(template, base + "-" + label, ip))
+        if not entries[protocol]:
+            raise PolicyHold("no allowed carrier left; keeping template untouched")
     result = "\n".join(line for index, row in enumerate(rows) for line in replacements.get(index, [row]))
     return result, entries
 
 
+def preferred_query(query):
+    token = os.environ.get("PREFERRED_IP_TOKEN", "")
+    check(len(token) >= 32 and all(33 <= ord(c) <= 126 for c in token), "missing preferred token")
+    return json.loads(fetch(PREFERRED_API + "?" + urlencode(query, doseq=True),
+                            {"Authorization": "Bearer " + token}))
+
+
+def blocked_addresses(ips):
+    if not ips:
+        return set()
+    data = preferred_query({"check_ip": sorted(ips)})
+    checked, blocked = data["checked"], data["blocked"]
+    check(isinstance(checked, list) and len(checked) == len(ips) and set(checked) == ips
+          and isinstance(blocked, list) and set(blocked) <= ips, "incomplete blacklist check")
+    return set(blocked)
+
+
 def preferred():
-    token = os.environ["PREFERRED_IP_TOKEN"]
-    check(len(token) >= 32, "missing preferred token")
     rankings = {}
-    for protocol in ("vless", "vmess"):
-        data = json.loads(fetch("http://127.0.0.1:3000/api/available-ips/preferred?protocol=" + protocol,
-                                {"Authorization": "Bearer " + token}))
-        check(data.get("protocol") == protocol, "unexpected ranking protocol")
-        rankings[protocol] = data["countries"]
+    for protocol in PROTOCOLS:
+        try:
+            data = preferred_query({"protocol": protocol})
+            check(data.get("protocol") == protocol and isinstance(data.get("countries"), dict), "unexpected ranking")
+            rankings[protocol] = data["countries"]
+        except (OSError, ValueError, KeyError):
+            print(f"{protocol} ranking unavailable; checking existing entries", file=sys.stderr)
+            rankings[protocol] = {}
     return rankings
 
 
@@ -130,34 +176,73 @@ def sync(rankings, apply, snapshot=None):
         check(response["status"] == "success", "Sub-Store rejected request")
         return response.get("data")
 
-    pending = {}
-    published = {"vless": {}, "vmess": {}}
+    baseline = {}
+    candidates = set()
     for code, region in REGIONS.items():
         name = region + "优选"
         item = sub(name)
         check(item["source"] == "local" and item["name"] == name, "unexpected subscription")
-        content, entries = rewrite(item["content"], code, rankings)
+        baseline[code] = item
+        for _, _, _, _, previous in templates(item["content"].splitlines(), code):
+            candidates.update(previous.values())
+        for protocol in PROTOCOLS:
+            for line in LINES:
+                candidates.update(choices(rankings[protocol], code, line))
+                candidates.update(choices(rankings[protocol], "HK", line))
+    blocked = blocked_addresses(candidates)
+    pending = {}
+    unconfirmed = {}
+    failures = []
+    published = {protocol: {} for protocol in PROTOCOLS}
+
+    def record(code, entries):
         for protocol, lines in entries.items():
             published[protocol][code] = {line: ip for line, (ip, _) in lines.items()}
+
+    for code, item in baseline.items():
+        try:
+            content, entries = rewrite(item["content"], code, rankings, blocked)
+        except PolicyHold as error:
+            unconfirmed[code] = "policy_hold"
+            print(code, "not written; upstream entries not revoked:", error, flush=True)
+            continue
         if content != item["content"]:
-            pending[name] = item, content
-        print(code, entries, "update" if name in pending else "unchanged", flush=True)
+            pending[code] = item, content, entries
+        else:
+            record(code, entries)
+        print(code, entries, "update" if code in pending else "unchanged", flush=True)
     if not apply:
         return
-    for name, (item, content) in pending.items():
-        check(sub(name) == item, "subscription changed during sync")
+    for code, (item, content, entries) in pending.items():
+        name = item["name"]
+        ips = {ip for lines in entries.values() for ip, _ in lines.values()}
         try:
-            sub(name, {"name": name, "content": content})
-        except (OSError, ValueError):
-            if sub(name)["content"] != content:
-                raise
-        check(sub(name)["content"] == content, "subscription verification failed")
+            check(sub(name) == item, "subscription changed during sync")
+            if blocked_addresses(ips):
+                unconfirmed[code] = "blacklist_changed"
+                print(code, "not written; blacklist changed before write", flush=True)
+                continue
+            try:
+                sub(name, {"name": name, "content": content})
+            except (OSError, ValueError):
+                # The request may have landed even when its response was lost.
+                pass
+            check(sub(name)["content"] == content, "subscription verification failed")
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            unconfirmed[code] = "write_unconfirmed"
+            failures.append(error)
+            print(code, "write not verified:", type(error).__name__, file=sys.stderr, flush=True)
+            continue
+        record(code, entries)
     if snapshot:
         with NamedTemporaryFile(mode="w", dir=snapshot.parent, delete=False) as output:
-            json.dump(dict(verified_at=datetime.now(timezone.utc).isoformat(), nodes=published), output)
+            json.dump(dict(verified_at=datetime.now(timezone.utc).isoformat(), nodes=published,
+                           unconfirmed_regions=unconfirmed), output)
         temp = Path(output.name)
         temp.chmod(0o644)
         temp.replace(snapshot)
+    if failures:
+        raise SyncIncomplete("one or more regional updates could not be verified") from failures[0]
 
 
 if __name__ == "__main__":
@@ -168,6 +253,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         sync(json.load(sys.stdin) if args.stdin else preferred(), args.apply, args.snapshot)
+    except SyncIncomplete:
+        print("preferred sync incomplete: consult regional results", file=sys.stderr)
+        sys.exit(2 if args.snapshot else 1)
     except Exception as error:
         detail = error.code if isinstance(error, HTTPError) else type(error).__name__
         sys.exit(f"preferred sync failed: {detail}")

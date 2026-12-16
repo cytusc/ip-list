@@ -28,7 +28,7 @@ def read_local(protocol):
     if response.status != 200:
         raise RuntimeError(f"preferred API status {response.status}")
     data = json.load(response)
-    if data.get("protocol") != protocol:
+    if data.get("protocol") != protocol or not isinstance(data.get("countries"), dict):
         raise ValueError("unexpected ranking protocol")
     return data["countries"]
 
@@ -53,9 +53,9 @@ def rankings(home):
         try:
             countries = read_local(protocol)
         except (OSError, HTTPException, RuntimeError, ValueError, KeyError):
-            if not measured:
+            if not home:
                 raise
-            print("local ranking unavailable, retaining Telecom entries", file=sys.stderr)
+            print("local ranking unavailable, checking existing Telecom entries", file=sys.stderr)
             countries = {}
         if home:
             for code in ("HK", "JP", "SG", "GB", "US"):

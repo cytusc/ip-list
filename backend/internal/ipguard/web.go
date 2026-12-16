@@ -160,7 +160,7 @@ func (a *app) routes() http.Handler {
 	mux.Handle("POST /nodes/import", a.protected(http.HandlerFunc(a.importNodes)))
 	mux.Handle("GET /available-ips/links", a.protected(http.HandlerFunc(a.generateIPLinks)))
 	mux.Handle("POST /available-ips/speed-test", a.protected(http.HandlerFunc(a.speedTestAvailableIP)))
-	a.registerPreferredIPs(mux)
+	a.registerPreferredIPs(mux, a.protected)
 	mux.Handle("GET /available-ips/location", a.protected(http.HandlerFunc(a.availableIPLocation)))
 	mux.Handle("PUT /available-ips/location", a.protected(http.HandlerFunc(a.saveIPLocationOverride)))
 	mux.Handle("DELETE /available-ips/location", a.protected(http.HandlerFunc(a.deleteIPLocationOverride)))
@@ -256,6 +256,10 @@ func dbError(w http.ResponseWriter, err error) {
 	apiError(w, 503, "数据库暂时不可用，请稍后重试", nil)
 }
 func (a *app) protected(next http.Handler) http.Handler {
+	return a.withAuthentication(next, true)
+}
+
+func (a *app) withAuthentication(next http.Handler, allowSession bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// The Rust control plane authenticates the browser and forwards a
 		// short-lived internal assertion. Direct visitors cannot forge it
@@ -271,6 +275,10 @@ func (a *app) protected(next http.Handler) http.Handler {
 			}
 			current := user{ID: id, Username: username}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userContextKey{}, current)))
+			return
+		}
+		if !allowSession {
+			apiError(w, 401, "内部认证无效", nil)
 			return
 		}
 		id := a.sessions.GetString(r.Context(), "user_id")

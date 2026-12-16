@@ -58,15 +58,18 @@ class PreferredTest(unittest.TestCase):
         after = json.dumps(dict(status="success", data=dict(item, content=content)))
         with TemporaryDirectory() as directory, patch.object(sync, "REGIONS", {"JP": "日本"}), \
                 patch.dict(sync.os.environ, SUB_STORE_API="https://sub.bycn.de/test"), \
+                patch.object(sync, "blocked_addresses", return_value=set()), \
                 patch.object(sync, "fetch", side_effect=[before, before, after, after, before, before, after, before]):
             path = Path(directory) / "nodes.json"
             sync.sync(self.countries, True, path)
             saved = path.read_bytes()
             self.assertNotIn(b"uuid", saved)
             self.assertEqual(json.loads(saved)["nodes"]["vmess"]["JP"]["unicom"], "8.8.4.4")
-            with self.assertRaisesRegex(ValueError, "verification failed"):
+            with self.assertRaises(sync.SyncIncomplete):
                 sync.sync(self.countries, True, path)
-            self.assertEqual(path.read_bytes(), saved)
+            reconciled = json.loads(path.read_bytes())
+            self.assertEqual(reconciled["nodes"]["vmess"], {})
+            self.assertEqual(reconciled["unconfirmed_regions"], {"JP": "write_unconfirmed"})
 
     def test_home_controls_unicom_only(self):
         content, _ = sync.rewrite(self.content, "JP", self.countries)
@@ -86,10 +89,77 @@ class PreferredTest(unittest.TestCase):
         original = dict(name="日本优选", source="local", content=self.content)
         with patch.object(sync, "REGIONS", {"JP": "日本"}), \
                 patch.dict(sync.os.environ, SUB_STORE_API="https://sub.bycn.de/test"), \
+                patch.object(sync, "blocked_addresses", return_value=set()), \
                 patch.object(sync, "fetch", side_effect=[
                     json.dumps(dict(status="success", data=item))
                     for item in (original, dict(original, content="edited"))
                 ]) as fetch:
-            with self.assertRaisesRegex(ValueError, "changed"):
+            with self.assertRaisesRegex(sync.SyncIncomplete, "could not be verified"):
                 sync.sync(self.countries, True)
             self.assertEqual(fetch.call_count, 2)
+
+    def test_source_failure_never_reuses_denied_incumbent(self):
+        current, _ = sync.rewrite(self.content, "JP", self.countries)
+        with patch.object(reader, "read_local", side_effect=OSError), \
+                patch.object(reader, "home_rankings", side_effect=TimeoutError):
+            unavailable = reader.rankings(True)
+        result, plan = sync.rewrite(current, "JP", unavailable, {"8.8.4.4"})
+        self.assertEqual(plan["vless"]["unicom"], ("8.8.8.8", "keep"))
+        self.assertEqual(plan["vmess"], {"telecom": ("1.0.0.1", "keep")})
+        self.assertEqual(sync.rewrite(result, "JP", unavailable)[0], result)
+        restored, next_plan = sync.rewrite(result, "JP", self.countries)
+        self.assertEqual(restored, current)
+        self.assertEqual(next_plan["vmess"]["unicom"][0], "8.8.4.4")
+
+    def test_blocked_home_ranking_does_not_override_allowed_incumbent(self):
+        current, _ = sync.rewrite(self.content, "JP", self.countries)
+        self.countries["vmess"]["JP"].update(unicom=["9.9.9.9"], home_managed=True)
+        result, plan = sync.rewrite(current, "JP", self.countries, {"9.9.9.9"})
+        self.assertEqual(plan["vmess"]["unicom"], ("8.8.4.4", "keep"))
+        self.assertEqual(result, current)
+
+    def two_regions(self):
+        initial = json.dumps(dict(status="success", data=dict(name="日本优选", source="local", content=self.content)))
+        hk_content = self.content.replace("jp.example.org", "hk.example.org")
+        rows = hk_content.splitlines()
+        vmess = json.loads(base64.b64decode(rows[-1][8:]))
+        vmess["host"] = "tunnel-hk.example.org"
+        rows[-1] = "vmess://" + base64.b64encode(json.dumps(vmess).encode()).decode()
+        hk_content = "\n".join(rows)
+        for protocol, telecom in (("vmess", "1.0.0.1"), ("vless", "1.1.1.1")):
+            self.countries[protocol]["HK"]["telecom"] = [telecom]
+        accepted, _ = sync.rewrite(hk_content, "HK", self.countries)
+        item = dict(name="香港优选", source="local", content=hk_content)
+        hk = json.dumps(dict(status="success", data=item))
+        after = json.dumps(dict(status="success", data=dict(item, content=accepted)))
+        return initial, hk, after
+
+    def test_actual_write_set_is_rechecked_and_other_region_continues(self):
+        initial, hk, after = self.two_regions()
+        with TemporaryDirectory() as directory, patch.object(sync, "REGIONS", {"JP": "日本", "HK": "香港"}), \
+                patch.dict(sync.os.environ, SUB_STORE_API="https://sub.bycn.de/test"), \
+                patch.object(sync, "blocked_addresses", side_effect=[set(), {"8.8.8.8"}, set()]) as check, \
+                patch.object(sync, "fetch", side_effect=[initial, hk, initial, hk, after, after]) as fetch:
+            path = Path(directory) / "nodes.json"
+            sync.sync(self.countries, True, path)
+            self.assertEqual(check.call_count, 3)
+            self.assertEqual(sum(bool(call.kwargs.get("patch")) for call in fetch.call_args_list), 1)
+            self.assertEqual(set(json.loads(path.read_bytes())["nodes"]["vmess"]), {"HK"})
+
+    def test_partial_write_publishes_only_successfully_read_back_region(self):
+        initial, hk, after = self.two_regions()
+        with TemporaryDirectory() as directory, patch.object(sync, "REGIONS", {"HK": "香港", "JP": "日本"}), \
+                patch.dict(sync.os.environ, SUB_STORE_API="https://sub.bycn.de/test"), \
+                patch.object(sync, "blocked_addresses", return_value=set()), \
+                patch.object(sync, "fetch", side_effect=[hk, initial, hk, after, after, initial, OSError(), initial]):
+            path = Path(directory) / "nodes.json"
+            with self.assertRaises(sync.SyncIncomplete):
+                sync.sync(self.countries, True, path)
+            snapshot = json.loads(path.read_bytes())
+            self.assertEqual(set(snapshot["nodes"]["vmess"]), {"HK"})
+            self.assertEqual(snapshot["unconfirmed_regions"], {"JP": "write_unconfirmed"})
+
+    def test_incomplete_blacklist_reply_cannot_write(self):
+        with patch.object(sync, "preferred_query", return_value={"checked": [], "blocked": []}):
+            with self.assertRaisesRegex(ValueError, "incomplete blacklist"):
+                sync.blocked_addresses({"1.1.1.1"})

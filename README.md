@@ -90,11 +90,11 @@ URLTest 结果提交遇到超时、EOF 或 HTTP 5xx 时，在三分钟租约剩�
 
 升级前备份数据库并停旧 worker，再用新版本运行 `ipguard-worker -init` 并启动新 worker。迁移会删除 `latency_probe_rollups.id` 及对应的自增序列和主键索引，保留原有五列唯一约束和汇总数据。旧版历史压缩依赖该列，回退旧二进制前须恢复该列。两条线路都要升级到 `npm run probe:build` 生成的 Go 探针，使用 HTTPS 地址并以常驻模式运行。新版探针每批最多 4 个任务并发执行，租约 3 分钟。旧探针每批最多 16 个任务，不生成新档案。
 
-新版探针用 `quality=pool` 从现有可用池每批领取最多 4 个公网 IPv4，按地区匹配协议模板，排除黑名单，已有普通结果也能建档。已有档案直接复用，除非请求复评。上报时再次检查入口、模板和批次。实际连接使用入口 IP，保留模板的 Host、SNI 和协议参数。仅旧版 `quality=entry` 使用 `URLTEST_QUALITY_ENTRY` 指定单个入口。
+新版探针用 `quality=pool` 从现有可用池每批领取最多 4 个公网 IPv4，按地区匹配协议模板，排除黑名单，已有普通结果也能建档。上报时再次检查入口、模板和批次。实际连接使用入口 IP，保留模板的 Host、SNI 和协议参数。已发布入口优先，每个协议、每条线路另有最多 15 条自动复评候选，每区最多 3 条。其余已建档入口只接受手动复评，不重扫整个历史库。显式 `quality=entry` 仍可通过 `URLTEST_QUALITY_ENTRY` 指定单个入口。
 
-旧探针的普通任务沿用三轮逻辑，同一探针、协议、地区、IP 和配置下，普通成功结果 20 小时后刷新，失败 6 小时后重试，展示有效期 24 小时。3 分钟租约过期后仍复用未到刷新时间的结果。旧单次配对和服务器测速无法推算国内线路分位数，不回填。两种模式均排除黑名单、已退出可用池和模板不匹配的结果。
+旧探针的普通任务沿用三轮逻辑，同一探针、协议、地区、IP 和配置下，普通成功结果 20 小时后刷新，失败 6 小时后重试。3 分钟租约过期后仍复用未到刷新时间的结果。旧上报仍接收，但只有数字延迟不能证明 HTTP 204，也不参与新排名。两种模式均排除黑名单、已退出可用池和模板不匹配的结果。
 
-入口质量按探针、协议、IP、节点配置哈希分别建档。每次采五轮，Ping 失败时跳过该轮 URLTest。至少三组有效配对即保存，分别对 Ping、URLTest、每轮绝对差取中位数和最近秩 P95（三至五个有效值时为最大值）。建档不等待下载。独立测速每份档案最多下载三次，每次最多 32 MiB，取成功下载的中位数，全部失败时网速为空。网速仅作质量展示，不改变 DNS 门槛和优选排序。
+入口质量按探针、协议、IP、节点配置哈希分别建档。每次采五轮，Ping 失败时跳过该轮 URLTest。新版在线探针通过该代理请求 `https://www.google.com/generate_204`，不跟随跳转，只接受实际响应 204。至少三组有效配对即保存，分别对 Ping、URLTest、每轮绝对差取中位数和最近秩 P95（三至五个有效值时为最大值）；成功率的分母始终为五轮。下载独立进行，每份档案最多三次，每次最多 32 MiB，取成功下载的中位数，全部失败时网速为空。网速仅作质量展示，不改变 DNS 门槛和优选排序。
 
 探针在两种协议均无待领取的建档任务时，通知独立协程通过 `quality=pool&speed=only` 领取下载任务，建档循环不等待下载完成。已建档、下载成功数为零、无新版下载诊断且未请求复评时，两个探针和两种协议串行领取，每条档案只自动领取一次。补测只更新网速和下载成功数，保留配对、延迟及原采样时间。领取后中断也不会自动重试。
 
@@ -104,11 +104,11 @@ URLTest 结果提交遇到超时、EOF 或 HTTP 5xx 时，在三分钟租约剩�
 
 用 `psql -f scripts/urltest-leases.sql` 按协议、地区和探针统计池内租约。`active` 为有效租约，`expired_reusable` 为普通结果仍在复用期，`expired_unreported` 和 `expired_stale` 分别表示过期未回报和旧结果已过刷新期。实际可领取量还受节点配置、黑名单和档案约束。
 
-已建档的配置停止周期性 URLTest 和线路下载测速。优选接口额外返回 `quality[IP][telecom|unicom]`，包含 `measured_at`、`paired`、`success_rate`、三项 P50/P95、`downloads`、`download_success_rate`、`speed_mib_s` 和 `online`。排名使用 Ping P95 和差值 P95。探针离线、近期无 ICMP 样本或最新一次失败时暂停该线路入选，恢复后复用档案。修改链接触发新配置评估，切回原配置可复用原档案。该机制只影响在线优选及读取其排名的订阅，独立的服务端测速、DNS 和命令行筛选按原规则运行。
+优选接口的 `quality[IP][telecom|unicom]` 分别返回近期 ICMP 状态 `online`、24 小时有效期 `fresh` 和 HTTP 204 证据 `http_204_verified`。只有三项均满足才可进入排名。旧档案保留展示，复测失败不会延长有效期或把 Ping 正常误当成 URLTest 已恢复。排序分数越低越好：URLTest P95 + 绝对差 P95 + Ping P95 / 4 + 每轮失败 100 ms。该机制不改变独立的服务端连通扫、DNS 或下载门槛。本次数据库新增可空字段 `route_quality.http_204_at`，用于核对证据确实属于当前样本，升级仍需通过容量、备份和迁移预检。
 
 需要手动复评时，数据库管理员按 `probe_id`、`protocol`、`ip`、`node_hash` 定位单条 `route_quality` 记录，将 `recheck_requested` 设为 `true`。配对不足时保留旧档案和复评请求。配对达标即更新延迟并清除标记，保留已有有效网速。
 
-请求 `GET /api/available-ips/preferred` 获取全部已配置地区，或用 `?country=GB` 查询单个地区。每个地区和协议分别返回 `telecom` 和 `unicom` 两个数组，每个数组最多一个 IPv4。每家运营商独立选择 Ping 加绝对差值最低的候选，同分时取 IP 字符串字典序最小者。两家可选中相同或不同的 IP。未配置的地区返回 `countries.HK` 和 `fallback=true`。没有有效候选的运营商返回空数组。查询只读，不触发现场测速或 DNS 更新。
+请求 `GET /api/available-ips/preferred` 获取全部已配置地区，或用 `?country=GB` 查询单个地区。每个地区和协议分别返回 `telecom` 和 `unicom` 两个数组，每个数组最多一个 IPv4。同分时取 IP 字符串字典序最小者。两家可选中相同或不同的 IP。未配置的地区返回 `countries.HK` 和 `fallback=true`。没有有效候选的运营商返回空数组。查询只读，不触发现场测速或 DNS 更新。
 
 默认 `protocol=vless`，查询 VMess 可用 `?protocol=vmess&country=HK`。响应中的 `protocol` 标明结果来源。网页登录会话仍可使用。脚本可通过 HTTPS 携带独立的 `Authorization: Bearer <token>` 请求头，仅授权此 GET 接口。用 `openssl rand -hex 32` 生成随机密钥，在 `/etc/ip-list.env` 设置 `PREFERRED_IP_TOKEN` 并重启 `ip-list-web`。更换令牌或清空后重启即可轮换或撤销。未设置、少于 32 个字符或含空格及非可见 ASCII 字符时禁用令牌鉴权。显式提供无效令牌返回 401，即使同时存在有效会话。不要将密钥放入 URL。
 
@@ -124,13 +124,19 @@ curl -fsS -H "Authorization: Bearer $PREFERRED_IP_TOKEN" "$APP_ORIGIN/api/availa
 
 #### 五地区优选订阅定时更新
 
-`scripts/sync_preferred.py` 只处理香港、英国、新加坡、日本、美国五个名称以「优选」结尾的指定本地订阅。每区原 VLESS 和 VMess 替换成电信、联通各一对，分别取同协议、同运营商排名第一的 IPv4。无候选时保留已有入口，首次缺少时使用香港同协议、同运营商入口。若初次连香港也没有候选，整轮跳过写入。脚本默认预演，传 `--apply` 才会逐个写入并回读。中途失败可能已有部分订阅更新，下次执行会重新比对。
+`scripts/sync_preferred.py` 只处理香港、英国、新加坡、日本、美国五个名称以「优选」结尾的指定本地订阅。出站写入前，使用 `?check_ip=地址&check_ip=地址` 对本地排名、家里云候选和旧入口定向核验中心黑名单（每批最多 64 个）。排名或家里云缺失时，仅保留已确认不在黑名单的旧入口；黑名单核验本身不可用时不发布未经核验的变更。被拒线路没有替补时，有同协议的可用模板则在新内容中省略该线路，否则暂缓该区，不表示撤下上游旧入口。其他地区照常处理。脚本默认预演，传 `--apply` 才会写入并回读。
 
-将 `scripts/sync_preferred.py` 和 `scripts/read_preferred_local.py` 安装到 `/usr/local/lib/ip-list-preferred/`，目录和文件由 root 管理。将 `scripts/systemd/ip-list-preferred.service` 与 `scripts/systemd/ip-list-preferred.timer` 安装到 `/etc/systemd/system/`。在权限为 `0600` 的 `/etc/ip-list-preferred.env` 中设置 `SUB_STORE_API` 为 Sub-Store HTTPS 后端完整基址。默认模式还需在该文件中设置与本机网关一致的 `PREFERRED_IP_TOKEN`。
+将 `scripts/sync_preferred.py` 和 `scripts/read_preferred_local.py` 安装到 `/usr/local/lib/ip-list-preferred/`，目录和文件由 root 管理。将 `scripts/systemd/ip-list-preferred.service` 与 `scripts/systemd/ip-list-preferred.timer` 安装到 `/etc/systemd/system/`。在权限为 `0600` 的 `/etc/ip-list-preferred.env` 中设置 `SUB_STORE_API` 和与本机网关一致的 `PREFERRED_IP_TOKEN`。同机模式也需要该只读令牌做回退及写前安全核验，不向动态用户传递 worker 内部凭据。
 
-与生产服务同机时可安装 `scripts/systemd/ip-list-preferred-local.conf` 到 `/etc/systemd/system/ip-list-preferred.service.d/`。此时只需在专用环境文件设置 `SUB_STORE_API`。预读取进程从 `/etc/ip-list.env` 读取优选令牌，未设置时通过本机 worker 内部认证查询。只把排名结果交给动态用户，任务结束后清除排名文件。执行 `systemctl daemon-reload`、`systemctl enable --now ip-list-preferred.timer` 启用每小时整点和半点更新。用 `journalctl -u ip-list-preferred.service -n 20` 核对结果。
+与生产服务同机时可安装 `scripts/systemd/ip-list-preferred-local.conf` 到 `/etc/systemd/system/ip-list-preferred.service.d/`。预读取进程只把排名结果交给动态用户，任务结束后清除排名文件。更新这些脚本与单元后，先关闭定时写入做预演，确认黑名单只读接口可用后，再恢复原有定时计划。
 
-质量档案按协议读取五区优选订阅最近一次完整核验的入口。升级时需同时更新同机的同步脚本、service 和已安装的 local.conf 并执行 `systemctl daemon-reload`。下一次同步成功后，服务将核验时间及各协议、地区、运营商的 IP 原子发布到 `/run/ip-list-preferred-nodes.json`（root:ipguard，0640）。失败时沿用上次核验结果。主机重启后首次成功同步前显示未知。该记录反映订阅配置，不代表客户端实时流量。
+同步将已回读的地区及尚未确认的地区原子记入 `/run/ip-list-preferred-nodes.json`（root:ipguard，0640）。例如 A 已回读成功、B 写入不确定，A 仍可见，B 标为未完成核验；不会把上次全量快照冒充本次结果。该记录反映订阅配置，不代表客户端实时流量。
+
+#### 家里云额外候选（默认关闭）
+
+只有运营者明确授权测量的网段才能填入服务端 `HOME_SELECTOR_CIDRS`（IPv4 CIDR，逗号或空格分隔）。不能把整家服务商的 ASN 当作授权。配置独立的 `HOME_SELECTOR_TOKEN` 后，`GET /api/home-selector/candidates` 仅返回近 24 小时可用池内、地区匹配且不在黑名单的入口，每区最多 2 个，不返回节点凭据。
+
+家里云可在权限 `0600` 的 `/etc/ip-selector-candidates.env` 设置 `IP_SELECTOR_CANDIDATE_URL=https://<控制站点>/api/home-selector/candidates` 与对应的 `IP_SELECTOR_CANDIDATE_TOKEN`。两项都未配置时，不发起额外请求；候选响应过期或拉取失败时，不引入额外 IP。候选使用本机现有模板并保留严格 TLS，只在独立测量中通过真实 HTTP 204 和出口地区检查后才可选入联通配置，不进入普通离线备用池。
 
 #### 手动复核
 
@@ -140,7 +146,7 @@ curl -fsS -H "Authorization: Bearer $PREFERRED_IP_TOKEN" "$APP_ORIGIN/api/availa
 go -C backend run ./cmd/latency-probe select-urltest -node-file ../node.txt -ip-file ../ips.txt -country HK
 ```
 
-每个 IP 在同一物理网卡上配对测三轮 ICMP Ping 和 Mihomo URLTest。三轮共用该 IP 的代理实例，允许复用 gRPC 连接。URLTest 使用 `http://cp.cloudflare.com/generate_204` 和 Mihomo 默认 gRPC User-Agent，连接地址替换为候选 IP，TLS SNI 和 gRPC 服务名沿用分享链接。存在多个物理网卡时用 `-interface` 指定出口。
+每个 IP 在同一物理网卡上配对测三轮 ICMP Ping 和 HTTP 204 URLTest。三轮共用该 IP 的代理实例，允许复用 gRPC 连接。手动命令使用 `http://cp.cloudflare.com/generate_204`，与在线 HTTPS 采样的数字不能直接混算，也不当作冷连接样本。连接地址替换为候选 IP，TLS SNI 和 gRPC 服务名沿用分享链接。存在多个物理网卡时用 `-interface` 指定出口。
 
 电信和联通分别运行，每批用 `-country` 标记地区。跳过失败的样本，按有效配对的绝对差值取中间一组（两组时取较大差值）。VMess 默认至少需要两组有效配对。命令行输出该线路的候选明细，按 URLTest 延迟排序，供手动复核。
 

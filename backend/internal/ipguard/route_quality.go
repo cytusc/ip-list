@@ -19,6 +19,7 @@ type QualityPair struct {
 
 type QualityMeasurements struct {
 	SpeedOnly bool              `json:"speed_only,omitempty"`
+	HTTP204   bool              `json:"http_204_verified,omitempty"`
 	Attempts  []downloadAttempt `json:"attempts,omitempty"`
 	Pairs     []QualityPair     `json:"pairs"`
 	Speeds    []float64         `json:"speeds"`
@@ -54,7 +55,7 @@ func (measurements QualityMeasurements) summarize() (qualitySummary, bool) {
 		return result, false
 	}
 	if measurements.SpeedOnly {
-		ok := len(measurements.Pairs) == 0 && measurements.Failures == nil && result.summarizeSpeed(measurements.Speeds)
+		ok := !measurements.HTTP204 && len(measurements.Pairs) == 0 && measurements.Failures == nil && result.summarizeSpeed(measurements.Speeds)
 		return result, ok
 	}
 	if len(measurements.Pairs) != 5 {
@@ -120,7 +121,7 @@ func MeasureEntryQuality(ip netip.Addr, raw, iface, target string, ping func() (
 	if !validQualityEntry(ip) {
 		return nil, errors.New("建档需要公网 IPv4 入口")
 	}
-	measurements := QualityMeasurements{Pairs: make([]QualityPair, 5), Failures: &QualityFailures{}}
+	measurements := QualityMeasurements{HTTP204: true, Pairs: make([]QualityPair, 5), Failures: &QualityFailures{}}
 	factory, err := NewURLTestProbe(raw, iface)
 	if err != nil {
 		measurements.Failures.Probe = len(measurements.Pairs)

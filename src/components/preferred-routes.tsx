@@ -17,6 +17,8 @@ type Carrier = keyof typeof carriers;
 const lines = Object.keys(carriers) as Carrier[];
 type Profile = {
   online: boolean;
+  fresh: boolean;
+  http_204_verified: boolean;
   recheck_requested: boolean;
   measured_at: string;
   paired: number;
@@ -34,9 +36,13 @@ type Result = {
   countries: Record<string, Record<Carrier, string[]>>;
   quality: Record<string, Partial<Record<Carrier, Profile>>>;
   ip_info?: Record<string, { provider: string; asn: string; country: string }>;
-  published?: { verified_at: string; nodes: Record<string, Record<Carrier, string>> } | null;
+  published?: {
+    verified_at: string;
+    nodes: Record<string, Partial<Record<Carrier, string>>>;
+    unconfirmed_regions?: Record<string, string>;
+  } | null;
 };
-type SortKey = "ip" | "provider" | "asn" | "location" | "carrier" | "status" | "region" | "node" | "time" | Exclude<keyof Profile, "online" | "recheck_requested" | "measured_at">;
+type SortKey = "ip" | "provider" | "asn" | "location" | "carrier" | "status" | "region" | "node" | "time" | Exclude<keyof Profile, "online" | "fresh" | "http_204_verified" | "recheck_requested" | "measured_at">;
 const initialFilters = { carrier: "all", provider: "all", status: "all", download: "all", region: "all", node: "all" };
 const collator = new Intl.Collator("zh-CN", { numeric: true });
 export function PreferredRoutes({ profiles = false }: { profiles?: boolean }) {
@@ -106,9 +112,13 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
     }
   }
   const published = result?.published;
+  const unconfirmed = Object.keys(published?.unconfirmed_regions ?? {});
   const info = result?.ip_info ?? {};
   const nodes = Object.entries(published?.nodes ?? {}).flatMap(([code, group]) =>
-    lines.map(line => ({ code, line, ip: group[line] }))
+    lines.flatMap(line => {
+      const ip = group[line];
+      return ip ? [{ code, line, ip }] : [];
+    })
   );
   const records = Object.entries(profiles ? result?.quality ?? {} : {}).flatMap(([ip, group]) => {
     const { provider, asn, country } = info[ip] ?? {};
@@ -118,8 +128,10 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
       if (!profile) return [];
       const codes = selected.get(ip + line) ?? [];
       const node = nodes.filter(n => n.ip === ip && n.line === line).map(n => countryName(n.code)).join("、");
+      const status = !profile.http_204_verified ? "未验证 HTTP 204"
+        : !profile.fresh ? "档案过期" : profile.online ? "在线" : "未确认在线";
       return [{ ...profile, ip, codes, provider: provider || "未知", asn: asn || "—", location, carrier: carriers[line], region: codes.join("、"),
-        node, status: profile.online ? "在线" : "未确认在线", time: Date.parse(profile.measured_at) }];
+        node, status, time: Date.parse(profile.measured_at) }];
     });
   });
   const providers = [...new Set(records.map(row => row.provider))].sort(collator.compare);
@@ -127,7 +139,7 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
   const filtered = records.filter(row =>
     (filters.carrier === "all" || filters.carrier === row.carrier) &&
     (filters.provider === "all" || filters.provider === row.provider) &&
-    (filters.node === "all" || !published || (filters.node === "已使用") === Boolean(row.node)) &&
+    (filters.node === "all" || !published || (filters.node === "已使用" ? Boolean(row.node) : !unconfirmed.length && !row.node)) &&
     (filters.status === "all" || (filters.status === "待复测" ? row.recheck_requested : filters.status === row.status)) &&
     (filters.download === "all" || (filters.download === "有下载样本") === (row.downloads > 0)) &&
     (filters.region === "all" || (filters.region === "未入选" ? !row.codes.length : row.codes.includes(filters.region))) &&
@@ -213,7 +225,7 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
             {filterSelect("provider", "服务商", providers)}
             {filterSelect("carrier", "运营商", Object.values(carriers))}
             {published && filterSelect("node", "代理节点", ["已使用", "未使用"])}
-            {filterSelect("status", "状态", ["在线", "未确认在线", "待复测"])}
+            {filterSelect("status", "状态", ["在线", "未确认在线", "未验证 HTTP 204", "档案过期", "待复测"])}
             {filterSelect("download", "测速情况", ["有下载样本", "无下载样本"])}
             {filterSelect("region", "入选地区", ["未入选", ...regions.map(([code]) => code)])}
             <Button variant="outline" onClick={() => { setSearch(""); setFilters(initialFilters); setSort(undefined); setPage(1); }}>重置</Button>
@@ -223,6 +235,9 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
               <summary className="cursor-pointer">
                 优选订阅 · {new Set(nodes.map(n => n.ip)).size} 个 IP 用于 {nodes.length} 个代理节点 · 最近核验 {new Date(published.verified_at).toLocaleString("zh-CN")}
               </summary>
+              {unconfirmed.length > 0 && <p className="mt-2 text-amber-800">
+                未完成核验：{unconfirmed.map(countryName).join("、")}。这些地区的原订阅不一定已撤下。
+              </p>}
               <ul className="mt-2 grid gap-2 sm:grid-cols-2">
                 {nodes.map(({ code, line, ip }) => (
                   <li key={code + line}>
@@ -263,13 +278,13 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
                     <TableCell>{q.carrier}</TableCell>
                     <TableCell>
                       {q.node ? <span className="rounded bg-blue-50 px-2 py-1 text-blue-800">{q.node}</span>
-                        : <span className="text-muted-foreground">{published ? "未使用" : "未知"}</span>}
+                        : <span className="text-muted-foreground">{published && !unconfirmed.length ? "未使用" : "未知"}</span>}
                     </TableCell>
                     <TableCell className="max-w-56 whitespace-normal break-words">{q.provider}</TableCell>
                     <TableCell>{q.asn}</TableCell>
                     <TableCell>{q.location}</TableCell>
                     <TableCell>
-                      <span className={q.online ? "text-emerald-700" : "text-amber-800"}>{q.status}</span>
+                      <span className={q.status === "在线" ? "text-emerald-700" : "text-amber-800"}>{q.status}</span>
                       {q.recheck_requested && <span className="ml-2 text-xs">待复测</span>}
                     </TableCell>
                     <TableCell>{q.region || "—"}</TableCell>
@@ -288,7 +303,7 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
             </Table>
             {!filtered.length && (
               <p className="p-5 text-center text-sm text-muted-foreground">
-                {records.length ? "没有匹配的档案" : "当前协议暂无正式档案，普通配对仍可参与优选。"}
+                {records.length ? "没有匹配的档案" : "当前协议暂无质量档案，普通配对不参与优选。"}
               </p>
             )}
             <ListPagination data={{ total: filtered.length, page: currentPage, pageSize }} onPage={setPage}
@@ -298,7 +313,7 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
       ) : (
         <>
           <p className="text-sm leading-6 text-muted-foreground">
-            每个地区的电信、联通各选一条，Ping 与绝对差值之和越低越优。已建档线路按在线状态和 P95 评估，其余使用近 24 小时的有效配对。点击 IP 可在可用池搜索。
+            每地区按运营商各选一条。只使用 24 小时内验证过 HTTP 204 的在线档案，兼顾 URLTest、Ping、两者差值和五轮成功率。点击 IP 可在可用池搜索。
           </p>
           <div className="overflow-hidden rounded-xl border bg-white text-sm">
             <div className="hidden grid-cols-[1fr_2fr_2fr] gap-4 bg-slate-50 px-5 py-3 font-medium md:grid">
