@@ -1,0 +1,138 @@
+--- guard.py
++++ guard.py
+@@ -139,7 +139,11 @@
+     return ''
+ 
+ 
+-def web(host):
++def web(host, use_tun):
++    if not use_tun:
++        code = run('curl','-q','--proxy','http://127.0.0.1:7899','--noproxy','','-sI','-o','/dev/null',
++                   '--max-time','5','-w','%{http_code}','https://'+host+'/')
++        return code.startswith(('2','3'))
+     address = resolve('192.168.0.101',53,host)
+     if not address:
+         return False
+@@ -171,15 +175,15 @@
+             recover('bowel',expected and 'dev Meta ' not in route and '8880:' in run('ip','rule'))
+             sites = {'g3':'www.google.com','g2':'www.youtube.com','g5':'github.com'}
+             before = live_groups()
+-            ok = [web(host) for host in sites.values()]
++            ok = [web(host,expected) for host in sites.values()]
+             if any(ok) and lan:
+                 for key, passed in zip(sites,ok):
+                     name = key + '\xb7\u81ea\u52a8'
+-                    if not passed and name in before and not web(sites[key]):
++                    if not passed and name in before and not web(sites[key],expected):
+                         business_errors.put((name,before[name]['now']))
+             rescue = resolve('127.0.0.1',15353,'www.google.com')
+             recover('home-dns-exit',lan and not rescue and any(ok))
+-            print('LAN HTTPS google youtube github',ok,'DNS primary backup LAN overseas-backup',
++            print('LAN' if expected else 'Proxy 7899','HTTPS google youtube github',ok,'DNS primary backup LAN overseas-backup',
+                   [bool(v) for v in (primary,backup,lan,rescue)],flush=True)
+         except Exception as error:
+             print('monitor',error,flush=True)
+@@ -204,22 +208,43 @@
+     pool = futures.ThreadPoolExecutor(4)
+     running = {}
+     position = LOG.stat().st_size
+-    version = Path('/run/home-guard/config.yaml').stat().st_mtime
++    rescue_config = Path('/run/home-guard/config.yaml')
+     next_refresh = 0
+     error_times = {}
+     avoided = {}
+     failed_routes = {}
++    local_version = 0
++    source_version = 0
++    local_nodes = {}
++    cooldown = {}
++    misses = {}
+     while True:
+         time.sleep(1)
+         now = time.monotonic()
+         try:
+-            if now >= next_refresh or not health:
+-                next_refresh = now+60
+-                if PROVIDER.stat().st_mtime > version:
+-                    subprocess.run(['python3','/usr/local/lib/home-guard/prepare.py'],check=True,timeout=8)
+-                    api('configs?force=true','PUT',{'path':'/run/home-guard/config.yaml'},sock=RESCUE)
+-                    version = Path('/run/home-guard/config.yaml').stat().st_mtime
++            hour = time.localtime().tm_hour
++            active_period, standby_period = (10,30) if hour >= 17 else (30,60) if hour >= 8 else (60,120)
++            if now >= next_refresh or not health or rescue_config.stat().st_mtime_ns != local_version:
++                next_refresh = now+15
++                local_version = rescue_config.stat().st_mtime_ns
+                 providers = api('providers/proxies')['providers']
++                source = PROVIDER.stat().st_mtime_ns
++                if providers['p-d3c9d9']['testUrl'] != CHECK or source != source_version:
++                    subprocess.run(['systemctl','start','--no-block','ip-selector-local@sync.service'],check=True,timeout=5)
++                    source_version = source
++                snapshot = json.loads(rescue_config.read_text())['proxies']
++                latest = {n['name']:n for n in snapshot}
++                for name in list(health):
++                    if latest.get(name) != local_nodes.get(name):
++                        health.pop(name)
++                        running.pop(name,None)
++                        misses.pop(name,None)
++                        for failed in failed_routes.values():
++                            failed.discard(name)
++                        for route in list(avoided):
++                            if route[1] == name:
++                                del avoided[route]
++                local_nodes = latest
+                 nodes = [n for p in providers.values() if p['vehicleType']=='File' for n in p['proxies']]
+                 for n in nodes:
+                     if n['name'] not in health:
+@@ -244,7 +269,7 @@
+             for name in active | standby:
+                 if name in health:
+                     h = health[name]
+-                    h.next = min(h.next, h.last + (5 if name in active else 15))
++                    h.next = min(h.next, h.last + (active_period if name in active else standby_period))
+             with LOG.open('rb') as log:
+                 size = os.fstat(log.fileno()).st_size
+                 log.seek(max(0 if size < position else position, size-131072))
+@@ -265,10 +290,21 @@
+                 if task.done():
+                     del running[name]
+                     delay = task.result()
++                    misses[name] = 0 if delay else misses.get(name,0)+1
+                     if not delay:
+                         print('failed both HTTPS probes',name,flush=True)
+-                    if delay or any(h.ready(now) and now-h.last<15 for h in health.values()):
++                        if misses[name] < 2:
++                            health[name].next = now+2
++                            continue
++                    if delay or any(h.ready(now) and now-h.last<max(15,active_period+5) for h in health.values()):
+                         health[name].record(delay,now)
++                        node = local_nodes.get(name,{})
++                        if not delay and '联通' in name and node.get('type') in ('vmess','vless'):
++                            country = node['servername'].split('.')[0].removeprefix('tunnel-').upper()
++                            group = node['type']+'-'+country
++                            if country in ('HK','JP','SG','GB','US') and now>=cooldown.get(group,0):
++                                cooldown[group] = now+600
++                                subprocess.run(['systemctl','start','--no-block','ip-selector-local@'+group+'.service'],check=True,timeout=5)
+                     else:
+                         health[name].next = now+5
+             for key,group in groups.items():
+@@ -297,7 +333,7 @@
+             due.sort(key=lambda n:(n not in active,n not in standby,health[n].next,-health[n].score()))
+             for name in due[:min(2,4-len(running))]:
+                 h = health[name]
+-                h.next = now + (5 if name in active or h.strikes and h.good<3 else 15 if name in standby else 120)
++                h.next = now + (5 if h.strikes and h.good<3 else active_period if name in active else standby_period if name in standby else 120)
+                 running[name] = pool.submit(probe,name)
+         except Exception as error:
+             print('guard' ,error,flush=True)
+--- prepare.py
++++ prepare.py
+@@ -6,7 +6,8 @@
+ provider, = config['proxy-providers'].values()
+ assert provider['type'] == 'file'
+ suffix = provider['override']['additional-suffix']
+-nodes = yaml.safe_load((base/provider['path']).read_text())['proxies']
++local = base / 'local-selector.yaml'
++nodes = yaml.safe_load((local if local.exists() else base/provider['path']).read_text())['proxies']
+ for node in nodes:
+     ipaddress.ip_address(node['server'])
+     node['name'] += suffix

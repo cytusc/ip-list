@@ -1,0 +1,11 @@
+[Socket]
+ListenStream=100.64.0.2:28199
+BindToDevice=tailscale0
+FreeBind=yes
+Accept=yes
+MaxConnections=2
+IPAddressDeny=any
+IPAddressAllow=100.64.0.11/32
+
+[Install]
+WantedBy=sockets.target

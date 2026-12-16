@@ -1,0 +1,10 @@
+[Unit]
+Description=Home entry measurements during off-peak and evening hours
+
+[Timer]
+Unit=ip-selector@all.service
+OnCalendar=*-*-* 00,04,08,12,16..23:30:00 Asia/Shanghai
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,23 @@
+[Unit]
+Description=Measure Unicom subscription entries from the home router (%i)
+After=network-online.target bowel.service
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+User=ip-selector
+StateDirectory=ip-selector
+RuntimeDirectory=ip-selector-%i
+WorkingDirectory=/run/ip-selector-%i
+LoadCredential=provider:/var/lib/bowel/providers/d3c9d9.txt
+LoadCredential=local:/var/lib/bowel/core/local-selector.yaml
+ExecStart=/usr/bin/flock /var/lib/ip-selector/measure.lock /usr/bin/python3 -I /usr/local/lib/ip-selector/measure.py %i
+ExecStartPost=+/usr/bin/python3 -I /usr/local/lib/ip-selector/local.py measured %i
+TimeoutStartSec=20min
+UMask=0077
+Nice=10
+MemoryMax=180M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes

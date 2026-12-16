@@ -1,0 +1,9 @@
+[Unit]
+Description=Reconcile local home entries (%i)
+After=bowel.service home-dns-exit.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/lib/ip-selector/local.py %i
+TimeoutStartSec=3min
