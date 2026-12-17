@@ -1,6 +1,7 @@
 use std::env;
+use std::io::{self, Read};
 use std::net::Ipv4Addr;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn handshake(ip: Ipv4Addr, host: &str) -> Option<f64> {
     let output = Command::new("curl")
@@ -83,6 +84,74 @@ fn score(samples: &mut [f64], tcp: f64) -> Option<f64> {
     )
 }
 
+const FULL_DOWNLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+fn classify_full(status: u16, bytes: usize, success: bool, timed_out: bool) -> &'static str {
+    match status {
+        429 => "rate_limited",
+        200 if success && bytes == FULL_DOWNLOAD_BYTES => "complete",
+        200 if timed_out => "timeout",
+        200 if bytes < FULL_DOWNLOAD_BYTES => "short",
+        200 => "transport",
+        0 if timed_out => "timeout",
+        0 => "transport",
+        _ => "target",
+    }
+}
+
+fn download_full(port: u16) {
+    let expected = FULL_DOWNLOAD_BYTES.to_string();
+    let child = Command::new("curl")
+        .args(["-q", "-fs", "--max-time", "12", "--noproxy", "", "--proxy"])
+        .arg(format!("socks5h://127.0.0.1:{port}"))
+        .args([
+            "--max-filesize",
+            &expected,
+            "-o",
+            "-",
+            "-w",
+            "%{stderr}%{http_code} %{time_total}",
+            &format!("https://speed.cloudflare.com/__down?bytes={expected}"),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    if let Ok(mut child) = child {
+        // Older curl versions only enforce --max-filesize when the server
+        // announces a length. Cap an unknown/chunked response here too.
+        let body = child.stdout.take().unwrap();
+        let received = io::copy(
+            &mut body.take((FULL_DOWNLOAD_BYTES + 1) as u64),
+            &mut io::sink(),
+        );
+        let bytes = received.as_ref().copied().unwrap_or_default() as usize;
+        if received.is_err() || bytes > FULL_DOWNLOAD_BYTES {
+            let _ = child.kill();
+        }
+        if let Ok(output) = child.wait_with_output() {
+            let text = String::from_utf8_lossy(&output.stderr);
+            let mut values = text.split_whitespace();
+            let status = values
+                .next()
+                .and_then(|v| v.parse::<u16>().ok())
+                .unwrap_or(0);
+            let elapsed = values
+                .next()
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.);
+            let outcome = classify_full(
+                status,
+                bytes,
+                received.is_ok() && output.status.success(),
+                output.status.code() == Some(28),
+            );
+            println!("{status} {bytes} {:.0} {outcome}", elapsed * 1000.);
+            return;
+        }
+    }
+    println!("0 0 0 probe");
+}
+
 fn main() {
     let args: Vec<_> = env::args().collect();
     if args[2] == "tls" {
@@ -95,6 +164,7 @@ fn main() {
     let port = args[1].parse().unwrap();
     match args[2].as_str() {
         "check" => println!("{}", sample(port).is_some()),
+        "download-full" => download_full(port),
         "download" => {
             let bytes = args[3].parse::<usize>().unwrap().min(524288);
             let speed = curl(
@@ -154,4 +224,19 @@ fn status_and_latency_must_come_from_the_same_success() {
         score(&mut [1201., 163., 167., 168., 170.], 30.)
             < score(&mut [180., 176., 171., 178., 180.], 30.)
     );
+}
+
+#[test]
+fn full_download_requires_exact_byte_count_and_success() {
+    assert_eq!(
+        classify_full(200, FULL_DOWNLOAD_BYTES, true, false),
+        "complete"
+    );
+    assert_eq!(classify_full(200, 3 << 20, true, false), "short");
+    assert_eq!(
+        classify_full(200, FULL_DOWNLOAD_BYTES, false, true),
+        "timeout"
+    );
+    assert_eq!(classify_full(429, 0, false, false), "rate_limited");
+    assert_eq!(classify_full(503, 0, false, false), "target");
 }

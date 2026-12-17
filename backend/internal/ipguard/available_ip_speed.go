@@ -124,10 +124,8 @@ func downloadSpeedIP(ctx context.Context, template map[string]any, ip netip.Addr
 	return downloadProxySpeed(ctx, proxy, target, bytes)
 }
 
-func downloadProxySpeed(ctx context.Context, proxy C.Proxy, target string, bytes int64) (availableIPSpeedResult, error) {
-	stopClose := context.AfterFunc(ctx, func() { _ = proxy.Close() })
-	defer stopClose()
-	transport := &http.Transport{
+func proxySpeedTransport(proxy C.Proxy) *http.Transport {
+	return &http.Transport{
 		TLSClientConfig:    &tls.Config{MinVersion: tls.VersionTLS12},
 		DisableCompression: true,
 		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
@@ -138,6 +136,12 @@ func downloadProxySpeed(ctx context.Context, proxy C.Proxy, target string, bytes
 			return proxy.Adapter().DialContext(ctx, metadata)
 		},
 	}
+}
+
+func downloadProxySpeed(ctx context.Context, proxy C.Proxy, target string, bytes int64) (availableIPSpeedResult, error) {
+	stopClose := context.AfterFunc(ctx, func() { _ = proxy.Close() })
+	defer stopClose()
+	transport := proxySpeedTransport(proxy)
 	defer transport.CloseIdleConnections()
 	return downloadThroughput(ctx, transport, target, bytes)
 }

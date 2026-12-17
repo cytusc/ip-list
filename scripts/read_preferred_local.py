@@ -8,6 +8,26 @@ from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 
 
+def attach_quality(data):
+    # measured_at is a probe observation, not the time the API was queried.
+    countries = data["countries"]
+    quality = data.get("quality") or {}
+    if not isinstance(quality, dict):
+        return countries
+    for group in countries.values():
+        if not isinstance(group, dict):
+            continue
+        for carrier in ("telecom", "unicom"):
+            ranked = group.get(carrier, [])
+            if not isinstance(ranked, list) or len(ranked) != 1 or not isinstance(ranked[0], str):
+                continue
+            by_carrier = quality.get(ranked[0])
+            profile = by_carrier.get(carrier, {}) if isinstance(by_carrier, dict) else {}
+            if isinstance(profile, dict) and all(profile.get(key) is True for key in ("online", "fresh", "http_204_verified")):
+                group[carrier + "_measured_at"] = profile.get("measured_at")
+    return countries
+
+
 def read_local(protocol):
     config = {}
     for row in Path("/etc/ip-list.env").read_text().splitlines():
@@ -30,7 +50,7 @@ def read_local(protocol):
     data = json.load(response)
     if data.get("protocol") != protocol or not isinstance(data.get("countries"), dict):
         raise ValueError("unexpected ranking protocol")
-    return data["countries"]
+    return attach_quality(data)
 
 
 def home_rankings():

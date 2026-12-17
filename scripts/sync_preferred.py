@@ -1,5 +1,6 @@
 import argparse
 import base64
+import hashlib
 import ipaddress
 import json
 import os
@@ -103,7 +104,30 @@ class SyncIncomplete(ValueError):
     pass
 
 
-def rewrite(content, code, rankings, blocked=frozenset()):
+def confirm_candidate(pending, lane, identity, stamp, now):
+    try:
+        observed = datetime.fromisoformat(stamp)
+        if observed.tzinfo is None:
+            raise ValueError("quality timestamp has no timezone")
+        received = observed.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        pending.pop(lane, None)
+        return False
+    if not 0 <= now - received <= 24 * 3600:
+        pending.pop(lane, None)
+        return False
+    old = pending.get(lane, {})
+    if old.get("identity") == identity:
+        before = old["observed"]
+        if 0 < received - before <= 36 * 3600:
+            return True
+        if received <= before:
+            return False
+    pending[lane] = dict(identity=identity, observed=received)
+    return False
+
+
+def rewrite(content, code, rankings, blocked=frozenset(), confirmations=None, now=None):
     rows = content.splitlines()
     replacements = {}
     entries = {}
@@ -119,7 +143,18 @@ def rewrite(content, code, rankings, blocked=frozenset()):
             home = key == "unicom" and countries.get(code, {}).get("home_managed")
             if ranked:
                 ip, source = ranked[0], code
+                if confirmations is not None and not home:
+                    lane = "/".join((protocol, code, key))
+                    if incumbent and incumbent not in blocked and ip != incumbent:
+                        stamp = countries[code].get(key + "_measured_at")
+                        digest = hashlib.sha256(repr(template).encode()).hexdigest()
+                        if not confirm_candidate(confirmations, lane, [incumbent, ip, digest], stamp, now):
+                            ip, source = incumbent, "pending_confirmation"
+                    else:
+                        confirmations.pop(lane, None)
             elif incumbent and incumbent not in blocked:
+                if confirmations is not None:
+                    confirmations.pop("/".join((protocol, code, key)), None)
                 ip, source = incumbent, "keep"
             elif fallback and (not home or incumbent in blocked):
                 ip, source = fallback[0], "HK"
@@ -154,20 +189,40 @@ def blocked_addresses(ips):
     return set(blocked)
 
 
+def attach_quality(data):
+    # measured_at is a probe observation, not the time the API was queried.
+    countries = data["countries"]
+    quality = data.get("quality") or {}
+    if not isinstance(quality, dict):
+        return countries
+    for group in countries.values():
+        if not isinstance(group, dict):
+            continue
+        for carrier in ("telecom", "unicom"):
+            ranked = group.get(carrier, [])
+            if not isinstance(ranked, list) or len(ranked) != 1 or not isinstance(ranked[0], str):
+                continue
+            by_carrier = quality.get(ranked[0])
+            profile = by_carrier.get(carrier, {}) if isinstance(by_carrier, dict) else {}
+            if isinstance(profile, dict) and all(profile.get(key) is True for key in ("online", "fresh", "http_204_verified")):
+                group[carrier + "_measured_at"] = profile.get("measured_at")
+    return countries
+
+
 def preferred():
     rankings = {}
     for protocol in PROTOCOLS:
         try:
             data = preferred_query({"protocol": protocol})
             check(data.get("protocol") == protocol and isinstance(data.get("countries"), dict), "unexpected ranking")
-            rankings[protocol] = data["countries"]
+            rankings[protocol] = attach_quality(data)
         except (OSError, ValueError, KeyError):
             print(f"{protocol} ranking unavailable; checking existing entries", file=sys.stderr)
             rankings[protocol] = {}
     return rankings
 
 
-def sync(rankings, apply, snapshot=None):
+def sync(rankings, apply, snapshot=None, confirmation_path=None):
     base = os.environ["SUB_STORE_API"].rstrip("/")
     check(urlsplit(base).scheme == "https" and urlsplit(base).hostname == "sub.bycn.de", "invalid store")
 
@@ -190,6 +245,12 @@ def sync(rankings, apply, snapshot=None):
                 candidates.update(choices(rankings[protocol], code, line))
                 candidates.update(choices(rankings[protocol], "HK", line))
     blocked = blocked_addresses(candidates)
+    confirmations = None
+    if confirmation_path:
+        confirmations = json.loads(confirmation_path.read_text(encoding="utf-8")) if confirmation_path.exists() else {}
+        check(isinstance(confirmations, dict), "invalid confirmation state")
+    observed_now = datetime.now(timezone.utc).timestamp()
+    decisions = {protocol: {} for protocol in PROTOCOLS}
     pending = {}
     unconfirmed = {}
     failures = []
@@ -201,11 +262,16 @@ def sync(rankings, apply, snapshot=None):
 
     for code, item in baseline.items():
         try:
-            content, entries = rewrite(item["content"], code, rankings, blocked)
+            content, entries = rewrite(item["content"], code, rankings, blocked, confirmations, observed_now)
         except PolicyHold as error:
             unconfirmed[code] = "policy_hold"
             print(code, "not written; upstream entries not revoked:", error, flush=True)
             continue
+        for protocol, lines in entries.items():
+            decisions[protocol][code] = {
+                line: "kept_without_new_evidence" if reason == "keep" else reason
+                for line, (_, reason) in lines.items()
+            }
         if content != item["content"]:
             pending[code] = item, content, entries
         else:
@@ -234,10 +300,14 @@ def sync(rankings, apply, snapshot=None):
             print(code, "write not verified:", type(error).__name__, file=sys.stderr, flush=True)
             continue
         record(code, entries)
+    if confirmation_path:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=confirmation_path.parent, delete=False) as output:
+            json.dump(confirmations, output)
+        Path(output.name).replace(confirmation_path)
     if snapshot:
         with NamedTemporaryFile(mode="w", dir=snapshot.parent, delete=False) as output:
             json.dump(dict(verified_at=datetime.now(timezone.utc).isoformat(), nodes=published,
-                           unconfirmed_regions=unconfirmed), output)
+                           unconfirmed_regions=unconfirmed, decisions=decisions), output)
         temp = Path(output.name)
         temp.chmod(0o644)
         temp.replace(snapshot)
@@ -250,9 +320,12 @@ if __name__ == "__main__":
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--stdin", action="store_true")
     parser.add_argument("--snapshot", type=Path)
+    parser.add_argument("--confirmations", type=Path)
     args = parser.parse_args()
     try:
-        sync(json.load(sys.stdin) if args.stdin else preferred(), args.apply, args.snapshot)
+        confirmation_path = args.confirmations if os.environ.get("PREFERRED_CONFIRM_V2") == "1" else None
+        check(os.environ.get("PREFERRED_CONFIRM_V2") != "1" or confirmation_path, "missing confirmation state path")
+        sync(json.load(sys.stdin) if args.stdin else preferred(), args.apply, args.snapshot, confirmation_path)
     except SyncIncomplete:
         print("preferred sync incomplete: consult regional results", file=sys.stderr)
         sys.exit(2 if args.snapshot else 1)

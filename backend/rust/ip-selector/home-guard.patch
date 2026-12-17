@@ -92,7 +92,7 @@
              with LOG.open('rb') as log:
                  size = os.fstat(log.fileno()).st_size
                  log.seek(max(0 if size < position else position, size-131072))
-@@ -265,10 +290,21 @@
+@@ -265,10 +290,22 @@
                  if task.done():
                      del running[name]
                      delay = task.result()
@@ -109,13 +109,14 @@
 +                        if not delay and '联通' in name and node.get('type') in ('vmess','vless'):
 +                            country = node['servername'].split('.')[0].removeprefix('tunnel-').upper()
 +                            group = node['type']+'-'+country
-+                            if country in ('HK','JP','SG','GB','US') and now>=cooldown.get(group,0):
-+                                cooldown[group] = now+600
++                            last_server, retry_at = cooldown.get(group, (node.get('server'), 0))
++                            if country in ('HK','JP','SG','GB','US') and now >= retry_at + (510 if last_server != node.get('server') else 0):
 +                                subprocess.run(['systemctl','start','--no-block','ip-selector-local@'+group+'.service'],check=True,timeout=5)
++                                cooldown[group] = (node.get('server'), now+90)
                      else:
                          health[name].next = now+5
              for key,group in groups.items():
-@@ -297,7 +333,7 @@
+@@ -297,7 +334,7 @@
              due.sort(key=lambda n:(n not in active,n not in standby,health[n].next,-health[n].score()))
              for name in due[:min(2,4-len(running))]:
                  h = health[name]

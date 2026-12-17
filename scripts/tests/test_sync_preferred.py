@@ -45,6 +45,30 @@ class PreferredTest(unittest.TestCase):
             self.assertTrue(name.endswith("-联通"))
             self.assertEqual(template, sync.decode(first.splitlines()[index], "JP")[2])
 
+    def test_center_confirmation_requires_new_measurement_and_never_preserves_blacklist(self):
+        first, _ = sync.rewrite(self.content, "JP", self.countries)
+        lane = self.countries["vless"]["JP"]
+        lane["telecom"] = ["9.9.9.9"]
+        lane["telecom_measured_at"] = "1970-01-01T00:16:40+00:00"
+        staged = {}
+        for now in (1000, 1001):
+            body, entries = sync.rewrite(first, "JP", self.countries, confirmations=staged, now=now)
+            self.assertEqual(body, first)
+            self.assertEqual(entries["vless"]["telecom"], ("1.1.1.1", "pending_confirmation"))
+        lane["telecom_measured_at"] = "1970-01-01T00:17:40+00:00"
+        _, entries = sync.rewrite(first, "JP", self.countries, confirmations=staged, now=1060)
+        self.assertEqual(entries["vless"]["telecom"], ("9.9.9.9", "JP"))
+        _, entries = sync.rewrite(first, "JP", self.countries, {"1.1.1.1"}, {}, 1060)
+        self.assertEqual(entries["vless"]["telecom"], ("9.9.9.9", "JP"))
+
+    def test_legacy_or_unconfirmed_profiles_have_no_confirmation_timestamp(self):
+        for consumer in (reader, sync):
+            result = consumer.attach_quality({"countries": {"JP": {"telecom": ["1.1.1.1"]}},
+                                              "quality": {"1.1.1.1": {"telecom": {
+                                                  "online": True, "fresh": True, "http_204_verified": False,
+                                                  "measured_at": "2026-12-17T00:00:00Z"}}}})
+            self.assertNotIn("telecom_measured_at", result["JP"])
+
     def test_fail_closed(self):
         for value in ([], ["127.0.0.1"], ["bad"]):
             self.countries["vmess"]["HK"]["unicom"] = value

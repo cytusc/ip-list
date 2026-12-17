@@ -1,7 +1,9 @@
+import hashlib
 import ipaddress
 import json
 import os
 import socket
+import statistics
 import subprocess
 import sys
 import time
@@ -14,6 +16,9 @@ import yaml
 
 
 COUNTRIES = ('HK', 'JP', 'SG', 'GB', 'US')
+FULL_DOWNLOAD_BYTES = 4 * 1024 * 1024
+COMPARE_SOURCE = 'cloudflare-4mib-v1'
+COMPARE_FRESH = 6 * 3600
 
 
 def public_ip(value):
@@ -96,7 +101,8 @@ def measure(row):
     points, _, detail = result.partition(' ')
     samples, _, exit_code = detail.partition(']')
     paired = json.loads(samples + ']')
-    row.update(samples=paired, success_rate=len(paired) / 5, exit=exit_code.strip(), score=float(points))
+    row.update(samples=paired, success_rate=len(paired) / 5, exit=exit_code.strip(), score=float(points),
+               p50_ms=statistics.median(paired) if paired else None, worst_ms=max(paired) if paired else None)
 
 
 def rank(rows, country):
@@ -115,7 +121,133 @@ def rank(rows, country):
     return [r['ip'] for r in live[:3]]
 
 
-def run(rows):
+def rank_for_comparison(rows, country):
+    # Preserve the baseline rank when comparisons are off. Once enabled,
+    # never let a sub-MiB transfer buy its way into a candidate ranking.
+    candidates = [r for r in rows if r.get('score', 0) > 0 and r['exit'] == country]
+    for row in candidates:
+        row['verified'] = probe(row['port'], 'check') == 'true'
+    live = sorted((r for r in candidates if r['verified']),
+                  key=lambda r: (-len(r['samples']), -r['score'], r['ip']))
+    if not live:
+        return []
+    current = next((r for r in live if r['ip'] == r['current']), None)
+    if current and live[0] is not current and len(live[0]['samples']) == len(current['samples']):
+        if live[0]['score'] < 1.2 * current['score']:
+            live.remove(current)
+            live.insert(0, current)
+    return [r['ip'] for r in live[:3]]
+
+
+def download_sample(row):
+    try:
+        status, size, millis, outcome = probe(row['port'], 'download-full').split()
+        status, size, millis = int(status), int(size), int(millis)
+        if not (status == 0 or 100 <= status <= 599) or not 0 <= size <= FULL_DOWNLOAD_BYTES or not 0 <= millis <= 15000:
+            raise ValueError('invalid full download')
+        if outcome not in {'complete', 'short', 'timeout', 'rate_limited', 'target', 'transport', 'probe'}:
+            raise ValueError('unknown download outcome')
+        if outcome == 'complete' and (size != FULL_DOWNLOAD_BYTES or status != 200 or millis <= 0):
+            outcome = 'short'
+        return dict(status=status, bytes=size, duration_ms=millis, outcome=outcome)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return dict(status=0, bytes=0, duration_ms=0, outcome='probe')
+
+
+def download_evidence(trials):
+    outcomes = {item['outcome'] for item in trials}
+    if len(trials) != 2 or not outcomes <= {'complete', 'short', 'timeout'}:
+        return 'unconfirmed'
+    if outcomes != {'complete'}:
+        return 'incomplete'
+    return 'passed' if max(item['duration_ms'] for item in trials) <= 4000 else 'below_floor'
+
+
+def compare_ranked(rows, ranking, state_path, now):
+    if not state_path or len(ranking) < 2:
+        return ranking
+    live = {r['ip']: r for r in rows if r.get('verified')}
+    current = live.get(rows[0]['current'])
+    if not current:
+        return ranking
+    challenger = next((live[ip] for ip in ranking if ip in live and ip != current['ip']), None)
+    if not challenger or abs(challenger['p50_ms'] - current['p50_ms']) > max(40, .2 * current['p50_ms']):
+        return ranking
+    template = {k: v for k, v in current['node'].items() if k != 'server'}
+    template_hash = hashlib.sha256(json.dumps(template, sort_keys=True).encode()).hexdigest()
+    pair = [current['ip'], challenger['ip']]
+    group = current['key']
+    try:
+        state = json.loads(state_path.read_bytes()) if state_path.exists() else {}
+        day = now // 86400
+        if now < state.get('cooldown_until', 0):
+            return ranking
+        if state.get('day') != day:
+            state = dict(day=day, trials={}, last=state.get('last', {}))
+        trials = state['trials']
+        trial = trials.get(group)
+        if trial and (trial.get('pair') != pair or trial.get('template') != template_hash
+                      or not 0 <= now - trial.get('at', 0) < COMPARE_FRESH):
+            return ranking
+        protocol = group.split('-', 1)[0] + '-'
+        if not trial and (len(trials) >= 2 or any(key.startswith(protocol) for key in trials)):
+            return ranking
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        print('comparison state unavailable; using latency ranking', file=sys.stderr, flush=True)
+        return ranking
+
+    def persist():
+        tmp = state_path.with_suffix('.tmp')
+        try:
+            tmp.write_text(json.dumps(state), encoding='utf-8')
+            tmp.replace(state_path)
+            return True
+        except OSError:
+            print('cannot reserve or record comparison; using latency ranking', file=sys.stderr, flush=True)
+            return False
+
+    if not trial:
+        trial = dict(pair=pair, template=template_hash, at=now, source=COMPARE_SOURCE, samples=[[], []])
+        trials[group] = trial
+        state.setdefault('last', {})[group] = now
+        # Reserve the daily byte budget before the first request.
+        if not persist():
+            return ranking
+        for index in (0, 1, 1, 0):
+            item = download_sample((current, challenger)[index])
+            trial['samples'][index].append(item)
+            if item['outcome'] == 'rate_limited':
+                state['cooldown_until'] = now + 30 * 60
+                break
+        if not persist():
+            return ranking
+    for row, samples in zip((current, challenger), trial['samples']):
+        row['full_download'] = dict(measured_at=trial['at'], source=trial['source'], samples=samples,
+                                    evidence=download_evidence(samples))
+
+    pick = live[ranking[0]]
+    other = challenger if pick is current else current
+    if (other.get('full_download', {}).get('evidence') == 'passed'
+            and pick.get('full_download', {}).get('evidence') in {'below_floor', 'incomplete'}
+            and len(other['samples']) >= len(pick['samples'])
+            and other['p50_ms'] <= pick['p50_ms'] + max(15, .15 * pick['p50_ms'])
+            and other['worst_ms'] <= pick['worst_ms'] + max(30, .15 * pick['worst_ms'])):
+        other['selection_reason'] = 'verified_full_download'
+        return [other['ip'], *(ip for ip in ranking if ip != other['ip'])][:3]
+    return ranking
+
+
+def comparison_order(groups, path):
+    if not path or not path.exists():
+        return groups
+    try:
+        last = json.loads(path.read_bytes()).get('last', {})
+        return sorted(groups, key=lambda group: (last.get(group, 0), group))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return groups
+
+
+def run(rows, comparison_state=None):
     rankings = {'vless': {}, 'vmess': {}}
     for row in rows:
         protocol, country = row['key'].split('-')
@@ -147,9 +279,11 @@ def run(rows):
             raise TimeoutError('measurement core startup')
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(measure, ready))
-        for key in dict.fromkeys(r['key'] for r in rows):
+        for key in comparison_order(list(dict.fromkeys(r['key'] for r in rows)), comparison_state):
             protocol, country = key.split('-')
-            chosen = rank([r for r in rows if r['key'] == key], country)
+            group = [r for r in rows if r['key'] == key]
+            chosen = rank_for_comparison(group, country) if comparison_state else rank(group, country)
+            chosen = compare_ranked(group, chosen, comparison_state, int(time.time()))
             rankings[protocol][country] = dict(unicom=chosen, telecom=[])
             print(key, chosen, [(r['ip'], len(r.get('samples', [])), r.get('exit'),
                                  round(r.get('score', 0), 1)) for r in rows if r['key'] == key], flush=True)
@@ -180,7 +314,8 @@ if __name__ == '__main__':
         state = Path('regional.json')
     for row in rows:
         row['required'] = row['ip'] == row['current'] or row['ip'] in prior.get(row['key'], [])
-    rankings = run(rows)
+    comparison_state = approved_state.with_name('download-comparisons.json') if os.environ.get('IP_SELECTOR_COMPARE_V2') == '1' else None
+    rankings = run(rows, comparison_state)
     retained = {}
     external = {}
     for protocol, countries in rankings.items():

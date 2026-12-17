@@ -9,7 +9,9 @@ DynamicUser=yes
 EnvironmentFile=/etc/ip-list-preferred.env
 RuntimeDirectory=ip-list-preferred
 RuntimeDirectoryMode=0700
-ExecStart=/usr/bin/python3 -I /usr/local/lib/ip-list-preferred/sync_preferred.py --apply --snapshot /run/ip-list-preferred/nodes.json
+StateDirectory=ip-list-preferred
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -I /usr/local/lib/ip-list-preferred/sync_preferred.py --apply --snapshot /run/ip-list-preferred/nodes.json --confirmations /var/lib/ip-list-preferred/confirmations.json
 # Exit 2 is a completed reconciliation with explicitly unconfirmed regions.
 SuccessExitStatus=2
 # Publish the reconciled snapshot outside the dynamic user's private directory.

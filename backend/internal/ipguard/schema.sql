@@ -228,6 +228,26 @@ CREATE TABLE IF NOT EXISTS route_quality (
  PRIMARY KEY(probe_id,protocol,ip,node_hash)
 );
 ALTER TABLE route_quality ADD COLUMN IF NOT EXISTS http_204_at timestamptz;
+-- Same-template bounded AB/BA measurements, kept separate from legacy speeds.
+CREATE TABLE IF NOT EXISTS preferred_download_trials (
+ id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+ probe_id uuid NOT NULL REFERENCES latency_probes(id) ON DELETE CASCADE,
+ protocol text NOT NULL CHECK (protocol IN ('vless','vmess')),
+ country varchar(2) NOT NULL,
+ node_hash text NOT NULL,
+ ip_a inet NOT NULL,
+ ip_b inet NOT NULL CHECK (ip_a<>ip_b),
+ source text NOT NULL,
+ budget_day date NOT NULL DEFAULT ((now() AT TIME ZONE 'UTC')::date),
+ leased_at timestamptz NOT NULL DEFAULT now(),
+ completed_at timestamptz,
+ samples jsonb,
+ a_state text,
+ b_state text,
+ stopped_for_limit boolean NOT NULL DEFAULT false,
+ UNIQUE(probe_id,protocol,country,budget_day)
+);
+CREATE INDEX IF NOT EXISTS preferred_download_budget_idx ON preferred_download_trials(probe_id,budget_day);
 CREATE INDEX IF NOT EXISTS latency_probe_results_time_idx
  ON latency_probe_results(checked_at);
 CREATE TABLE IF NOT EXISTS website_probe_results (

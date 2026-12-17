@@ -171,10 +171,27 @@ func urlTestLoop(client *http.Client, base, token string) {
 			poll(true)
 		}
 	}()
+	var nextComparison time.Time
 	for {
 		delay, ready := poll(false)
+		// Reserve a bounded slot between latency batches. Unlike the old
+		// backfill, a busy quality queue cannot starve the comparison lane.
+		compared := false
+		if os.Getenv("URLTEST_COMPARE_V2") == "1" && !time.Now().Before(nextComparison) {
+			nextComparison = time.Now().Add(5 * time.Minute)
+			for _, protocol := range []string{"vmess", "vless"} {
+				ran, err := runPreferredDownloadBatch(client, base+"/api/probe-agent/urltest/compare/", token, protocol)
+				if err != nil {
+					log.Printf("%s 优选对照下载未完成: %v", protocol, err)
+				}
+				if ran || err != nil {
+					compared = true
+					break
+				}
+			}
+		}
 		// Never queue downloads behind an active download or wait for it.
-		if ready {
+		if ready && !compared {
 			select {
 			case idle <- struct{}{}:
 			default:
@@ -182,6 +199,36 @@ func urlTestLoop(client *http.Client, base, token string) {
 		}
 		time.Sleep(delay)
 	}
+}
+
+func runPreferredDownloadBatch(client *http.Client, endpoint, token, protocol string) (bool, error) {
+	var task ipguard.PreferredDownloadTask
+	query := "?protocol=" + protocol
+	if err := requestJSON(client, http.MethodPost, endpoint+"claim"+query, token, nil, &task); err != nil {
+		return false, err
+	}
+	if task.ID == "" {
+		return false, nil
+	}
+	if !strings.HasPrefix(task.Node, protocol+"://") {
+		return true, fmt.Errorf("优选对照下载协议不匹配")
+	}
+	iface, err := measurementInterface(task.Interface)
+	if err != nil {
+		return true, err
+	}
+	samples, err := ipguard.MeasurePreferredDownload(task.Node, task.IPs, iface.Name)
+	if err != nil {
+		return true, err
+	}
+	report := ipguard.PreferredDownloadReport{ID: task.ID, Samples: samples}
+	url := endpoint + "results" + query
+	err = requestJSON(client, http.MethodPost, url, token, report, nil)
+	if retryableReportError(err) {
+		// Same bounded report, same batch, no duplicate measurement.
+		err = requestJSON(client, http.MethodPost, url, token, report, nil)
+	}
+	return true, err
 }
 
 func runURLTestBatch(client *http.Client, endpoint, token, protocol string, speedOnly bool, measure func(ipguard.URLTestTask) ([]ipguard.URLTestSample, error)) (time.Duration, error) {

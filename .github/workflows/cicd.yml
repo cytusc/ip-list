@@ -99,6 +99,13 @@ jobs:
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/ipguard_test?sslmode=disable
         run: go -C backend test ./internal/ipguard -run 'TestDNS|TestWebsiteProbeTaskResultsAndDNSAdmission|TestAvailableIPSpeedSurvivesOutageAndRetries|TestCFLatencyPersistence|TestPreferredWorkflow' -count=1
+      - name: Check preferred IP policy against the job database
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/ipguard_test?sslmode=disable
+        run: |
+          go -C backend test ./internal/ipguard -run '^TestPreferredDownloadAPI$' -count=1 -v
+          rustc --edition=2021 --test backend/rust/ip-selector/main.rs -o "$RUNNER_TEMP/ip-selector-tests"
+          "$RUNNER_TEMP/ip-selector-tests"
       - name: Check paired probe totals and available-IP visibility in PostgreSQL
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/ipguard_test?sslmode=disable
