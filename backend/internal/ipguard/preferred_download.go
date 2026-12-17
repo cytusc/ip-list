@@ -2,6 +2,8 @@ package ipguard
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -202,12 +204,13 @@ func (a *app) preferredDownloadProbe(w http.ResponseWriter, r *http.Request) (pr
 	if cfg.protocol == "" {
 		return cfg, "", false
 	}
-	id, ok := a.authorizeLatencyProbe(r)
-	if !ok {
-		apiError(w, http.StatusUnauthorized, "Invalid probe credential", nil)
-		return cfg, "", false
-	}
-	if !enabled || id != ref || ref == cfg.unicom || ref == cfg.telecom {
+	value := r.Header.Get("Authorization")
+	scheme, token, hasToken := strings.Cut(value, " ")
+	digest, err := hex.DecodeString(os.Getenv("HOME_SELECTOR_REFERENCE_TOKEN_HASH"))
+	authenticated := hasToken && strings.EqualFold(scheme, "Bearer") && len(token) >= 32 && len(token) <= 128 &&
+		err == nil && subtle.ConstantTimeCompare(probeTokenHash(token), digest) == 1
+	if !authenticated || !enabled || ref == cfg.unicom || ref == cfg.telecom ||
+		validate.Var(ref, "uuid") != nil || os.Getenv("HOME_SELECTOR_REFERENCE_INTERFACE") == "" {
 		if strings.HasSuffix(r.URL.Path, "/claim") {
 			respond(w, 200, PreferredDownloadTask{})
 		} else {
@@ -215,7 +218,7 @@ func (a *app) preferredDownloadProbe(w http.ResponseWriter, r *http.Request) (pr
 		}
 		return cfg, "", false
 	}
-	return cfg, id, true
+	return cfg, ref, true
 }
 
 func (a *app) claimPreferredDownload(w http.ResponseWriter, r *http.Request) {
@@ -331,9 +334,9 @@ func (a *app) claimPreferredDownloadWithPairs(w http.ResponseWriter, r *http.Req
  AND NOT EXISTS(SELECT FROM vmess_urltest_results WHERE last_quality_attempt ? 'speed_only' AND batch IS NOT NULL AND assigned_at>now()-interval '3 minutes')
  ON CONFLICT(probe_id,protocol,country,budget_day) DO NOTHING
  RETURNING id,probe_id,country,ip_a,ip_b
-) SELECT c.id::text,p.interface_name,ch.share_uri,host(c.ip_a),host(c.ip_b) FROM claimed c
+) SELECT c.id::text,CASE WHEN $8::boolean THEN $10::text ELSE p.interface_name END,ch.share_uri,host(c.ip_a),host(c.ip_b) FROM claimed c
  JOIN choice ch USING(country) JOIN latency_probes p ON p.id=c.probe_id AND p.enabled`,
-		cfg.nodes, id, cfg.protocol, current, preferredDownloadSource, latencyProbe, referencePairs, isReference, referenceMapping).Scan(&task.ID, &task.Interface, &task.Node, &task.IPs[0], &task.IPs[1])
+		cfg.nodes, id, cfg.protocol, current, preferredDownloadSource, latencyProbe, referencePairs, isReference, referenceMapping, os.Getenv("HOME_SELECTOR_REFERENCE_INTERFACE")).Scan(&task.ID, &task.Interface, &task.Node, &task.IPs[0], &task.IPs[1])
 	if errors.Is(err, pgx.ErrNoRows) {
 		respond(w, 200, task)
 		return

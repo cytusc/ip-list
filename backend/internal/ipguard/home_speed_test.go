@@ -30,6 +30,9 @@ func TestHomeSelectorReferenceClaimAndRead(t *testing.T) {
 	t.Setenv("PING_TIER_PRIMARY_PROBE_ID", ids[0])
 	t.Setenv("PING_TIER_SECONDARY_PROBE_ID", ids[1])
 	t.Setenv("HOME_SELECTOR_REFERENCE_PROBE_ID", ids[2])
+	refToken := strings.Repeat("r", 40)
+	t.Setenv("HOME_SELECTOR_REFERENCE_TOKEN_HASH", fmt.Sprintf("%x", probeTokenHash(refToken)))
+	t.Setenv("HOME_SELECTOR_REFERENCE_INTERFACE", "ens5")
 	tpl := strings.Repeat("f", 64)
 	t.Setenv("HOME_SELECTOR_SPEED_MAPPING", fmt.Sprintf(`[{"group_key":"vmess-HK","probe_id":"%s","node_hash":"%x","template":"%s"}]`,
 		ids[2], sha256.Sum256([]byte(raw)), tpl))
@@ -56,18 +59,18 @@ func TestHomeSelectorReferenceClaimAndRead(t *testing.T) {
 		}
 		return task
 	}
-	for _, token := range tokens[:2] {
+	for _, token := range tokens {
 		if got := claim(token); got.ID != "" {
 			t.Fatal("home or telecom could claim reference download")
 		}
 	}
-	task := claim(tokens[2])
-	if task.ID == "" || task.IPs != [2]string{"1.1.1.1", "8.8.8.8"} {
+	task := claim(refToken)
+	if task.ID == "" || task.Interface != "ens5" || task.IPs != [2]string{"1.1.1.1", "8.8.8.8"} {
 		t.Fatalf("expected exact home pair, got %v", task.IPs)
 	}
 	sample := PreferredDownloadSample{Status: 200, Bytes: PreferredDownloadBytes, DurationMS: 2200, Outcome: "complete"}
 	w := httptest.NewRecorder()
-	a.reportPreferredDownload(w, makeRequest("results", tokens[2], PreferredDownloadReport{
+	a.reportPreferredDownload(w, makeRequest("results", refToken, PreferredDownloadReport{
 		ID: task.ID, Samples: []PreferredDownloadSample{sample, sample, sample, sample},
 	}))
 	if w.Code != 200 {
@@ -86,7 +89,7 @@ func TestHomeSelectorReferenceClaimAndRead(t *testing.T) {
 		len(result.Trials) != 1 || result.Trials[0].Template != tpl || len(result.Trials[0].Samples) != 4 {
 		t.Fatalf("invalid feed HTTP %d: %s", w.Code, w.Body.String())
 	}
-	if got := claim(tokens[2]); got.ID != "" {
+	if got := claim(refToken); got.ID != "" {
 		t.Fatal("reference comparison repeated the same protocol within the daily budget")
 	}
 }
