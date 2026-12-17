@@ -14,6 +14,10 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 import yaml
 
+# systemd invokes Python with -I; load only this installed sibling.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from central_speed import load_trials, reuse_trial
+
 
 COUNTRIES = ('HK', 'JP', 'SG', 'GB', 'US')
 FULL_DOWNLOAD_BYTES = 4 * 1024 * 1024
@@ -105,12 +109,16 @@ def measure(row):
                p50_ms=statistics.median(paired) if paired else None, worst_ms=max(paired) if paired else None)
 
 
-def rank(rows, country):
+def rank(rows, country, *, latency_only=False):
     valid = [r for r in rows if r.get('score') and r['exit'] == country]
     valid.sort(key=lambda r: -r['score'])
     for row in valid:
-        row['bytes_per_second'] = float(probe(row['port'], 'download', 524288 // len(valid)))
-        row['score'] += 5 * min(1, row['bytes_per_second'] / 1048576)
+        if latency_only:
+            # No download was attempted; do not report zero throughput.
+            row['bytes_per_second'] = None
+        else:
+            row['bytes_per_second'] = float(probe(row['port'], 'download', 524288 // len(valid)))
+            row['score'] += 5 * min(1, row['bytes_per_second'] / 1048576)
         row['verified'] = probe(row['port'], 'check') == 'true'
     live = sorted((r for r in valid if r['verified']), key=lambda r: -r['score'])
     for r in live:
@@ -248,6 +256,15 @@ def comparison_order(groups, path):
 
 
 def run(rows, comparison_state=None):
+    latency_only = os.environ.get('IP_SELECTOR_LATENCY_ONLY') == '1'
+    central_trials = {}
+    if latency_only:
+        central_trials = load_trials(os.environ.get('IP_SELECTOR_SPEED_FEED'), int(time.time()),
+                                     url=os.environ.get('IP_SELECTOR_SPEED_URL', ''),
+                                     token=os.environ.get('IP_SELECTOR_SPEED_TOKEN', ''))
+    if latency_only:
+        # Do not start AB/BA downloads even if comparison was requested.
+        comparison_state = None
     rankings = {'vless': {}, 'vmess': {}}
     for row in rows:
         protocol, country = row['key'].split('-')
@@ -282,8 +299,12 @@ def run(rows, comparison_state=None):
         for key in comparison_order(list(dict.fromkeys(r['key'] for r in rows)), comparison_state):
             protocol, country = key.split('-')
             group = [r for r in rows if r['key'] == key]
-            chosen = rank_for_comparison(group, country) if comparison_state else rank(group, country)
-            chosen = compare_ranked(group, chosen, comparison_state, int(time.time()))
+            if comparison_state:
+                chosen = rank_for_comparison(group, country)
+                chosen = compare_ranked(group, chosen, comparison_state, int(time.time()))
+            else:
+                chosen = rank(group, country, latency_only=latency_only)
+                chosen = reuse_trial(chosen, {r['ip']: r for r in group if r.get('verified')}, central_trials)
             rankings[protocol][country] = dict(unicom=chosen, telecom=[])
             print(key, chosen, [(r['ip'], len(r.get('samples', [])), r.get('exit'),
                                  round(r.get('score', 0), 1)) for r in rows if r['key'] == key], flush=True)

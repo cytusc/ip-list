@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -189,8 +190,41 @@ func strictPreferredDownload(ctx context.Context, transport http.RoundTripper, t
 
 // Only scheduled, authorized current-versus-challenger comparisons enter
 // this table; the old probe wire shape and historical speed are left alone.
+// An explicitly authorized external collector can measure the home's current
+// pair as a reference. Its throughput must not be presented as a home result.
+func (a *app) preferredDownloadProbe(w http.ResponseWriter, r *http.Request) (preferredConfig, string, bool) {
+	ref := os.Getenv("HOME_SELECTOR_REFERENCE_PROBE_ID")
+	if ref == "" {
+		cfg, id := a.urlTestProbe(w, r)
+		return cfg, id, false
+	}
+	cfg, enabled := loadPreferredConfig(w, r)
+	if cfg.protocol == "" {
+		return cfg, "", false
+	}
+	id, ok := a.authorizeLatencyProbe(r)
+	if !ok {
+		apiError(w, http.StatusUnauthorized, "Invalid probe credential", nil)
+		return cfg, "", false
+	}
+	if !enabled || id != ref || ref == cfg.unicom || ref == cfg.telecom {
+		if strings.HasSuffix(r.URL.Path, "/claim") {
+			respond(w, 200, PreferredDownloadTask{})
+		} else {
+			apiError(w, http.StatusForbidden, "Probe is not the reference collector", nil)
+		}
+		return cfg, "", false
+	}
+	return cfg, id, true
+}
+
 func (a *app) claimPreferredDownload(w http.ResponseWriter, r *http.Request) {
-	cfg, id := a.urlTestProbe(w, r)
+	a.claimPreferredDownloadWithPairs(w, r, referenceHomePairs)
+}
+
+func (a *app) claimPreferredDownloadWithPairs(w http.ResponseWriter, r *http.Request,
+	readPairs func(context.Context, string, time.Time) map[string][2]string) {
+	cfg, id, isReference := a.preferredDownloadProbe(w, r)
 	if id == "" {
 		return
 	}
@@ -201,11 +235,15 @@ func (a *app) claimPreferredDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	published := readPublishedNodes(a.publishedNodesPath, cfg.protocol)
 	now := time.Now()
-	if published == nil || published.VerifiedAt.After(now) || now.Sub(published.VerifiedAt) > 2*time.Hour {
+	if !isReference && (published == nil || published.VerifiedAt.After(now) || now.Sub(published.VerifiedAt) > 2*time.Hour) {
 		respond(w, 200, PreferredDownloadTask{})
 		return
 	}
 	line := "telecom"
+	latencyProbe := id
+	if isReference {
+		latencyProbe, line = cfg.unicom, "unicom"
+	}
 	if id == cfg.unicom {
 		// On the default topology the home selector owns the Unicom
 		// byte budget. Opt in here only when that lane is not running.
@@ -216,10 +254,21 @@ func (a *app) claimPreferredDownload(w http.ResponseWriter, r *http.Request) {
 		line = "unicom"
 	}
 	current := make(map[string]string)
-	for code, group := range published.Nodes {
-		addr, err := netip.ParseAddr(group[line])
-		if err == nil && validQualityEntry(addr) {
-			current[code] = addr.String()
+	referencePairs := map[string][2]string{}
+	referenceMapping := "[]"
+	if isReference {
+		referencePairs = readPairs(r.Context(), cfg.protocol, now)
+		referenceMapping = os.Getenv("HOME_SELECTOR_SPEED_MAPPING")
+		if len(referencePairs) == 0 || len(referenceMapping) > 8192 || !json.Valid([]byte(referenceMapping)) {
+			respond(w, 200, PreferredDownloadTask{})
+			return
+		}
+	} else {
+		for code, group := range published.Nodes {
+			addr, err := netip.ParseAddr(group[line])
+			if err == nil && validQualityEntry(addr) {
+				current[code] = addr.String()
+			}
 		}
 	}
 	var task PreferredDownloadTask
@@ -240,20 +289,35 @@ func (a *app) claimPreferredDownload(w http.ResponseWriter, r *http.Request) {
  JOIN route_quality q ON q.ip=s.ip AND q.node_hash=t.node_hash
  LEFT JOIN ip_location_overrides o ON o.ip=s.ip
  LEFT JOIN dns_ip_locations l ON l.ip=s.ip AND l.policy_version=3
- WHERE q.probe_id=$2 AND q.protocol=$3 AND q.paired>=4 AND `+qualityVerifiedSQL+`
+ WHERE q.probe_id=$6 AND q.protocol=$3 AND q.paired>=4 AND `+qualityVerifiedSQL+`
  AND q.measured_at>now()-`+qualityFreshFor+` AND s.country=coalesce(o.country,l.country,s.country)
  AND NOT EXISTS(SELECT FROM ip_blacklist b WHERE b.ip=s.ip)
-), choice AS (
+), normal_choice AS (
  SELECT incumbent.country,incumbent.node_hash,incumbent.share_uri,incumbent.ip AS a,challenger.ip AS b
  FROM eligible incumbent
  JOIN LATERAL (SELECT e.ip FROM eligible e WHERE e.country=incumbent.country AND e.ip<>incumbent.ip
    ORDER BY e.paired DESC,e.score,e.ip LIMIT 1) challenger ON true
- WHERE host(incumbent.ip)=($4::jsonb->>incumbent.country)
+ WHERE NOT $8::boolean AND host(incumbent.ip)=($4::jsonb->>incumbent.country)
  AND NOT EXISTS(SELECT FROM preferred_download_trials t WHERE t.probe_id=$2 AND t.protocol=$3
    AND t.country=incumbent.country AND t.budget_day=(now() AT TIME ZONE 'UTC')::date)
  ORDER BY (SELECT max(t.leased_at) FROM preferred_download_trials t
    WHERE t.probe_id=$2 AND t.protocol=$3 AND t.country=incumbent.country) NULLS FIRST,
    incumbent.country LIMIT 1
+), reference_choice AS (
+ SELECT t.country,t.node_hash,t.share_uri,sa.ip AS a,sb.ip AS b
+ FROM templates t JOIN jsonb_each($7::jsonb) pair ON pair.key=t.country
+ JOIN available_ip_snapshot sa ON sa.ip=(pair.value->>0)::inet AND sa.country=t.country
+ JOIN available_ip_snapshot sb ON sb.ip=(pair.value->>1)::inet AND sb.country=t.country
+ WHERE $8::boolean AND sa.ip<>sb.ip
+ AND EXISTS(SELECT FROM jsonb_to_recordset($9::jsonb) AS m(group_key text,node_hash text,probe_id uuid)
+   WHERE m.group_key=$3||'-'||t.country AND m.node_hash=t.node_hash AND m.probe_id=$2)
+ AND NOT EXISTS(SELECT FROM ip_blacklist b WHERE b.ip IN (sa.ip,sb.ip))
+ AND NOT EXISTS(SELECT FROM preferred_download_trials d WHERE d.probe_id=$2 AND d.protocol=$3
+   AND d.country=t.country AND d.budget_day=(now() AT TIME ZONE 'UTC')::date)
+ ORDER BY (SELECT max(d.leased_at) FROM preferred_download_trials d WHERE
+   d.probe_id=$2 AND d.protocol=$3 AND d.country=t.country) NULLS FIRST, t.country LIMIT 1
+), choice AS (
+ SELECT * FROM normal_choice UNION ALL SELECT * FROM reference_choice
 ), claimed AS (
  INSERT INTO preferred_download_trials(probe_id,protocol,country,node_hash,ip_a,ip_b,source)
  SELECT $2,$3,choice.country,choice.node_hash,choice.a,choice.b,$5 FROM choice
@@ -269,7 +333,7 @@ func (a *app) claimPreferredDownload(w http.ResponseWriter, r *http.Request) {
  RETURNING id,probe_id,country,ip_a,ip_b
 ) SELECT c.id::text,p.interface_name,ch.share_uri,host(c.ip_a),host(c.ip_b) FROM claimed c
  JOIN choice ch USING(country) JOIN latency_probes p ON p.id=c.probe_id AND p.enabled`,
-		cfg.nodes, id, cfg.protocol, current, preferredDownloadSource).Scan(&task.ID, &task.Interface, &task.Node, &task.IPs[0], &task.IPs[1])
+		cfg.nodes, id, cfg.protocol, current, preferredDownloadSource, latencyProbe, referencePairs, isReference, referenceMapping).Scan(&task.ID, &task.Interface, &task.Node, &task.IPs[0], &task.IPs[1])
 	if errors.Is(err, pgx.ErrNoRows) {
 		respond(w, 200, task)
 		return
@@ -286,7 +350,7 @@ func (a *app) claimPreferredDownload(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) reportPreferredDownload(w http.ResponseWriter, r *http.Request) {
-	cfg, id := a.urlTestProbe(w, r)
+	cfg, id, _ := a.preferredDownloadProbe(w, r)
 	if id == "" {
 		return
 	}

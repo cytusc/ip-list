@@ -70,6 +70,7 @@ func main() {
 	tlsPin := flag.String("tls-pin", "", "服务器公钥 SHA-256（base64）")
 	once := flag.Bool("once", false, "执行一轮检测并上报后退出")
 	check := flag.Bool("check", false, "检查连接和鉴权后退出")
+	referenceOnly := flag.Bool("download-reference-only", false, "Only poll bounded download comparison tasks; do not run latency or website jobs")
 	flag.Parse()
 	if *configPath != "" {
 		content, err := os.ReadFile(*configPath)
@@ -114,6 +115,30 @@ func main() {
 		logMeasurementInterface(cfg, iface)
 		log.Printf("连接和鉴权成功：%d 个目标，间隔 %d 秒", len(cfg.IPs), cfg.Interval)
 		return
+	}
+	if *referenceOnly {
+		if !strings.HasPrefix(base, "https://") {
+			log.Fatal("reference collector requires HTTPS")
+		}
+		endpoint := base + "/api/probe-agent/urltest/compare/"
+		for {
+			for _, protocol := range []string{"vmess", "vless"} {
+				ran, err := runPreferredDownloadBatch(client, endpoint, *token, protocol)
+				if err != nil {
+					if *once {
+						log.Fatalf("Reference comparison %s failed: %v", protocol, err)
+					}
+					log.Printf("Reference comparison %s failed: %v", protocol, err)
+				}
+				if ran || err != nil {
+					break
+				}
+			}
+			if *once {
+				return
+			}
+			time.Sleep(5 * time.Minute)
+		}
 	}
 	var tasks taskCache
 	if !*once {

@@ -15,6 +15,7 @@ import (
 func (a *app) registerPreferredIPs(mux *http.ServeMux, protect func(http.Handler) http.Handler) {
 	mux.Handle("GET /available-ips/preferred", protect(http.HandlerFunc(a.preferredIPs)))
 	mux.Handle("GET /home-selector/candidates", protect(http.HandlerFunc(a.homeSelectorCandidates)))
+	mux.Handle("GET /home-selector/speed", protect(http.HandlerFunc(a.homeSelectorSpeed)))
 	mux.HandleFunc("POST /probe-agent/urltest/claim", a.claimURLTest)
 	mux.HandleFunc("POST /probe-agent/urltest/results", a.reportURLTest)
 	mux.HandleFunc("POST /probe-agent/urltest/compare/claim", a.claimPreferredDownload)
@@ -135,6 +136,9 @@ func qualityEntry(r *http.Request) string {
 
 // Only one download lease across both protocols and probes.
 func (a *app) claimSpeed(r *http.Request, cfg preferredConfig, id, entry string) (URLTestTask, error) {
+	if id == cfg.unicom && os.Getenv("HOME_SELECTOR_REFERENCE_PROBE_ID") != "" {
+		return URLTestTask{}, nil
+	}
 	ctx := r.Context()
 	var task URLTestTask
 	tx, err := a.db.Begin(ctx)

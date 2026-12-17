@@ -1,9 +1,10 @@
 [Service]
 DynamicUser=yes
 LoadCredential=result:/var/lib/bowel/core/selector-active.json
+LoadCredential=measurement:/var/lib/private/ip-selector/result.json
 StandardInput=socket
 StandardOutput=socket
-ExecStart=/usr/bin/python3 -I -c 'import json,os,socket; peer=socket.socket(fileno=0).getpeername()[0]; data=json.load(open("%d/result")); print(json.dumps(data) if peer=="100.64.0.11" else "")'
+ExecStart=/usr/bin/python3 -I /usr/local/lib/ip-selector/speed_candidates.py
 RuntimeMaxSec=5
 NoNewPrivileges=yes
 ProtectSystem=strict

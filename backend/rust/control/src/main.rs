@@ -789,6 +789,11 @@ async fn proxy(
                 "/available-ips/preferred",
             ))
         }
+        "/home-selector/speed" => Some((
+            "HOME_SELECTOR_TOKEN",
+            "home-selector-reader",
+            "/home-selector/speed",
+        )),
         "/home-selector/candidates" => Some((
             "HOME_SELECTOR_TOKEN",
             "home-selector-reader",
