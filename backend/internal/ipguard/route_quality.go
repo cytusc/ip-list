@@ -137,15 +137,16 @@ func MeasureEntryQuality(ip netip.Addr, raw, iface, target string, ping func() (
 			measurements.Failures.NoReply++
 			continue
 		}
-		proxy, err := factory(ip)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		transport, closeProbe, err := factory(ctx, ip)
 		if err != nil {
+			cancel()
 			measurements.Failures.Probe++
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		urlMS, err := MeasureProxyURLTest(ctx, proxy, target)
+		urlMS, err := MeasureProxyURLTest(ctx, transport, target)
+		closeProbe()
 		cancel()
-		proxy.Close()
 		if err == nil && urlMS > 0 && urlMS <= 60000 {
 			pair := &measurements.Pairs[index]
 			pair.Ping, pair.Delay = delay, urlMS
@@ -205,18 +206,18 @@ var entryDownloads struct {
 	until [2]time.Time
 }
 
-func (m *QualityMeasurements) download(ip netip.Addr, factory GRPCProbeFactory) {
+func (m *QualityMeasurements) download(ip netip.Addr, factory URLTestProbeFactory) {
 	entryDownloads.Lock()
 	defer entryDownloads.Unlock()
 	m.sampleDownloads(&entryDownloads.until, func(url string, limit int64) (availableIPSpeedResult, error) {
-		proxy, err := factory(ip)
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		transport, closeProbe, err := factory(ctx, ip)
 		if err != nil {
 			return availableIPSpeedResult{}, errDownloadProbe
 		}
-		defer proxy.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		defer cancel()
-		return downloadProxySpeed(ctx, proxy, url, limit)
+		defer closeProbe()
+		return downloadThroughput(ctx, transport, url, limit)
 	})
 }
 

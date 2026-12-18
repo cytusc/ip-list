@@ -14,7 +14,7 @@ import (
 	"ipguard/backend/internal/ipguard"
 )
 
-// The worker owns mihomo: certificate checks, proxy probes, CF checks, DNS
+// The worker owns external proxy measurement: certificate checks, proxy probes, CF checks, DNS
 // reconciliation, health recovery and every scheduled scan. Its only HTTP
 // surface is a loopback control adapter for the Rust control plane.
 func main() {

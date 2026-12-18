@@ -98,7 +98,7 @@ func (s PreferredDownloadSample) valid() bool {
 }
 
 func MeasurePreferredDownload(node string, ips [2]string, iface string) ([]PreferredDownloadSample, error) {
-	factory, err := NewURLTestProbe(node, iface)
+	template, err := preferredProbeTemplate(node, iface)
 	if err != nil {
 		return nil, err
 	}
@@ -120,23 +120,22 @@ func MeasurePreferredDownload(node string, ips [2]string, iface string) ([]Prefe
 			out = append(out, PreferredDownloadSample{Outcome: "skipped"})
 			continue
 		}
-		proxy, err := factory(addresses[index])
-		if err != nil {
-			out = append(out, PreferredDownloadSample{Outcome: "probe"})
-			continue
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		stopClose := context.AfterFunc(ctx, func() { _ = proxy.Close() })
-		transport := proxySpeedTransport(proxy)
-		sample := strictPreferredDownload(ctx, transport, preferredDownloadTarget)
-		stopClose()
+		sample := measurePreferredDownload(ctx, template, addresses[index], iface)
 		cancel()
-		transport.CloseIdleConnections()
-		proxy.Close()
 		rateLimited = sample.Outcome == "rate_limited"
 		out = append(out, sample)
 	}
 	return out, nil
+}
+
+func measurePreferredDownload(ctx context.Context, template map[string]any, ip netip.Addr, iface string) PreferredDownloadSample {
+	t, closeProbe, err := singBoxProbeTransport(ctx, template, ip, iface)
+	if err != nil {
+		return PreferredDownloadSample{Outcome: "probe"}
+	}
+	defer closeProbe()
+	return strictPreferredDownload(ctx, t, preferredDownloadTarget)
 }
 
 func strictPreferredDownload(ctx context.Context, transport http.RoundTripper, target string) (sample PreferredDownloadSample) {
@@ -232,6 +231,10 @@ func (a *app) claimPreferredDownloadWithPairs(w http.ResponseWriter, r *http.Req
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if cloudSpeedProbe(id) {
+		respond(w, 200, PreferredDownloadTask{})
+		return
+	}
 	if !downloadComparisonEnabled() {
 		respond(w, 200, PreferredDownloadTask{})
 		return

@@ -2,20 +2,17 @@ package ipguard
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os/exec"
 	"sync"
 	"time"
-
-	C "github.com/metacubex/mihomo/constant"
 )
 
 const (
@@ -38,6 +35,8 @@ type availableIPSpeedResult struct {
 	retryAfter string
 	Duration   int64   `json:"duration_ms"`
 	SpeedMiBs  float64 `json:"speed_mib_s"`
+	Engine     string  `json:"measurement_engine,omitempty"`
+	LatencyMS  int     `json:"real_latency_ms,omitempty"`
 }
 
 type availableIPSpeedSample struct {
@@ -104,46 +103,34 @@ func (a *app) speedTestAvailableIP(w http.ResponseWriter, r *http.Request) {
 // is unusable or below the DNS threshold. The better live route wins, so a
 // single bad peering path no longer hides a usable exit.
 func testAvailableIPSpeed(ctx context.Context, template map[string]any, ip netip.Addr) (availableIPSpeedResult, error) {
-	result, err := downloadSpeedIP(ctx, template, ip, availableIPSpeedTestURL, availableIPAutomaticSpeedTestBytes)
+	t, closeProbe, err := singBoxProbeTransport(ctx, template, ip, "")
+	if err != nil {
+		return availableIPSpeedResult{}, err
+	}
+	defer closeProbe()
+	latencyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	delay, err := realProxyLatency(latencyCtx, t, cloudProbeTarget)
+	cancel()
+	if err != nil {
+		return availableIPSpeedResult{Engine: "sing-box"}, err
+	}
+	result, err := testSpeedSources(func(target string) (availableIPSpeedResult, error) {
+		return downloadThroughput(ctx, t, target, availableIPAutomaticSpeedTestBytes)
+	})
+	result.Engine, result.LatencyMS = "sing-box", delay
+	return result, err
+}
+
+func testSpeedSources(download func(string) (availableIPSpeedResult, error)) (availableIPSpeedResult, error) {
+	result, err := download(availableIPSpeedTestURL)
 	if err == nil && result.SpeedMiBs >= dnsMinSpeedMiBs {
 		return result, nil
 	}
-	fallback, fallbackErr := downloadSpeedIP(ctx, template, ip, availableIPSpeedTestFallbackURL, availableIPAutomaticSpeedTestBytes)
+	fallback, fallbackErr := download(availableIPSpeedTestFallbackURL)
 	if fallbackErr == nil && (err != nil || fallback.SpeedMiBs > result.SpeedMiBs) {
 		return fallback, nil
 	}
 	return result, err
-}
-
-func downloadSpeedIP(ctx context.Context, template map[string]any, ip netip.Addr, target string, bytes int64) (availableIPSpeedResult, error) {
-	proxy, err := newProbe(template, ip)
-	if err != nil {
-		return availableIPSpeedResult{}, err
-	}
-	defer proxy.Close()
-	return downloadProxySpeed(ctx, proxy, target, bytes)
-}
-
-func proxySpeedTransport(proxy C.Proxy) *http.Transport {
-	return &http.Transport{
-		TLSClientConfig:    &tls.Config{MinVersion: tls.VersionTLS12},
-		DisableCompression: true,
-		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
-			metadata := &C.Metadata{NetWork: C.TCP}
-			if err := metadata.SetRemoteAddress(address); err != nil {
-				return nil, err
-			}
-			return proxy.Adapter().DialContext(ctx, metadata)
-		},
-	}
-}
-
-func downloadProxySpeed(ctx context.Context, proxy C.Proxy, target string, bytes int64) (availableIPSpeedResult, error) {
-	stopClose := context.AfterFunc(ctx, func() { _ = proxy.Close() })
-	defer stopClose()
-	transport := proxySpeedTransport(proxy)
-	defer transport.CloseIdleConnections()
-	return downloadThroughput(ctx, transport, target, bytes)
 }
 
 // A bounded sample makes one test cheap enough to cover the whole pool. Slow
@@ -164,7 +151,7 @@ func downloadThroughput(ctx context.Context, transport http.RoundTripper, target
 		return availableIPSpeedResult{}, err
 	}
 	request.Header.Set("Range", fmt.Sprintf("bytes=0-%d", maxBytes-1))
-	client := &http.Client{Transport: transport}
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	started := time.Now()
 	response, err := client.Do(request)
 	if err != nil {
@@ -236,13 +223,17 @@ func (a *app) maintainAvailableIPSpeedTests(ctx context.Context) {
 }
 
 func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
+	if _, err := exec.LookPath(singBoxBinary()); err != nil {
+		log.Print("sing-box missing; skip cloud throughput batch and preserve existing measurements")
+		return
+	}
 	primary, secondary := pingTierProbeIDs()
 	// Give each region's oldest due T1 a turn before filling the batch from the ordinary queue.
 	rows, err := a.db.Query(ctx, `SELECT host(s.ip),s.country FROM available_ip_snapshot s
  LEFT JOIN available_ip_speed_tests t ON t.ip=s.ip
  LEFT JOIN latency_probe_t1_members m ON m.ip=s.ip AND m.unicom_id::text=$2 AND m.telecom_id::text=$3
  WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
- AND (t.ip IS NULL OR t.checked_at <= now()-CASE
+ AND (t.ip IS NULL OR t.measurement_engine<>'sing-box' OR t.checked_at <= now()-CASE
    WHEN NOT t.success THEN interval '5 minutes'
    WHEN t.speed_mib_s < CASE WHEN upper(s.country)='SG' THEN 3 ELSE 5 END THEN interval '15 minutes'
    ELSE interval '4 hours' END)
@@ -414,26 +405,34 @@ func (a *app) saveAvailableIPSpeedResults(ctx context.Context, samples []availab
 		Duration  int64   `json:"duration_ms"`
 		SpeedMiBs float64 `json:"speed_mib_s"`
 		Success   bool    `json:"success"`
+		Engine    string  `json:"measurement_engine"`
+		LatencyMS int     `json:"real_latency_ms"`
 	}, len(samples))
 	for i, sample := range samples {
 		rows[i].IP = sample.IP.String()
 		rows[i].Duration = sample.Result.Duration
 		rows[i].SpeedMiBs = sample.Result.SpeedMiBs
 		rows[i].Success = sample.Success
+		rows[i].Engine = sample.Result.Engine
+		if rows[i].Engine == "" {
+			rows[i].Engine = "legacy"
+		}
+		rows[i].LatencyMS = sample.Result.LatencyMS
 	}
 	data, err := json.Marshal(rows)
 	if err != nil {
 		return err
 	}
-	_, err = a.db.Exec(ctx, `INSERT INTO available_ip_speed_tests(ip,duration_ms,speed_mib_s,checked_at,success,last_success_at)
- SELECT r.ip::inet,r.duration_ms,r.speed_mib_s,now(),r.success,CASE WHEN r.success THEN now() END
- FROM jsonb_to_recordset($1::jsonb) AS r(ip text,duration_ms bigint,speed_mib_s double precision,success boolean)
+	_, err = a.db.Exec(ctx, `INSERT INTO available_ip_speed_tests(ip,duration_ms,speed_mib_s,checked_at,success,last_success_at,measurement_engine,real_latency_ms)
+ SELECT r.ip::inet,r.duration_ms,r.speed_mib_s,now(),r.success,CASE WHEN r.success THEN now() END,r.measurement_engine,nullif(r.real_latency_ms,0)
+ FROM jsonb_to_recordset($1::jsonb) AS r(ip text,duration_ms bigint,speed_mib_s double precision,success boolean,measurement_engine text,real_latency_ms int)
  WHERE EXISTS(SELECT 1 FROM available_ip_snapshot s WHERE s.ip=r.ip::inet)
  AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=r.ip::inet)
  ON CONFLICT(ip) DO UPDATE SET
  duration_ms=CASE WHEN excluded.success THEN excluded.duration_ms ELSE available_ip_speed_tests.duration_ms END,
  speed_mib_s=CASE WHEN excluded.success THEN excluded.speed_mib_s ELSE available_ip_speed_tests.speed_mib_s END,
  last_success_at=CASE WHEN excluded.success THEN excluded.last_success_at ELSE available_ip_speed_tests.last_success_at END,
- checked_at=excluded.checked_at,success=excluded.success`, string(data))
+ checked_at=excluded.checked_at,success=excluded.success,
+ measurement_engine=excluded.measurement_engine,real_latency_ms=excluded.real_latency_ms`, string(data))
 	return err
 }

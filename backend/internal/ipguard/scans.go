@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -25,10 +26,15 @@ const defaultNodeScanConcurrency = 300
 
 // Shared across protocol jobs so concurrent scans cannot double Xray memory use.
 var xrayScanSlots = make(chan struct{}, defaultNodeScanConcurrency)
+var singBoxScanSlots = make(chan struct{}, 12)
 
 func acquireXrayScanSlot(ctx context.Context) bool {
+	return acquireScanSlot(ctx, xrayScanSlots)
+}
+
+func acquireScanSlot(ctx context.Context, slots chan struct{}) bool {
 	select {
-	case xrayScanSlots <- struct{}{}:
+	case slots <- struct{}{}:
 		return true
 	case <-ctx.Done():
 		return false
@@ -343,9 +349,19 @@ func (a *app) runScanTargets(parent context.Context, job scanJob, input scanInpu
 	ctx, cancel := scanRoundContext(parent)
 	defer cancel()
 	workerCount := min(input.Concurrency, total)
-	usesXray := job.TargetID == "" && env("PROBE_KERNEL", "mihomo") == "xray"
-	if usesXray {
-		workerCount = min(workerCount, cap(xrayScanSlots))
+	var processSlots chan struct{}
+	if job.TargetID == "" {
+		if _, err := exec.LookPath(proxyKernelBinary(template)); err != nil {
+			a.persistQueuedFinal(&job, "interrupted", "Proxy core is not executable; existing IP evidence was not updated")
+			return job
+		}
+		processSlots = singBoxScanSlots
+		if template["network"] == "xhttp" || env("PROBE_KERNEL", "sing-box") == "xray" {
+			processSlots = xrayScanSlots
+		}
+	}
+	if processSlots != nil {
+		workerCount = min(workerCount, cap(processSlots))
 	}
 	work := make(chan netip.Addr, workerCount)
 	// Bound queue allocation even when a CF job spans a large address range.
@@ -361,7 +377,7 @@ func (a *app) runScanTargets(parent context.Context, job scanJob, input scanInpu
 					return
 				}
 				// Wait before starting the per-IP deadline; other protocol jobs share slots.
-				if usesXray && !acquireXrayScanSlot(ctx) {
+				if processSlots != nil && !acquireScanSlot(ctx, processSlots) {
 					return
 				}
 				probeCtx, stop := context.WithTimeout(ctx, time.Duration(input.Timeout)*time.Millisecond)
@@ -384,8 +400,8 @@ func (a *app) runScanTargets(parent context.Context, job scanJob, input scanInpu
 					}
 				}
 				stop()
-				if usesXray {
-					<-xrayScanSlots
+				if processSlots != nil {
+					<-processSlots
 				}
 				if ctx.Err() != nil {
 					return

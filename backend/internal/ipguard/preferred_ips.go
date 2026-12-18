@@ -185,6 +185,10 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if cloudSpeedProbe(id) {
+		respond(w, 200, URLTestTask{})
+		return
+	}
 	entry := qualityEntry(r)
 	pool := r.URL.Query().Get("quality") == "pool"
 	speed := r.URL.Query().Get("speed")

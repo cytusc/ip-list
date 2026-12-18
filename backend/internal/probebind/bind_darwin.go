@@ -1,4 +1,4 @@
-package main
+package probebind
 
 import (
 	"golang.org/x/sys/unix"
@@ -6,7 +6,7 @@ import (
 	"syscall"
 )
 
-func bindSocket(raw syscall.RawConn, iface net.Interface) error {
+func Socket(raw syscall.RawConn, iface net.Interface) error {
 	var bindErr error
 	err := raw.Control(func(fd uintptr) {
 		bindErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF, iface.Index)

@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -94,9 +95,17 @@ func Open(ctx context.Context, initialize bool) (*app, func(), error) {
 	}, nil
 }
 
-// StartBackground runs every long-lived maintainer that touches mihomo or
+// StartBackground runs every long-lived maintainer that measures proxies or
 // schedules scans. Only the worker entry point calls it.
 func (a *app) StartBackground(ctx context.Context) error {
+	switch env("PROBE_KERNEL", "sing-box") {
+	case "sing-box", "xray":
+	default:
+		return errors.New("PROBE_KERNEL accepts only sing-box or xray")
+	}
+	if _, err := exec.LookPath(singBoxBinary()); err != nil {
+		return errors.New("worker requires an executable SING_BOX_BIN")
+	}
 	a.scanContext = ctx
 	maintenanceDB, err := maintenancePool(ctx, a.db.Config())
 	if err != nil {
@@ -109,7 +118,9 @@ func (a *app) StartBackground(ctx context.Context) error {
 	}()
 	go afterStartup(ctx, 5*time.Minute, maintenance.maintainConnectivityData)
 	go a.monitorScanPressure(ctx)
-	go a.maintainAvailableIPSnapshot(ctx)
+	if env("AVAILABLE_IP_SNAPSHOT_OWNER", "go") != "rust" {
+		go a.maintainAvailableIPSnapshot(ctx)
+	}
 	go a.maintainAvailableIPSpeedTests(ctx)
 	go afterStartup(ctx, time.Minute, maintenance.maintainProbeSamples)
 	go a.maintainNodeHealth(ctx)

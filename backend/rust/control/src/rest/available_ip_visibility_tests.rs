@@ -65,6 +65,23 @@ async fn four_probe_visibility_counts_before_list_pagination() {
     assert_eq!((total, page, items), (0, 1, json!([])));
     assert_eq!(meta["allTotal"], 21);
 
+    db.batch_execute(r#"
+        UPDATE dns_settings SET config='{"enabled":true,"website_enabled":true,"domain":"d.invalid"}';
+        INSERT INTO dns_sync_runs VALUES (1, '{"mode":"sync","domain":"d.invalid","records":[
+          {"type":"A","name":"hk.d.invalid","applied":true,"desired":["198.19.82.2","198.19.82.3","198.19.82.3","198.19.82.12"]},
+          {"type":"A","name":"url.d.invalid","applied":false,"current":["198.19.82.3"],"desired":["198.19.82.2"]}
+        ]}');
+    "#).await.unwrap();
+    let (items, total, _, _, meta) = list("node_dns_status=synced&url_dns_status=not_synced").await.unwrap();
+    assert_eq!((total, ips(&items)), (1, vec!["198.19.82.2".to_string()]));
+    assert_eq!(items[0]["node_dns_status"], "synced");
+    assert_eq!(items[0]["url_dns_status"], "not_synced");
+    assert_eq!(meta["allTotal"], 21);
+    let (items, total, _, _, _) = list("node_dns_status=synced&url_dns_status=synced").await.unwrap();
+    assert_eq!((total, ips(&items)), (1, vec!["198.19.82.3".to_string()]));
+    assert_eq!(list("node_dns_status=disabled").await.unwrap().1, 0);
+    assert_eq!(list("node_dns_status=not_synced&url_dns_status=not_synced").await.unwrap().1, 19);
+
     // Search uses the same decision as list/facets; .12 crosses a 1 ms minute
     // boundary, .26 has no current-minute reports, .17 is only just fresh
     // per probe, and .27 has an older success before a new qualifying outage.

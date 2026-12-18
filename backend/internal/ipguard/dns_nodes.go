@@ -174,7 +174,7 @@ func checkDNSNode(ctx context.Context, template map[string]any, ip netip.Addr) (
 	stopCertificate()
 	if err == nil {
 		proxyCtx, stopProxy := context.WithTimeout(ctx, 8*time.Second)
-		_, err = probeMihomo(proxyCtx, template, ip, "https://www.gstatic.com/generate_204")
+		_, err = measureProxyConnectivity(proxyCtx, template, ip, cloudProbeTarget, false)
 		stopProxy()
 	}
 	return certificate, err

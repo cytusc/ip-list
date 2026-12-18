@@ -1,16 +1,16 @@
 //! IP Guard latency probe.
 //!
-//! Measures the physical egress of the machine that runs it: ICMP echo (through
-//! the system `ping`, matching the OS behaviour) or a TCP handshake. The probe
+//! Measures the physical egress using system ICMP echo or a TCP handshake. The probe
 //! never routes through HTTP/SOCKS proxies, and never falls back to the default
 //! route when the configured physical interface is unavailable.
 
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
+#[cfg(any(not(windows), test))]
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -30,6 +30,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 use x509_cert::Certificate;
+
+#[cfg(test)]
+mod tests;
+#[cfg(windows)]
+mod windows;
 
 #[derive(Debug, Clone, Deserialize)]
 struct Settings {
@@ -51,7 +56,7 @@ struct Settings {
     interface_name: String,
 }
 
-#[derive(Debug, Serialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 struct ResultItem {
     ip: String,
     delay_ms: f64,
@@ -145,10 +150,9 @@ fn main() {
             Ok(value) => value,
             Err(err) => fatal(&err),
         };
-        if settings.mode != "tcp" && !cfg!(windows) {
-            if Command::new("ping").arg("-h").output().is_err() {
-                fatal("未找到系统 ping，请先安装 iputils-ping");
-            }
+        #[cfg(not(windows))]
+        if settings.mode != "tcp" && Command::new("ping").arg("-h").output().is_err() {
+            fatal("The system ping executable is not available");
         }
         let iface = match measurement_interface(&settings.interface_name) {
             Ok(value) => value,
@@ -171,12 +175,18 @@ fn main() {
     }
 
     let spool_dir = if args.config.is_empty() {
-        env::var_os("LOCALAPPDATA").or_else(|| env::var_os("XDG_CACHE_HOME"))
-            .map(PathBuf::from).or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+        env::var_os("LOCALAPPDATA")
+            .or_else(|| env::var_os("XDG_CACHE_HOME"))
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
             .unwrap_or_else(|| fatal("未找到用户缓存目录，请用 -config 配置探针"))
             .join("ip-list-latency-probe")
     } else {
-        Path::new(&args.config).parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf()
+        Path::new(&args.config)
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf()
     };
 
     loop {
@@ -192,12 +202,19 @@ fn main() {
                 continue;
             }
         };
-        if settings.probe_id.len() != 36 || !settings.probe_id.bytes().all(|value| value.is_ascii_hexdigit() || value == b'-') {
+        if settings.probe_id.len() != 36
+            || !settings
+                .probe_id
+                .bytes()
+                .all(|value| value.is_ascii_hexdigit() || value == b'-')
+        {
             fatal("控制端未返回有效 probe_id，请先升级控制端");
         }
         let pending = spool_dir.join(format!("pending-{}.json", settings.probe_id));
         if let Err(err) = flush_pending(&pending, &client, &base, &args.token) {
-            if args.once { fatal(&err); }
+            if args.once {
+                fatal(&err);
+            }
             log(&format!("待补传批次保留：{err}"));
             thread::sleep(Duration::from_secs(15));
             continue;
@@ -216,9 +233,14 @@ fn main() {
         settings.interface_name = iface.name.clone();
         log_measurement_interface(&settings, &iface);
 
-        let results = run_measurements(&settings, &iface);
+        let (results, local_errors) = run_measurements(&settings, &iface);
+        if local_errors > 0 {
+            log(&format!("{local_errors} targets skipped because local measurement failed; no remote failure reported for them"));
+        }
         if !results.is_empty() {
-            if let Err(err) = save_pending(&pending, &results, &settings) { fatal(&err); }
+            if let Err(err) = save_pending(&pending, &results, &settings) {
+                fatal(&err);
+            }
             if let Err(err) = flush_pending(&pending, &client, &base, &args.token) {
                 if args.once {
                     fatal(&format!("上报检测结果失败: {err}"));
@@ -400,44 +422,93 @@ fn load_settings(
         .map_err(|err| format!("探针任务无法解析：{err}"))
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+struct ReportBatch {
+    batch_id: String,
+    mode: String,
+    tcp_port: i32,
+    results: Vec<ResultItem>,
+}
+
 fn save_pending(path: &Path, results: &[ResultItem], settings: &Settings) -> Result<(), String> {
-    let mode = if settings.mode.is_empty() { "icmp" } else { settings.mode.as_str() };
+    let mode = if settings.mode.is_empty() {
+        "icmp"
+    } else {
+        settings.mode.as_str()
+    };
     let port = if mode == "tcp" { settings.tcp_port } else { 0 };
     let mut batches = Vec::new();
     for chunk in results.chunks(5000) {
         let mut random = [0u8; 16];
-        rustls::crypto::ring::default_provider().secure_random.fill(&mut random)
-            .map_err(|_| "无法生成上报批次 ID".to_string())?;
+        rustls::crypto::ring::default_provider()
+            .secure_random
+            .fill(&mut random)
+            .map_err(|_| "Could not generate report batch ID".to_string())?;
         let id: String = random.iter().map(|byte| format!("{byte:02X}")).collect();
-        batches.push(serde_json::json!({"batch_id": id, "mode": mode, "tcp_port": port, "results": chunk}));
+        batches.push(ReportBatch {
+            batch_id: id,
+            mode: mode.to_owned(),
+            tcp_port: port,
+            results: chunk.to_vec(),
+        });
     }
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let encoded = serde_json::to_vec(&batches).map_err(|err| err.to_string())?;
+    write_batches(path, &batches)
+}
+
+// Match the Go spool format and ensure that a failed write cannot overwrite
+// the previous durable batch.
+fn write_batches(path: &Path, batches: &[ReportBatch]) -> Result<(), String> {
+    let timestamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp = path.with_extension(format!("{}.{timestamp}.tmp", std::process::id()));
     let persist = || -> std::io::Result<()> {
         fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-        let mut file = fs::File::create(&temp)?;
-        file.write_all(&encoded)?;
-        file.sync_all()?;
-        drop(file);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options.open(&temp)?;
+        let mut writer = BufWriter::new(file);
+        serde_json::to_writer(&mut writer, batches)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        drop(writer);
         fs::rename(&temp, path)
     };
     persist().map_err(|err| {
-        let _ = fs::remove_file(&temp);
-        format!("无法保留待上报数据：{err}")
+        // Do not delete a temp file owned by another process.
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_file(&temp);
+        }
+        format!("Could not persist the measurement batch: {err}")
     })
 }
 
-fn flush_pending(path: &Path, client: &reqwest::blocking::Client, base: &str, token: &str) -> Result<(), String> {
-    let data = match fs::read(path) {
-        Ok(data) => data,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+fn flush_pending(
+    path: &Path,
+    client: &reqwest::blocking::Client,
+    base: &str,
+    token: &str,
+) -> Result<(), String> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err.to_string()),
     };
-    let batches: Vec<serde_json::Value> = serde_json::from_slice(&data).map_err(|err| err.to_string())?;
-    for batch in batches {
-        if !report(client, base, token, &batch)? {
-            log("探针配置已变更，停止补传旧模式");
-            break;
+    let batches: Vec<ReportBatch> =
+        serde_json::from_reader(io::BufReader::new(file)).map_err(|err| err.to_string())?;
+    for (index, batch) in batches.iter().enumerate() {
+        match report(client, base, token, batch) {
+            Ok(true) => (),
+            Ok(false) => log("Probe mode changed; dropped only the rejected batch"),
+            Err(err) => {
+                if index > 0 {
+                    write_batches(path, &batches[index..])?;
+                }
+                return Err(err);
+            }
         }
     }
     fs::remove_file(path).map_err(|err| err.to_string())
@@ -447,7 +518,7 @@ fn report(
     client: &reqwest::blocking::Client,
     base: &str,
     token: &str,
-    body: &serde_json::Value,
+    body: &ReportBatch,
 ) -> Result<bool, String> {
     let response = client
         .post(format!("{base}/api/probe-agent/results"))
@@ -456,17 +527,25 @@ fn report(
         .header("X-Probe-Features", "tcp-ping-v1")
         .json(body)
         .send()
-        .map_err(|err| format!("上报检测结果失败：{err}"))?;
+        .map_err(|err| format!("Report connection failed: {err}"))?;
     let status = response.status();
-    if status == reqwest::StatusCode::CONFLICT { return Ok(false); }
+    if status == reqwest::StatusCode::CONFLICT {
+        return Ok(false);
+    }
     if !status.is_success() {
         let mut body = String::new();
         let _ = response.take(4096).read_to_string(&mut body);
         return Err(format!("HTTP {}: {}", status.as_u16(), body.trim()));
     }
-    let ack: serde_json::Value = response.json().map_err(|err| format!("读取上报确认失败：{err}"))?;
-    if !ack["saved"].as_u64().is_some_and(|saved| saved as usize <= body["results"].as_array().map_or(0, Vec::len)) {
-        return Err("无效的上报确认".into());
+    #[derive(Deserialize)]
+    struct Ack {
+        saved: u64,
+    }
+    let ack: Ack = response
+        .json()
+        .map_err(|err| format!("Invalid report acknowledgement: {err}"))?;
+    if ack.saved > body.results.len() as u64 {
+        return Err("Invalid report acknowledgement count".into());
     }
     Ok(true)
 }
@@ -486,6 +565,8 @@ fn heartbeat_loop(client: &reqwest::blocking::Client, base: &str, token: &str) {
 
 struct Interface {
     name: String,
+    #[cfg(any(windows, target_os = "macos"))]
+    index: u32,
     v4: Vec<Ipv4Addr>,
 }
 
@@ -514,55 +595,83 @@ fn measurement_interface(configured: &str) -> Result<Interface, String> {
     }
 }
 
+fn physical_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "utun",
+        "tun",
+        "tap",
+        "wg",
+        "tailscale",
+        "docker",
+        "veth",
+        "br-",
+        "bridge",
+        "virbr",
+        "vmnet",
+        "awdl",
+        "llw",
+        "anpi",
+        "gif",
+        "stf",
+        "ipsec",
+        "zt",
+    ];
+    const MARKERS: &[&str] = &[
+        "clash",
+        "mihomo",
+        "sing-box",
+        "wintun",
+        "wireguard",
+        "vpn",
+        "loopback",
+    ];
+    lower != "lo"
+        && !PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
+        && !MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
 fn physical_interfaces() -> Vec<Interface> {
-    let mut grouped: BTreeMap<String, Vec<Ipv4Addr>> = BTreeMap::new();
-    if let Ok(list) =
-        <network_interface::NetworkInterface as network_interface::NetworkInterfaceConfig>::show()
-    {
-        for iface in list {
-            for addr in iface.addr {
-                if let IpAddr::V4(ip) = addr.ip() {
-                    if !ip.is_loopback() && !ip.is_unspecified() {
-                        grouped.entry(iface.name.clone()).or_default().push(ip);
-                    }
-                }
-            }
-        }
-    }
-    let mut result = Vec::new();
-    for (name, addrs) in grouped {
-        let lower = name.to_lowercase();
-        if lower.starts_with("lo") || lower.contains("loopback") {
+    use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+    let mut grouped: BTreeMap<String, Interface> = BTreeMap::new();
+    for iface in NetworkInterface::show().unwrap_or_default() {
+        if iface.internal
+            || iface.mac_addr.is_none()
+            || iface.index == 0
+            || !physical_name(&iface.name)
+        {
             continue;
         }
-        for prefix in [
-            "utun", "tun", "tap", "wg", "tailscale", "docker", "veth", "br-", "bridge", "virbr",
-            "vmnet", "awdl", "llw", "anpi", "gif", "stf", "ipsec", "zt",
-        ] {
-            if lower.starts_with(prefix) {
-                continue;
-            }
+        let ipv4 = iface
+            .addr
+            .into_iter()
+            .filter_map(|addr| match addr.ip() {
+                IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if ipv4.is_empty() {
+            continue;
         }
-        for marker in [
-            "clash",
-            "mihomo",
-            "sing-box",
-            "wintun",
-            "wireguard",
-            "vpn",
-        ] {
-            if lower.contains(marker) {
-                continue;
-            }
-        }
-        result.push(Interface { name, v4: addrs });
+        grouped
+            .entry(iface.name.clone())
+            .or_insert_with(|| Interface {
+                name: iface.name,
+                #[cfg(any(windows, target_os = "macos"))]
+                index: iface.index,
+                v4: Vec::new(),
+            })
+            .v4
+            .extend(ipv4);
     }
-    result
+    grouped.into_values().collect()
 }
 
 fn log_measurement_interface(settings: &Settings, iface: &Interface) {
     let engine = if settings.mode == "tcp" {
         "TCP socket"
+    } else if cfg!(windows) {
+        "Windows ICMP API"
     } else {
         "系统 ping"
     };
@@ -571,163 +680,179 @@ fn log_measurement_interface(settings: &Settings, iface: &Interface) {
     } else {
         "ICMP Ping".to_string()
     };
-    let v4 = iface.v4.first().map(|ip| ip.to_string()).unwrap_or_default();
+    let v4 = iface
+        .v4
+        .first()
+        .map(|ip| ip.to_string())
+        .unwrap_or_default();
     log(&format!(
         "{label} 检测绑定出口网卡：{}（IPv4={}，{}）",
         iface.name, v4, engine
     ));
 }
 
-fn run_measurements(settings: &Settings, iface: &Interface) -> Vec<ResultItem> {
-    let mut concurrency = settings.concurrency;
-    if concurrency < 1 {
-        concurrency = 64;
-    }
-    if concurrency > 512 {
-        concurrency = 512;
-    }
+fn run_measurements(settings: &Settings, iface: &Interface) -> (Vec<ResultItem>, usize) {
     let timeout = if settings.timeout_ms < 250 {
         1000
     } else {
-        settings.timeout_ms
+        settings.timeout_ms.min(10000)
     } as u64;
-    let total = settings.ips.len();
-    if total == 0 {
-        return Vec::new();
-    }
-    let workers = (concurrency as usize).min(total);
-    let next = Arc::new(AtomicUsize::new(0));
-    let (tx, rx) = mpsc::channel::<ResultItem>();
-    let failures = Arc::new(AtomicUsize::new(0));
-    let ips = Arc::new(settings.ips.clone());
-    let mode = settings.mode.clone();
-    let port = settings.tcp_port;
-    let iface_name = iface.name.clone();
-    let source4 = iface.v4.first().copied();
-    let handles: Vec<_> = (0..workers)
-        .map(|_| {
-            let next = Arc::clone(&next);
-            let ips = Arc::clone(&ips);
+    let configured_workers = if settings.concurrency < 1 {
+        64
+    } else {
+        settings.concurrency.min(512)
+    };
+    measure_parallel(&settings.ips, configured_workers as usize, &|ip| {
+        if settings.mode == "tcp" {
+            tcp_ping(ip, settings.tcp_port, timeout, iface)
+        } else {
+            icmp_ping(ip, timeout, iface)
+        }
+    })
+}
+
+// Local errors must not be recorded as dead addresses. Only completed
+// measurements (including genuine non-response) can enter the upload batch.
+fn measure_parallel(
+    ips: &[String],
+    limit: usize,
+    measure: &(impl Fn(Ipv4Addr) -> io::Result<Option<f64>> + Sync),
+) -> (Vec<ResultItem>, usize) {
+    let workers = ips.len().min(limit);
+    let next = AtomicUsize::new(0);
+    let failures = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel();
+    let items = thread::scope(|scope| {
+        for _ in 0..workers {
             let tx = tx.clone();
-            let failures = Arc::clone(&failures);
-            let mode = mode.clone();
-            let iface_name = iface_name.clone();
-            thread::spawn(move || loop {
+            let next = &next;
+            let failures = &failures;
+            scope.spawn(move || loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
-                if index >= ips.len() {
-                    return;
-                }
-                let raw = &ips[index];
+                let Some(raw) = ips.get(index) else { return };
                 let Ok(ip) = raw.parse::<Ipv4Addr>() else {
                     continue;
                 };
-                let started = SystemTime::now();
-                let checked_at: DateTime<Utc> = started.into();
-                let result = if mode == "tcp" {
-                    tcp_ping(ip, port, timeout, source4)
-                } else {
-                    icmp_ping(ip, timeout, &iface_name, source4)
-                };
-                match result {
-                    Some(delay) => {
+                let checked_at: DateTime<Utc> = SystemTime::now().into();
+                match measure(ip) {
+                    Ok(delay) => {
                         let _ = tx.send(ResultItem {
                             ip: ip.to_string(),
-                            delay_ms: delay,
-                            success: true,
+                            delay_ms: delay.unwrap_or(0.0),
+                            success: delay.is_some(),
                             checked_at,
                         });
                     }
-                    None => {
+                    Err(_) => {
                         failures.fetch_add(1, Ordering::Relaxed);
-                        let _ = tx.send(ResultItem {
-                            ip: ip.to_string(),
-                            delay_ms: 0.0,
-                            success: false,
-                            checked_at,
-                        });
                     }
                 }
-            })
-        })
-        .collect();
-    drop(tx);
-    let mut items = Vec::with_capacity(total);
-    for item in rx {
-        items.push(item);
-    }
-    for handle in handles {
-        let _ = handle.join();
-    }
-    items
+            });
+        }
+        drop(tx);
+        rx.into_iter().collect()
+    });
+    (items, failures.into_inner())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn skips_ipv6_measurements() {
-        let settings = Settings {
-            probe_id: String::new(), mode: "icmp".into(), tcp_port: 0,
-            ips: vec!["::1".into(), "2001:db8::1".into(), "::ffff:192.0.2.1".into()],
-            interval_seconds: 20, timeout_ms: 1000, concurrency: 10, interface_name: "unused".into(),
-        };
-        let iface = Interface { name: "unused".into(), v4: vec![] };
-        assert!(run_measurements(&settings, &iface).is_empty());
-    }
-}
-
-fn tcp_ping(ip: Ipv4Addr, port: i32, timeout_ms: u64, source: Option<Ipv4Addr>) -> Option<f64> {
-    if !(1..=65535).contains(&port) {
-        return None;
-    }
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).ok()?;
-    if let Some(source) = source {
-        let _ = socket.bind(&SocketAddrV4::new(source, 0).into());
-    }
-    let started = Instant::now();
-    socket
-        .connect_timeout(&SocketAddrV4::new(ip, port as u16).into(), Duration::from_millis(timeout_ms))
-        .ok()?;
-    let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-    Some(elapsed.max(0.01))
-}
-
-fn icmp_ping(
+fn tcp_ping(
     ip: Ipv4Addr,
+    port: i32,
     timeout_ms: u64,
-    iface_name: &str,
-    source: Option<Ipv4Addr>,
-) -> Option<f64> {
-    let mut command = Command::new("ping");
-    let timeout = Duration::from_millis(timeout_ms);
-    if cfg!(windows) {
-        command.arg("-4");
-        command.args(["-n", "1", "-w", &timeout_ms.to_string()]);
-        if let Some(source) = source {
-            command.args(["-S", &source.to_string()]);
-        }
-    } else if cfg!(target_os = "macos") {
-        command.args(["-n", "-c", "1", "-W", &timeout_ms.to_string()]);
-        if !iface_name.is_empty() {
-            command.args(["-b", iface_name]);
-        }
-    } else {
-        let seconds = ((timeout.as_millis() as f64) / 1000.0).ceil() as u64;
-        command.args(["-n", "-c", "1", "-W", &seconds.max(1).to_string()]);
-        if !iface_name.is_empty() {
-            command.args(["-I", iface_name]);
-        }
+    iface: &Interface,
+) -> io::Result<Option<f64>> {
+    if !(1..=65535).contains(&port) {
+        return Err(io::ErrorKind::InvalidInput.into());
     }
-    command.arg(ip.to_string());
-    command.env("LC_ALL", "C").env("LANG", "C");
-    let output = command.output().ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let fallback = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{text}\n{fallback}");
-    parse_delay(&combined)
+    let source = iface
+        .v4
+        .first()
+        .copied()
+        .ok_or(io::ErrorKind::AddrNotAvailable)?;
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    #[cfg(windows)]
+    windows::bind_interface(&socket, iface.index)?;
+    #[cfg(target_os = "linux")]
+    socket.bind_device(Some(iface.name.as_bytes()))?;
+    #[cfg(target_os = "macos")]
+    socket.bind_device_by_index_v4(std::num::NonZeroU32::new(iface.index))?;
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    return Err(io::ErrorKind::Unsupported.into());
+    socket.bind(&SocketAddrV4::new(source, 0).into())?;
+    let started = Instant::now();
+    match socket.connect_timeout(
+        &SocketAddrV4::new(ip, port as u16).into(),
+        Duration::from_millis(timeout_ms),
+    ) {
+        Ok(()) => Ok(Some((started.elapsed().as_secs_f64() * 1000.0).max(0.01))),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
+#[cfg(windows)]
+fn icmp_ping(ip: Ipv4Addr, timeout_ms: u64, iface: &Interface) -> io::Result<Option<f64>> {
+    let source = iface
+        .v4
+        .first()
+        .copied()
+        .ok_or(io::ErrorKind::AddrNotAvailable)?;
+    windows::echo(ip, source, timeout_ms)
+}
+
+#[cfg(not(windows))]
+fn icmp_ping(ip: Ipv4Addr, timeout_ms: u64, iface: &Interface) -> io::Result<Option<f64>> {
+    if iface.name.is_empty() || iface.v4.is_empty() {
+        return Err(io::ErrorKind::AddrNotAvailable.into());
+    }
+    let mut command = Command::new("ping");
+    if cfg!(target_os = "macos") {
+        command.args([
+            "-n",
+            "-c",
+            "1",
+            "-W",
+            &timeout_ms.to_string(),
+            "-b",
+            &iface.name,
+        ]);
+    } else {
+        let seconds = timeout_ms.div_ceil(1000).max(1);
+        command.args([
+            "-n",
+            "-c",
+            "1",
+            "-W",
+            &seconds.to_string(),
+            "-I",
+            &iface.name,
+        ]);
+    }
+    command
+        .arg(ip.to_string())
+        .env("LC_ALL", "C")
+        .env("LANG", "C");
+    let output = command.output()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    if let Some(delay) = parse_delay(&text) {
+        return Ok(Some(delay));
+    }
+    if text.contains("0 received") || text.contains("0 packets received") {
+        return Ok(None);
+    }
+    Err(io::Error::other(
+        "the local ping command returned no usable measurement",
+    ))
+}
+
+#[cfg(not(windows))]
 fn parse_delay(output: &str) -> Option<f64> {
     for marker in ["time=", "时间=", "time<", "时间<"] {
         if let Some(position) = output.find(marker) {

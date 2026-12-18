@@ -4,7 +4,7 @@ import "net/http"
 
 // InternalHandler is the loopback-only control surface of the Go data plane.
 // The Rust control plane owns authentication, CRUD and aggregation; the Go
-// worker is kept for mihomo-backed work that cannot be executed without the
+// worker is kept for proxy-core work that cannot be executed without the
 // embedded proxy engine.
 func (a *app) InternalHandler() http.Handler {
 	mux := http.NewServeMux()

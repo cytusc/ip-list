@@ -102,17 +102,24 @@ func TestVMessProbe(t *testing.T) {
 	if _, err := NewURLTestProbe(vmessFixture(""), ""); err == nil {
 		t.Fatal("missing WS host")
 	}
-	factory, err := NewURLTestProbe(vmessFixture("hk.example.org"), "")
+	template, err := preferredProbeTemplate(vmessFixture("hk.example.org"), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxy, err := factory(netip.MustParseAddr("192.0.2.1"))
+	out, err := singBoxOutbound(template, netip.MustParseAddr("192.0.2.1"), "")
+	if err != nil || out["server"] != "192.0.2.1" || out["server_port"] != 443 ||
+		out["tls"].(map[string]any)["server_name"] != "hk.example.org" {
+		t.Fatalf("candidate and authority diverged: %v", err)
+	}
+	raw := "vmess://01234567-89ab-4cde-8123-456789abcdef@original.example:443?type=ws&security=tls&sni=hk.example.org&host=hk.example.org&path=%2Fws&ed=2048&alpn=http%2F1.1&fp=chrome"
+	ae, err := preferredProbeTemplate(raw, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer proxy.Close()
-	if proxy.Addr() != "192.0.2.1:443" {
-		t.Fatal(proxy.Addr())
+	out, err = singBoxOutbound(ae, netip.MustParseAddr("192.0.2.1"), "")
+	ws := out["transport"].(map[string]any)
+	if err != nil || ws["path"] != "/ws" || ws["max_early_data"] != 2048 || ws["early_data_header_name"] != "Sec-WebSocket-Protocol" {
+		t.Fatalf("AEAD compatibility lost: %v", err)
 	}
 }
 

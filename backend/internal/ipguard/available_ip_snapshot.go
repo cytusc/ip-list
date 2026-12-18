@@ -2,6 +2,7 @@ package ipguard
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"log"
 	"time"
@@ -19,22 +20,8 @@ const availableIPSnapshotInterval = 60 * time.Second
 
 // The source view is authoritative. Publish its delta atomically; rows which
 // did not change keep both their tuple and refreshed_at, even on a safety pass.
-const availableIPSnapshotSQL = `WITH wanted AS MATERIALIZED (
- SELECT ip,asn,provider,country,protocols,checks,last_checked_at FROM available_ip_snapshot_source
-), changed AS (
- INSERT INTO available_ip_snapshot(ip,asn,provider,country,protocols,checks,last_checked_at)
- SELECT w.ip,w.asn,w.provider,w.country,w.protocols,w.checks,w.last_checked_at
- FROM wanted w LEFT JOIN available_ip_snapshot old ON old.ip=w.ip
- WHERE old.ip IS NULL OR (old.asn,old.provider,old.country,old.protocols,old.checks,old.last_checked_at)
-   IS DISTINCT FROM (w.asn,w.provider,w.country,w.protocols,w.checks,w.last_checked_at)
- ON CONFLICT(ip) DO UPDATE SET asn=excluded.asn,provider=excluded.provider,country=excluded.country,
-   protocols=excluded.protocols,checks=excluded.checks,last_checked_at=excluded.last_checked_at,refreshed_at=now()
- RETURNING 1
-), removed AS (
- DELETE FROM available_ip_snapshot s WHERE NOT EXISTS(SELECT 1 FROM wanted w WHERE w.ip=s.ip)
- RETURNING 1
-)
-SELECT (SELECT count(*) FROM changed)+(SELECT count(*) FROM removed)`
+//go:embed available_ip_snapshot.sql
+var availableIPSnapshotSQL string
 
 // Hash only the available IPv4 gRPC subset, not all scan results or whole
 // registries. Address identity, per-IP measurements, enabled node configs,
@@ -44,27 +31,9 @@ SELECT (SELECT count(*) FROM changed)+(SELECT count(*) FROM removed)`
 // can lag, be disabled or reset; fingerprints can collide. Always reconcile
 // from the actual source on the first successful poll after five minutes.
 const availableIPSnapshotMaxAge = 5 * availableIPSnapshotInterval
-const availableIPSnapshotSignatureSQL = `WITH pool AS (
- SELECT p.ip,p.config_hash,p.delay_ms,p.checked_at,COALESCE(o.country,l.country,'') AS country
- FROM node_ip_pool p
- LEFT JOIN ip_location_overrides o ON o.ip=p.ip
- LEFT JOIN dns_ip_locations l ON l.ip=p.ip AND l.policy_version=3
- WHERE p.protocol='grpc' AND p.available AND family(p.ip)=4
-   AND p.certificate->>'status' IN ('passed','not_required')
-   AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)
-), registry(rel) AS (
- VALUES ('networks'::regclass),('asns'::regclass),('asn_prefixes'::regclass)
-)
-SELECT concat_ws('|',count(*),COALESCE(bit_xor(hash_record_extended(
- ROW(ip,config_hash,delay_ms,checked_at,country),0)),0),
- COALESCE((SELECT md5(string_agg(h,',' ORDER BY h)) FROM (
-   SELECT DISTINCT md5(share_uri) AS h FROM nodes WHERE enabled AND share_uri<>''
- ) n),''),
- (SELECT array_agg(ARRAY[rel::oid::bigint,pg_relation_filenode(rel)::bigint,
-    pg_stat_get_tuples_inserted(rel),pg_stat_get_tuples_updated(rel),pg_stat_get_tuples_deleted(rel)] ORDER BY rel)
-  FROM registry),
- extract(epoch FROM pg_postmaster_start_time()),current_setting('track_counts'))
-FROM pool`
+
+//go:embed available_ip_snapshot_signature.sql
+var availableIPSnapshotSignatureSQL string
 
 type availableIPSnapshotState struct {
 	signature    string

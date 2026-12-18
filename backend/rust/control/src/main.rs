@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 mod asn;
 mod read_timing;
 mod rest;
+mod available_ip_snapshot;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{OriginalUri, Request, State};
@@ -113,6 +114,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(url) if !url.trim().is_empty() => Some(database_pool(&url)?),
         _ => None,
     };
+    let owner = env::var("AVAILABLE_IP_SNAPSHOT_OWNER").unwrap_or_else(|_| "go".into());
+    match owner.as_str() {
+        "go" => (),
+        "rust" if database.is_some() => (),
+        "rust" => return Err("AVAILABLE_IP_SNAPSHOT_OWNER=rust requires DATABASE_URL".into()),
+        _ => return Err("AVAILABLE_IP_SNAPSHOT_OWNER accepts only go or rust".into()),
+    }
+    let state_snapshot_pool = if owner == "rust" { database.clone() } else { None };
     let state = AppState {
         go: env::var("WORKER_URL")
             .or_else(|_| env::var("API_URL"))
@@ -161,11 +170,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("control listening on http://{addr} (web={})", web.display());
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    // One process owns this schedule. Retain the same advisory lock as the
+    // Go worker, including during a controlled transition.
+    let snapshot_task = if owner == "rust" {
+        let pool = state_snapshot_pool.expect("snapshot owner is validated above");
+        Some(tokio::spawn(available_ip_snapshot::maintain(pool)))
+    } else {
+        None
+    };
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;
+    if let Some(task) = snapshot_task {
+        task.abort();
+        let _ = task.await;
+    }
     Ok(())
 }
 

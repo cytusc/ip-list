@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"ipguard/backend/internal/probebind"
 	"log"
 	"net"
 	"net/netip"
@@ -33,7 +34,7 @@ func tcpConnect(ip netip.Addr, port int, timeout time.Duration, iface net.Interf
 	}
 	dialer := net.Dialer{Timeout: timeout, LocalAddr: &net.TCPAddr{IP: local.AsSlice()},
 		Control: func(_, _ string, raw syscall.RawConn) error {
-			return bindSocket(raw, iface)
+			return probebind.Socket(raw, iface)
 		},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)

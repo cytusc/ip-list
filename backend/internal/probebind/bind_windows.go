@@ -1,4 +1,4 @@
-package main
+package probebind
 
 import (
 	"encoding/binary"
@@ -7,7 +7,7 @@ import (
 	"syscall"
 )
 
-func bindSocket(raw syscall.RawConn, iface net.Interface) error {
+func Socket(raw syscall.RawConn, iface net.Interface) error {
 	var bindErr error
 	err := raw.Control(func(fd uintptr) {
 		var index [4]byte

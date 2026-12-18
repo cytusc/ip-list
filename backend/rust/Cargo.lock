@@ -997,6 +997,7 @@ dependencies = [
  "sha2 0.10.9",
  "socket2 0.5.10",
  "webpki-roots 0.26.11",
+ "windows-sys 0.61.2",
  "x509-cert",
 ]
 

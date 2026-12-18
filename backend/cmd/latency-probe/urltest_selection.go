@@ -133,16 +133,18 @@ func runURLTestSelection(args []string, output io.Writer) error {
 	return nil
 }
 
-func measureProxy(ip netip.Addr, iface string, newProxy ipguard.GRPCProbeFactory) (urlTestPair, int, error) {
-	proxy, err := newProxy(ip)
+func measureProxy(ip netip.Addr, iface string, newProxy ipguard.URLTestProbeFactory) (urlTestPair, int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	transport, closeProbe, err := newProxy(ctx, ip)
 	if err != nil {
 		return urlTestPair{}, 0, fmt.Errorf("%s 节点配置加载失败", ip)
 	}
-	defer proxy.Close()
+	defer closeProbe()
 	pair, samples := measureURLTestPairs(ip, func(ip netip.Addr) (float64, bool, error) {
 		return measureTarget(ip, settings{InterfaceName: iface}, time.Second)
 	}, func(ctx context.Context) (int, error) {
-		return ipguard.MeasureProxyURLTest(ctx, proxy, selectionURL)
+		return ipguard.MeasureProxyURLTest(ctx, transport, selectionURL)
 	})
 	return pair, samples, nil
 }

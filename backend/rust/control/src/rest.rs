@@ -2,13 +2,14 @@
 //!
 //! The browser never reaches PostgreSQL directly. These handlers own the
 //! configuration CRUD, list aggregation and probe reporting; the Go worker is
-//! left with mihomo scans and external network execution.
+//! left with proxy scans and external network execution.
 
 use super::*;
 use std::collections::{BTreeSet, HashMap};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
 
+mod available_ip_dns;
 mod node_links;
 #[cfg(test)]
 mod available_ip_visibility_tests;
@@ -19,6 +20,15 @@ const DEFAULT_PAGE_SIZE: i64 = 50;
 const PING_US_REGIONS: &str = include_str!("../../../internal/ipguard/latency-us-regions.json");
 const DNS_IP_TARGETS: &str = "WITH dns_filtered AS (SELECT unnest($1::text[]::inet[]) AS ip)";
 const PROBE_RESULT_MEMBERS: &str = include_str!("../../../internal/ipguard/probe_result_members.sql");
+const CLOUD_SPEED_PROBE_MEMBERS: &str = include_str!("../../../internal/ipguard/probe_cloud_speed_members.sql");
+const CLOUD_SPEED_PROBE_INTERVAL: i32 = 1800;
+
+fn cloud_speed_probe(id: &str) -> bool {
+    let (unicom, telecom) = ping_tier_probe_ids();
+    std::env::var("PROBE_CLOUD_SPEED_ONLY").as_deref() == Ok("1")
+        && !unicom.is_empty() && !telecom.is_empty() && unicom != telecom
+        && (id == unicom || id == telecom)
+}
 const REFRESH_PING_T1: &str = "SELECT refresh_ping_t1($1,$2,$3::text[]::inet[],$4::text::jsonb)";
 
 fn ping_tier_probe_ids() -> (String, String) {
@@ -809,7 +819,7 @@ async fn get_cf_target(
 // ---------------------------------------------------------------------------
 
 const PROBE_ONLINE: &str = "COALESCE(enabled AND last_seen>now()-make_interval(secs=>CASE WHEN heartbeat_at IS NOT NULL THEN 90 ELSE GREATEST(90,interval_seconds*3) END),false)";
-const PROBE_TARGET_POOL: &str = "SELECT ip FROM shared_node_ip_pool WHERE available AND family(ip)=4 UNION SELECT ip FROM available_node_ip_pool WHERE family(ip)=4 UNION SELECT ip FROM cf_ip_pool WHERE available AND family(ip)=4";
+pub(crate) const PROBE_TARGET_POOL: &str = "SELECT ip FROM shared_node_ip_pool WHERE available AND family(ip)=4 UNION SELECT ip FROM available_node_ip_pool WHERE family(ip)=4 UNION SELECT ip FROM cf_ip_pool WHERE available AND family(ip)=4";
 // 目标池大小取自 list_counters 的 probe_targets 计数（worker 每分钟刷新）。直接对
 // available_node_ip_pool 求 count 要走 40 万行的 node_ip_pool 视图，实测 295ms/次，
 // 而这个表达式在每次可用 IP 列表请求里都会求值。
@@ -1525,8 +1535,16 @@ async fn agent_targets(State(state): State<AppState>, headers: HeaderMap, reques
     {
         return error(StatusCode::CONFLICT, "当前配置为 TCP Ping，请重新执行一键部署命令升级探针");
     }
+    let pool = if cloud_speed_probe(&id) {
+        if interval != CLOUD_SPEED_PROBE_INTERVAL || mode != "icmp" {
+            return error(StatusCode::CONFLICT, "Cloud-speed ISP probes require ICMP and interval_seconds=1800");
+        }
+        CLOUD_SPEED_PROBE_MEMBERS
+    } else {
+        PROBE_TARGET_POOL
+    };
     let sql = format!(
-        "SELECT COALESCE(json_agg(host(ip) ORDER BY ip),'[]'::json)::text FROM (SELECT DISTINCT ip FROM ({PROBE_TARGET_POOL}) p WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)) t"
+        "SELECT COALESCE(json_agg(host(ip) ORDER BY ip),'[]'::json)::text FROM (SELECT DISTINCT ip FROM ({pool}) p WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)) t"
     );
     let text: String = match client.query_one(&sql, &[]).await {
         Ok(row) => row.get(0),
@@ -1643,9 +1661,11 @@ async fn agent_results(State(state): State<AppState>, headers: HeaderMap, body: 
         Ok(value) => value,
         Err(_) => return error(StatusCode::BAD_REQUEST, "上报数据格式错误"),
     };
+    let cloud_speed_only = cloud_speed_probe(&id);
+    let members = if cloud_speed_only { CLOUD_SPEED_PROBE_MEMBERS } else { PROBE_RESULT_MEMBERS };
     let sql = format!(
         "WITH received AS MATERIALIZED (SELECT r.ip::inet AS ip,CASE WHEN r.success AND r.delay_ms=0 THEN 0.01 ELSE r.delay_ms END AS delay_ms,r.success,r.checked_at FROM jsonb_to_recordset($2::text::jsonb) AS r(ip text,delay_ms double precision,success boolean,checked_at text)),
-         target_ips AS MATERIALIZED ({PROBE_RESULT_MEMBERS}),
+         target_ips AS MATERIALIZED ({members}),
          claimed AS (INSERT INTO latency_probe_batches(probe_id,batch_id) SELECT $1::text::uuid,$5::text WHERE $5<>'' ON CONFLICT DO NOTHING RETURNING 1),
          inserted AS (INSERT INTO latency_probe_results(probe_id,ip,delay_ms,success,checked_at,mode,tcp_port) SELECT $1::text::uuid,received.ip,received.delay_ms,received.success,received.checked_at::timestamptz,$3,$4 FROM received JOIN target_ips pool ON pool.ip=received.ip
          WHERE $5='' OR (received.checked_at::timestamptz>=now()-interval '24 hours' AND EXISTS(SELECT 1 FROM claimed)) RETURNING ip),
@@ -1658,10 +1678,13 @@ async fn agent_results(State(state): State<AppState>, headers: HeaderMap, body: 
         Err(err) => return db_failure(err),
     };
     let settings = tx.query_opt(
-        "SELECT mode,CASE WHEN mode='tcp' THEN tcp_port ELSE 0 END FROM latency_probes WHERE id=$1::text::uuid AND enabled FOR NO KEY UPDATE",
+        "SELECT mode,CASE WHEN mode='tcp' THEN tcp_port ELSE 0 END,interval_seconds FROM latency_probes WHERE id=$1::text::uuid AND enabled FOR NO KEY UPDATE",
         &[&id],
     ).await;
     match settings {
+        Ok(Some(row)) if cloud_speed_only && (mode != "icmp" || row.get::<_, i32>(2) != CLOUD_SPEED_PROBE_INTERVAL) => {
+            return error(StatusCode::CONFLICT, "Cloud-speed ISP probes require ICMP and interval_seconds=1800");
+        }
         Ok(Some(row)) if row.get::<_, &str>(0) == mode && i64::from(row.get::<_, i32>(1)) == port => (),
         Ok(Some(_)) => return error(StatusCode::CONFLICT, "检测配置已变更，请读取最新任务后重新检测"),
         Ok(None) => return error(StatusCode::UNAUTHORIZED, "探针已停用或不存在"),
@@ -1902,46 +1925,19 @@ async fn available_ip_data_for_pair(
     };
     let dns_filter_active = (!node_dns_status.is_empty() && node_dns_status != "all")
         || (!url_dns_status.is_empty() && url_dns_status != "all");
-    let mut dns_statuses: HashMap<String, (String, String)> = HashMap::new();
-    let dns_csv = if dns_filter_active {
-        let rows = client
-            .query(
-                &format!("{base} SELECT host(ip) FROM filtered"),
-                &[&hidden, &search, &protocol, &region, &provider],
-            )
-            .await
-            .map_err(db_failure)?;
-        let candidates: Vec<String> = rows.iter().map(|row| row.get(0)).collect();
-        let statuses = available_ip_dns_map(client, &candidates).await?;
-        let filtered: Vec<String> = candidates
-            .iter()
-            .filter(|ip| {
-                let (node, url) = statuses
-                    .get(*ip)
-                    .map(|(node, url)| (node.as_str(), url.as_str()))
-                    .unwrap_or(("unknown", "unknown"));
-                (node_dns_status.is_empty() || node_dns_status == "all" || node == node_dns_status)
-                    && (url_dns_status.is_empty()
-                        || url_dns_status == "all"
-                        || url == url_dns_status)
-            })
-            .cloned()
-            .collect();
-        dns_statuses = statuses;
-        if filtered.is_empty() {
-            "__none__".to_string()
-        } else {
-            filtered.join(",")
-        }
+    let filter_projection = if dns_filter_active {
+        Some(available_ip_dns::Projection::load(client).await?)
     } else {
-        String::new()
+        None
     };
-    let filtered_sql = format!(
-        r#"{base}, dns_filtered AS (
-         SELECT c.* FROM filtered c
-         WHERE ($6='' OR position(','||host(c.ip)||',' in ','||$6||',')>0)
-       )"#
-    );
+    let inactive = available_ip_dns::Projection::default();
+    let projection = filter_projection.as_ref().unwrap_or(&inactive);
+    let (node_mode, node_hits) = projection.node.filter(&node_dns_status);
+    let (url_mode, url_hits) = projection.website.filter(&url_dns_status);
+    let filter_args: [&(dyn ToSql + Sync); 9] = [
+        &hidden, &search, &protocol, &region, &provider, &node_mode, &node_hits, &url_mode, &url_hits,
+    ];
+    let filtered_sql = format!("{base}{}", available_ip_dns::FILTER);
     let summary_sql = format!(
         "{filtered_sql} SELECT (SELECT count(*) FROM dns_filtered), json_build_object(\
          'allTotal',(SELECT count(*) FROM visible),\
@@ -1949,7 +1945,7 @@ async fn available_ip_data_for_pair(
          'providers',(SELECT COALESCE(json_agg(provider ORDER BY provider),'[]') FROM (SELECT DISTINCT provider FROM visible WHERE provider<>'') c))::text"
     );
     let summary = client
-        .query_one(&summary_sql, &[&hidden, &search, &protocol, &region, &provider, &dns_csv])
+        .query_one(&summary_sql, &filter_args)
         .await
         .map_err(db_failure)?;
     let total: i64 = summary.get(0);
@@ -1958,7 +1954,7 @@ async fn available_ip_data_for_pair(
     let data_sql = format!(
         r#"{filtered_sql}, selected AS MATERIALIZED (
          SELECT info.*,row_number() OVER (ORDER BY {order}) AS position
-         FROM dns_filtered info {ranking} ORDER BY {order} LIMIT $7 OFFSET $8)
+         FROM dns_filtered info {ranking} ORDER BY {order} LIMIT $10 OFFSET $11)
        SELECT COALESCE(json_agg(t),'[]'::json)::text FROM (
          SELECT host(c.ip) AS ip,c.asn,c.provider,c.country,c.checks,
            '[]'::json AS probe_delays,
@@ -1974,21 +1970,10 @@ async fn available_ip_data_for_pair(
          FROM selected c LEFT JOIN available_ip_speed_tests st ON st.ip=c.ip
          ORDER BY c.position) t"#
     );
-    let mut items = json_rows(
-        client,
-        &data_sql,
-        &[
-            &hidden,
-            &search,
-            &protocol,
-            &region,
-            &provider,
-            &dns_csv,
-            &size,
-            &page_offset(page, size),
-        ],
-    )
-    .await?;
+    let offset = page_offset(page, size);
+    let mut page_args = filter_args.to_vec();
+    page_args.extend([&size as &(dyn ToSql + Sync), &offset]);
+    let mut items = json_rows(client, &data_sql, &page_args).await?;
     let page_ips: Vec<String> = items
         .as_array()
         .map(|rows| {
@@ -2053,17 +2038,20 @@ async fn available_ip_data_for_pair(
             }
         }
     }
-    if !dns_filter_active && !page_ips.is_empty() {
-        dns_statuses = available_ip_dns_map(client, &page_ips).await?;
-    }
     if let Value::Array(rows) = &mut items {
+        let page_projection = if filter_projection.is_none() && !rows.is_empty() {
+            Some(available_ip_dns::Projection::load(client).await?)
+        } else {
+            None
+        };
+        let statuses = page_projection.as_ref().or(filter_projection.as_ref()).unwrap_or(&inactive);
         for row in rows {
             if let Value::Object(map) = row {
                 if let Some(ip) = map.get("ip").and_then(Value::as_str) {
-                    if let Some((node, url)) = dns_statuses.get(ip) {
-                        map.insert("node_dns_status".into(), json!(node));
-                        map.insert("url_dns_status".into(), json!(url));
-                    }
+                    let node = statuses.node.status(ip);
+                    let url = statuses.website.status(ip);
+                    map.insert("node_dns_status".into(), json!(node));
+                    map.insert("url_dns_status".into(), json!(url));
                 }
             }
         }
@@ -2082,7 +2070,7 @@ async fn available_ip_data_for_pair(
     let roles = json_rows(client, &role_sql, &[&primary, &secondary]).await?;
     let mut counts = json!({"t1": 0, "t2": 0, "unreachable": 0, "slow": 0, "unknown": total});
     if total > 0 {
-        let tiers = paired_ip_tiers(client, &filtered_sql, &[&hidden, &search, &protocol, &region, &provider, &dns_csv], primary, secondary).await?;
+        let tiers = paired_ip_tiers(client, &filtered_sql, &filter_args, primary, secondary).await?;
         for &tier in tiers.values() {
             if tier != "unknown" {
                 counts[tier] = json!(counts[tier].as_i64().unwrap_or(0) + 1);
@@ -2331,108 +2319,6 @@ mod ping_tier_tests {
         assert_eq!(row.get::<_, String>(1), "");
         assert!((299..=300).contains(&row.get::<_, i64>(2)));
     }
-}
-
-async fn available_ip_dns_map(
-    client: &tokio_postgres::Client,
-    ips: &[String],
-) -> Result<HashMap<String, (String, String)>, Response> {
-    let mut statuses = HashMap::new();
-    for ip in ips {
-        statuses.insert(ip.clone(), ("unknown".to_string(), "unknown".to_string()));
-    }
-    let row = client
-        .query_opt(
-            "SELECT config::text,COALESCE((SELECT report::text FROM dns_sync_runs WHERE report->>'mode'='sync' ORDER BY id DESC LIMIT 1),'{}') FROM dns_settings WHERE id",
-            &[],
-        )
-        .await
-        .map_err(db_failure)?;
-    let Some(row) = row else {
-        return Ok(statuses);
-    };
-    let config_text: String = row.get(0);
-    let report_text: String = row.get(1);
-    let config: Value = serde_json::from_str(&config_text).unwrap_or_else(|_| json!({}));
-    let enabled = config
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let website_enabled = config
-        .get("website_enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let domain = config
-        .get("domain")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let node_default = if enabled { "unknown" } else { "disabled" }.to_string();
-    let url_default = if website_enabled { "unknown" } else { "disabled" }.to_string();
-    for status in statuses.values_mut() {
-        status.0 = node_default.clone();
-        status.1 = url_default.clone();
-    }
-    let report: Value = serde_json::from_str(&report_text).unwrap_or_else(|_| json!({}));
-    let report_domain = report
-        .get("domain")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    if report.get("mode").and_then(Value::as_str) != Some("sync")
-        || domain.is_empty()
-        || report_domain != domain
-    {
-        return Ok(statuses);
-    }
-    let report_error = report.get("error").and_then(Value::as_str).unwrap_or("");
-    for status in statuses.values_mut() {
-        status.0 = if report_error.is_empty() {
-            "not_synced"
-        } else {
-            "unknown"
-        }
-        .to_string();
-        status.1 = if report_error.is_empty() {
-            "not_synced"
-        } else {
-            "unknown"
-        }
-        .to_string();
-    }
-    let url_name = format!("url.{domain}");
-    if let Some(records) = report.get("records").and_then(Value::as_array) {
-        for record in records {
-            if record.get("type").and_then(Value::as_str) != Some("A") {
-                continue;
-            }
-            let name = record.get("name").and_then(Value::as_str).unwrap_or("");
-            let url_record = name.eq_ignore_ascii_case(&url_name);
-            let applied = record
-                .get("applied")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let values = record
-                .get(if applied { "desired" } else { "current" })
-                .and_then(Value::as_array);
-            if let Some(values) = values {
-                for value in values {
-                    if let Some(ip) = value.as_str() {
-                        if let Some((node, url)) = statuses.get_mut(ip) {
-                            if url_record {
-                                url.clear();
-                                url.push_str("synced");
-                            } else {
-                                node.clear();
-                                node.push_str("synced");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(statuses)
 }
 
 async fn available_ips(

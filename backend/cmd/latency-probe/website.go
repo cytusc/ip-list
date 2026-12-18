@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"ipguard/backend/internal/probebind"
 	"log"
 	"net"
 	"net/http"
@@ -60,7 +61,7 @@ func reportWebsite(client *http.Client, base, token string, cfg settings, iface 
 	if source == "" {
 		return fmt.Errorf("HTTPS 检测出口没有 IPv4 地址")
 	}
-	dialer := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(source)}, Control: func(_, _ string, raw syscall.RawConn) error { return bindSocket(raw, iface) }}
+	dialer := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(source)}, Control: func(_, _ string, raw syscall.RawConn) error { return probebind.Socket(raw, iface) }}
 	return runWebsiteRound(context.Background(), client, base, token, cfg, func(ctx context.Context, ip string) websiteprobe.Result {
 		return checkWebsiteWithRetry(ctx, func() websiteprobe.Result {
 			checkCtx, cancel := context.WithTimeout(ctx, 4*time.Second)

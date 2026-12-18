@@ -87,6 +87,21 @@ jobs:
             python3 -m unittest -v test_daily_maintenance.DailyMaintenanceTests.test_history_cleanup_preserves_current_data_and_reclaims_bloat
           phase=automatic-full-scan-backoff
           go -C backend test ./internal/ipguard -run '^TestAutomaticFullScanBackoff$' -count=1
+      - name: Install pinned sing-box for loopback tests
+        run: |
+          set -euo pipefail
+          version=1.14.9
+          name="sing-box-$version-linux-amd64"
+          archive="$RUNNER_TEMP/$name.tar.gz"
+          curl --fail --silent --show-error --location --retry 2 --max-time 180 \
+            "https://github.com/SagerNet/sing-box/releases/download/v$version/$name.tar.gz" -o "$archive"
+          printf '24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33  %s\n' "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "$name/sing-box"
+          test -x "$RUNNER_TEMP/$name/sing-box"
+          {
+            printf 'SING_BOX_TEST_BIN=%s/%s/sing-box\n' "$RUNNER_TEMP" "$name"
+            printf 'SING_BOX_BIN=%s/%s/sing-box\n' "$RUNNER_TEMP" "$name"
+          } >> "$GITHUB_ENV"
       - name: Check backend
         run: |
           go -C backend test ./...
@@ -112,6 +127,7 @@ jobs:
         run: |
           cargo test --manifest-path backend/rust/Cargo.toml -p control --release counts_all_filtered_ips_with_fixed_roles_across_pages
           cargo test --manifest-path backend/rust/Cargo.toml -p control --release four_probe_visibility_counts_before_list_pagination
+          cargo test --manifest-path backend/rust/Cargo.toml -p control --release available_ip_snapshot::tests::snapshot_loop_reconciles_changes_preserves_rollback_and_counts -- --exact
           go -C backend test ./internal/ipguard -run '^(TestProbeResultMembershipContracts|TestWebsiteProbeMasksOnlyForUnresolvedMembers)$' -count=1 -v
           cargo test --manifest-path backend/rust/Cargo.toml -p control --release rest::probe_result_members_tests::agent_results_keeps_rust_batch_semantics -- --exact
           cargo test --manifest-path backend/rust/Cargo.toml -p control --release rest::dns_read_projection_tests::dns_summary_projection_preserves_report_shape -- --exact

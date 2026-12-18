@@ -15,7 +15,7 @@ async fn agent_results_keeps_rust_batch_semantics() {
         .unwrap();
     let conn = pool.get().await.unwrap();
     conn.batch_execute(r#"
-        CREATE TEMP TABLE latency_probes (id uuid PRIMARY KEY,token_hash bytea,mode text,tcp_port int,enabled boolean,last_seen timestamptz);
+        CREATE TEMP TABLE latency_probes (id uuid PRIMARY KEY,token_hash bytea,mode text,tcp_port int,enabled boolean,last_seen timestamptz,interval_seconds int DEFAULT 30);
         CREATE TEMP TABLE latency_probe_batches (probe_id uuid,batch_id text,PRIMARY KEY(probe_id,batch_id));
         CREATE TEMP TABLE latency_probe_results (probe_id uuid,ip inet,delay_ms float8,success boolean,checked_at timestamptz,mode text,tcp_port int);
         CREATE TEMP TABLE cf_ip_pool(ip inet,available boolean);
@@ -28,7 +28,7 @@ async fn agent_results_keeps_rust_batch_semantics() {
         INSERT INTO ip_blacklist VALUES('1.1.1.6');
     "#).await.unwrap();
     let token = "isolated-rust-result-membership-fixture";
-    conn.execute("INSERT INTO latency_probes VALUES('00000000-0000-4000-8000-000000000071',$1,'icmp',443,true,NULL)", &[&probe_token_hash(token)]).await.unwrap();
+    conn.execute("INSERT INTO latency_probes(id,token_hash,mode,tcp_port,enabled,last_seen) VALUES('00000000-0000-4000-8000-000000000071',$1,'icmp',443,true,NULL)", &[&probe_token_hash(token)]).await.unwrap();
     drop(conn);
     let state = AppState {
         database: Some(pool.clone()),

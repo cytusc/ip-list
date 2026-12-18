@@ -1,16 +1,16 @@
 # Rust 混编改造说明
 
-本文件记录 A/B/C 三阶段的落地结果、边界和验证命令。目标不是全量替换，而是把常驻进程收敛为“Rust 控制面 + Go mihomo worker”，去掉常驻 Node 和 Go 控制面。
+本文件记录 A/B/C 三阶段的落地结果、边界和验证命令。目标不是全量替换，而是把常驻进程收敛为“Rust 控制面 + Go worker”，去掉常驻 Node 和 Go 控制面。
 
 ## 进程拓扑
 
 | 进程 | 语言 | 端口 | 职责 |
 | --- | --- | --- | --- |
 | `control` | Rust | 3000（生产）/ 8088（开发） | 静态 `out/`、登录/退出/会话、全部 `/api` 鉴权（探针 Bearer 除外）、CRUD、聚合查询、DNS 计划、探针上报、扫描/CF 队列、探针下载 |
-| `ipguard-worker` | Go | 127.0.0.1:8082 | `engine_jobs` 消费、mihomo 扫描/证书复查/健康复查/测速、DNS 同步与定时维护；只监听环回内部接口 |
+| `ipguard-worker` | Go | 127.0.0.1:8082 | `engine_jobs` 消费、sing-box 扫描/证书复查/健康复查/测速、DNS 同步与定时维护；只监听环回内部接口 |
 | `latency-probe` | Go（发布包） | 无 | 物理网卡绑定的 ICMP/TCP 延迟探针和 VLESS gRPC 配对测速 |
 
-Rust 控制面是唯一的浏览器入口。它自行校验 Redis 会话，不再把 Cookie 转发给 Go；只有必须调用 mihomo 的少数动作通过环回端口转发，并注入 `X-Internal-Auth`、`X-Internal-User-ID`、`X-Internal-Username`。Go worker 的 `protected` 中间件只信任这组内部断言。
+Rust 控制面是唯一的浏览器入口。它自行校验 Redis 会话，不再把 Cookie 转发给 Go；只有必须调用代理内核 的少数动作通过环回端口转发，并注入 `X-Internal-Auth`、`X-Internal-User-ID`、`X-Internal-Username`。Go worker 的 `protected` 中间件只信任这组内部断言。
 
 ## A：控制面/数据面拆分 + Rust 探针
 
@@ -41,7 +41,7 @@ Rust `backend/rust/control/src/rest.rs` 已原生接管：
 - DNS：配置读写、记录/候选/历史读取、计划入队；华为云凭据仅由 Go worker 在同步阶段读取。
 - 扫描：通过 `engine_jobs(kind='node_scan'|'cf_scan')` 入队。手动检测使用 `cidrs`，控制面入队和 worker 开始执行前均验证当前 ASN 选区。worker 自动轮转 gRPC 的 ASN 分片，完整完成后将覆盖进度写入 `asn_region_scan_chunks`。
 
-Go worker 只保留 mihomo 相关动作：
+Go worker 只保留 测量与维护动作：
 
 - `POST /available-ips/speed-test`
 - `GET /available-ips/preferred` 按地区和协议分别读取电信、联通各自的首选 IP，每家最多一个。
@@ -59,7 +59,7 @@ Windows 实测空闲：
 
 - Rust `control`：WorkingSet 约 9.9–11.3 MB，Private 约 3.3 MB。
 - 同机 Next standalone：WorkingSet 64.1 MB，Private 81.2 MB。
-- Go worker 常驻主要用于 mihomo 与扫描期临时对象；扫描瓶颈是 RTT，CPU 占比通常低于 1%。
+- Go worker 常驻主要用于 代理扫描和短生命周期内核进程；扫描瓶颈是 RTT，CPU 占比通常低于 1%。
 
 ## 验证
 

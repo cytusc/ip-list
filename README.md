@@ -4,16 +4,16 @@
 
 支持管理员登录、节点管理、ASN 管理与地区拆分。连通性测试和 CF 优选的新检测仅使用 ASN 中已勾选地区的 IPv4 网段。
 
-已接入 mihomo v1.19.33 内核，用于批量筛选可用于代理节点的 IP。尚未实现规则下发或流量过滤，节点启用状态不表示在线状态。
+使用官方 sing-box 进行代理连通性与下载测速；XHTTP 继续走 Xray。尚未实现规则下发或流量过滤，节点启用状态不表示在线状态。
 
-Mihomo gRPC 探测使用 `ip-list/1.0` User-Agent：2026-11-17 实测内核默认的 `grpc-go/1.36.0` 被 Cloudflare L7 DDoS 规则误拦截为 403，表现为 `unexpected response version`。此设置覆盖扫描、后台复查及测速，不修改分享链接；外部 gRPC 客户端若遇到同样拦截，需自行设置兼容的 User-Agent。Xray 检测路径不受此设置影响。
+测量只替换实际拨号 IP，保留原节点的 TLS SNI、WS/HTTPUpgrade Host、路径和 gRPC service name。代理测速使用独立、经认证的回环 SOCKS，不改系统代理。
 
 ## 筛选可用 IP
 
 1. 在节点页选择「导入 VLESS 节点」，每行一条链接，支持 HTTPUpgrade、XHTTP、gRPC、WS 和 TCP。
 2. 配置要测试的 IPv4 网段。
 3. 打开「连通性测试」，选择节点和网段，开始测试。系统逐个替换节点服务器地址为网段 IP，保留端口、UUID、SNI、Host 和传输参数。
-4. 通过 mihomo 代理访问检测网址并返回延迟即视为可用，不额外限制 HTTP 状态码；可按延迟查看结果并复制可用 IP。连接失败或超时记为失败。
+4. 通过代理内核访问检测网址。云端默认探测固定 HTTPS 目标并要求 HTTP 204；自定义连通性网址保留任意收到 HTTP 响应即视为可达。连接失败或超时记为失败。
 
 项目仅处理 IPv4 目标。配置、黑名单、扫描、Ping 候选池、节点连通性测试和延迟探针均只接受原生 IPv4 地址。DNS 同步只管理 A 记录，保留其他类型的远端记录和历史数据。
 
@@ -187,7 +187,7 @@ npm ci
 npm run db:init
 ```
 
-常驻进程只有两个：Rust 控制面（静态页面、登录会话、全部 `/api`）和 Go worker（mihomo 扫描/维护、环回内部接口）。开发时分别在三个终端启动：
+常驻进程只有两个：Rust 控制面（静态页面、登录会话、全部 `/api`）和 Go worker（代理内核扫描/维护、环回内部接口）。开发时分别在三个终端启动：
 
 ```sh
 npm run worker:dev   # 127.0.0.1:8082；启动前先 npm run db:init
@@ -205,7 +205,7 @@ Go worker 与 Rust 控制面都会读取根目录 `.env`；Next.js 自动读取�
 
 - `src/app`：Next.js 静态导出页面；浏览器直接访问 `/api`，由 Rust 控制面提供。
 - `src/components/ui`：shadcn/ui 原生组件，交互基于 Radix UI。
-- `backend/cmd/worker`：Go 数据面 worker，独占 mihomo 扫描、证书复查、健康复查、测速、DNS 同步与维护协程；额外提供环回内部接口。
+- `backend/cmd/worker`：Go 数据面 worker，独占 sing-box/Xray 扫描、证书复查、健康复查、测速、DNS 同步与维护协程；额外提供环回内部接口。
 - `backend/internal/ipguard`：Go 业务实现、`engine_jobs` 队列与 schema；`ipguard-worker -init` 负责数据库初始化。
 - `backend/rust/control`：Rust 控制面，负责静态页面、bcrypt 登录、Redis 会话、原生 CRUD/聚合/DNS/扫描/探针接口以及内部断言。
 - `backend/rust/latency-probe`：Rust 延迟探针（ICMP/TCP、物理网卡绑定、TLS pin）。
@@ -220,7 +220,7 @@ Go worker 与 Rust 控制面都会读取根目录 `.env`；Next.js 自动读取�
 - pgx：Go worker 的 PostgreSQL 连接池和参数化查询。
 - go-redis：Redis 连接；Rust 使用 Redis 保存 `ipguard:session:*` 会话，24 小时有效。
 - bcrypt：Rust 控制面校验密码；Go 初始化仍负责创建管理员。
-- mihomo：Go worker 使用现成的链接转换、代理传输和 URLTest；HTTPUpgrade 做兼容映射，不自行实现协议。
+- sing-box：Go worker 负责解析已支持的分享链接与生成内核配置，实际执行交给官方内核；XHTTP 交给 Xray。
 
 Rust 控制面默认 `127.0.0.1:8088`（生产 drop-in 设为 3000），Go worker 默认 `127.0.0.1:8082`。Go 只信任带 `X-Internal-Auth` 的内部请求，浏览器 Cookie 由 Rust 管理。修改 `APP_ORIGIN` 时需要与前端访问来源一致。生产环境设置 `APP_ENV=production`、正确的 `APP_ORIGIN`，并通过 HTTPS 访问前端；Go worker 保持仅内网可访问。
 
@@ -312,7 +312,7 @@ cargo build --manifest-path backend/rust/Cargo.toml -p control --release
 
 - [ShellCrash](https://github.com/juewuy/ShellCrash/blob/master/scripts/menus/8_tools.sh)：经代理访问目标并测量耗时。
 - [zashboard](https://github.com/Zephyruso/zashboard/blob/main/src/api/clash.ts)：mihomo delay 测试；参考其 `src/assembly/proxies/latency.ts` 的有限并发和进度反馈。
-- [mihomo v1.19.33](https://github.com/MetaCubeX/mihomo/tree/v1.19.33)：内嵌 Go 内核，采用其 GPL-3.0 许可。
+- [sing-box](https://github.com/SagerNet/sing-box)：作为外部测量内核使用，不内嵌在 Go 程序。
 
 ### CF 优选
 
@@ -334,9 +334,9 @@ cargo build --manifest-path backend/rust/Cargo.toml -p control --release
 
 升级运行后端 `-init` 会将旧网段迁移为独立配置，移除节点关联和访问策略；相同 CIDR 合并，保留备注和补充信息，任一副本启用则保留启用状态。若原任务选择了合并删除的网段，需重新选择。
 
-本机启用 Clash 等 TUN 代理时，代理节点扫描可能经过已有代理，不能据此保证本地直连可用。可设置 `PROBE_INTERFACE=en0`（替换为实际物理网卡名）并重启 `ip-list-worker`，使用 mihomo 的网卡绑定功能指定检测出口；再重新扫描以更新旧结果。该配置不改变 CF 检测出口。
+本机启用 Clash 等 TUN 代理时，代理节点扫描可能经过已有代理，不能据此保证本地直连可用。可设置 `PROBE_INTERFACE=en0`（替换为实际物理网卡名）并重启 `ip-list-worker`，绑定 sing-box 出口和直连证书探测的物理网卡指定检测出口；再重新扫描以更新旧结果。该配置不改变 CF 检测出口。
 
-代理检测可设置 `PROBE_KERNEL=xray`，并通过 `XRAY_BIN` 指定已安装的 Xray 可执行文件（默认 `/usr/local/bin/xray`）。重启 `ip-list-worker` 后，正常扫描任务中的 HTTPUpgrade、XHTTP、gRPC、WS 和 TCP 请求将由 Xray 执行，停用 mihomo 检测路径；CF 检测保持原有直连方式。每个 IP 使用独立的 Xray 进程和私有 Unix socket，进程在检测结束、超时或取消时回收；超时包含进程启动时间，只有实际代理 HTTP 请求成功才记录可用。此方式会增加并发扫描的进程与内存开销，所有节点任务合计最多并行检测 64 个 IP，排队时间不占用单个 IP 的超时。设置 `PROBE_KERNEL=mihomo` 后重启可回退。现阶段保留 mihomo 的分享链接转换器以兼容已有配置。
+普通扫描默认 `PROBE_KERNEL=sing-box`；可用 `SING_BOX_BIN` 指定已安装的官方二进制，默认先查 PATH，再尝试 `/usr/local/bin/sing-box`。XHTTP 必须配置 `XRAY_BIN`（默认 `/usr/local/bin/xray`）；仅普通代理连通性扫描可显式设 `PROBE_KERNEL=xray`，云端下载与优选质量仍使用 sing-box。CF 继续直连。原 `PROBE_KERNEL=mihomo` 不再支持，发布前必须核对配置和可执行文件；旧版回滚使用原版本与配套配置。家里云 Bowel 的集成脚本不在本次改动范围。
 
 ## 入口证书校验
 

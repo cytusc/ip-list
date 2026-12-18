@@ -8,6 +8,36 @@ import (
 	"time"
 )
 
+func TestSingBoxSpeedArchivePersistsEvidence(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	ip := netip.MustParseAddr("192.0.2.41")
+	if _, err := a.db.Exec(ctx, `INSERT INTO available_ip_snapshot(ip) VALUES ($1::inet)`, ip.String()); err != nil {
+		t.Fatal(err)
+	}
+	result := availableIPSpeedResult{Duration: 700, SpeedMiBs: 6.25, Engine: "sing-box", LatencyMS: 83}
+	if err := a.saveAvailableIPSpeedResult(ctx, ip, result, true); err != nil {
+		t.Fatal(err)
+	}
+	var engine string
+	var delay int
+	var speed float64
+	var success bool
+	if err := a.db.QueryRow(ctx, `SELECT measurement_engine,real_latency_ms,speed_mib_s,success
+ FROM available_ip_speed_tests WHERE ip=$1::inet`, ip.String()).Scan(&engine, &delay, &speed, &success); err != nil {
+		t.Fatal(err)
+	}
+	if engine != "sing-box" || delay != 83 || speed != 6.25 || !success {
+		t.Fatal(engine, delay, speed, success)
+	}
+	if err := a.saveAvailableIPSpeedResult(ctx, ip, availableIPSpeedResult{Engine: "sing-box"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.db.QueryRow(ctx, `SELECT count(*) FROM (`+probeCloudSpeedMembersSQL+`) AS wanted`).Scan(&delay); err != nil || delay != 0 {
+		t.Fatalf("failed latest sample must not qualify: %d %v", delay, err)
+	}
+}
+
 func TestDNSSpeedVisibleWhileAnotherMeasurementIsBlocked(t *testing.T) {
 	a := paginationApp(t)
 	ctx, cancel := context.WithCancel(context.Background())

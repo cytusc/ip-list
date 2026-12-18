@@ -12,9 +12,10 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"syscall"
 	"time"
 
-	"github.com/metacubex/mihomo/component/dialer"
+	"ipguard/backend/internal/probebind"
 )
 
 const certificateAttempts = 3
@@ -55,9 +56,14 @@ func checkCertificateWithRoots(ctx context.Context, template map[string]any, ip 
 	if err != nil || port < 1 || port > 65535 {
 		return result, errors.New("无效的 TLS 端口")
 	}
-	var options []dialer.Option
+	dialer := &net.Dialer{}
 	if iface := env("PROBE_INTERFACE", ""); iface != "" {
-		options = append(options, dialer.WithInterface(iface))
+		device, err := net.InterfaceByName(iface)
+		if err != nil {
+			result.Error = "Configured TLS probe interface was not found"
+			return result, errors.New(result.Error)
+		}
+		dialer.Control = func(_, _ string, raw syscall.RawConn) error { return probebind.Socket(raw, *device) }
 	}
 	alpn := []string(nil)
 	switch value := template["alpn"].(type) {
@@ -75,7 +81,7 @@ func checkCertificateWithRoots(ctx context.Context, template map[string]any, ip 
 	var lastCert *x509.Certificate
 	for i := 0; i < certificateAttempts; i++ {
 		result.Attempts++
-		raw, err := dialer.DialContext(ctx, "tcp", address, options...)
+		raw, err := dialer.DialContext(ctx, "tcp4", address)
 		if err != nil {
 			result.Error = "入口 TLS 连接失败或超时"
 			return result, err

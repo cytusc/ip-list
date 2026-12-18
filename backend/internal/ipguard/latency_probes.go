@@ -30,6 +30,11 @@ const probeTargetPoolSQL = `SELECT ip FROM shared_node_ip_pool WHERE available A
 //go:embed probe_result_members.sql
 var probeResultMembersSQL string
 
+//go:embed probe_cloud_speed_members.sql
+var probeCloudSpeedMembersSQL string
+
+const cloudSpeedProbeInterval = 1800
+
 //go:embed probe_heartbeat.sql
 var probeHeartbeatSQL string
 
@@ -41,6 +46,13 @@ const refreshPingT1SQL = `SELECT refresh_ping_t1($1,$2,$3::text[]::inet[],$4::te
 func pingTierProbeIDs() (string, string) {
 	return strings.ToLower(strings.TrimSpace(env("PING_TIER_PRIMARY_PROBE_ID", ""))),
 		strings.ToLower(strings.TrimSpace(env("PING_TIER_SECONDARY_PROBE_ID", "")))
+}
+
+// Scope the opt-in only to the two explicitly bound, different ISP probe IDs.
+func cloudSpeedProbe(id string) bool {
+	unicom, telecom := pingTierProbeIDs()
+	return env("PROBE_CLOUD_SPEED_ONLY", "") == "1" && unicom != "" && telecom != "" &&
+		unicom != telecom && (id == unicom || id == telecom)
 }
 
 type latencyProbe struct {
@@ -388,7 +400,16 @@ RETURNING interval_seconds,timeout_ms,concurrency,interface_name,mode,tcp_port`,
 		apiError(w, http.StatusConflict, "当前配置为 TCP Ping，请重新执行一键部署命令升级探针", nil)
 		return
 	}
-	rows, err := a.db.Query(r.Context(), `SELECT host(p.ip) FROM (`+probeTargetPoolSQL+`) p
+	cloudSpeedOnly := cloudSpeedProbe(id)
+	pool := probeTargetPoolSQL
+	if cloudSpeedOnly {
+		if interval != cloudSpeedProbeInterval || mode != "icmp" {
+			apiError(w, http.StatusConflict, "Cloud-speed ISP probes require ICMP and interval_seconds=1800", nil)
+			return
+		}
+		pool = probeCloudSpeedMembersSQL
+	}
+	rows, err := a.db.Query(r.Context(), `SELECT host(p.ip) FROM (`+pool+`) p
 WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)
 GROUP BY p.ip ORDER BY p.ip`)
 	if err != nil {
@@ -411,6 +432,7 @@ GROUP BY p.ip ORDER BY p.ip`)
 	}
 	rows.Close()
 	var website *websiteprobe.Task
+	// Website evidence is a separate DNS safety check, never a download benchmark.
 	if strings.Contains(r.Header.Get("X-Probe-Features"), "website-https-v1") {
 		website, err = a.websiteProbeTask(r.Context())
 		if err != nil {
@@ -506,8 +528,8 @@ func (a *app) reportProbeResults(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 	var mode string
-	var port int
-	err = tx.QueryRow(r.Context(), "SELECT mode,CASE WHEN mode='tcp' THEN tcp_port ELSE 0 END FROM latency_probes WHERE id=$1 AND enabled FOR NO KEY UPDATE", id).Scan(&mode, &port)
+	var port, interval int
+	err = tx.QueryRow(r.Context(), "SELECT mode,CASE WHEN mode='tcp' THEN tcp_port ELSE 0 END,interval_seconds FROM latency_probes WHERE id=$1 AND enabled FOR NO KEY UPDATE", id).Scan(&mode, &port, &interval)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -520,10 +542,18 @@ func (a *app) reportProbeResults(w http.ResponseWriter, r *http.Request) {
 	var savedIPs []string
 	unicom, telecom := pingTierProbeIDs()
 	trackT1 := mode == "icmp" && unicom != "" && telecom != "" && unicom != telecom && (id == unicom || id == telecom)
+	members := probeResultMembersSQL
+	if cloudSpeedProbe(id) {
+		if mode != "icmp" || interval != cloudSpeedProbeInterval {
+			apiError(w, http.StatusConflict, "Cloud-speed ISP probes require ICMP and interval_seconds=1800", nil)
+			return
+		}
+		members = probeCloudSpeedMembersSQL
+	}
 	err = tx.QueryRow(r.Context(), `WITH received AS MATERIALIZED (
 SELECT r.ip::inet AS ip,r.delay_ms,r.success,r.checked_at
 FROM jsonb_to_recordset($2::jsonb) AS r(ip text,delay_ms double precision,success boolean,checked_at timestamptz)
-), target_ips AS MATERIALIZED (`+probeResultMembersSQL+`), claimed AS (
+), target_ips AS MATERIALIZED (`+members+`), claimed AS (
 INSERT INTO latency_probe_batches(probe_id,batch_id) SELECT $1,$5::text WHERE $5<>''
 ON CONFLICT DO NOTHING RETURNING 1
 ), inserted AS (
