@@ -233,7 +233,9 @@ func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
  LEFT JOIN available_ip_speed_tests t ON t.ip=s.ip
  LEFT JOIN latency_probe_t1_members m ON m.ip=s.ip AND m.unicom_id::text=$2 AND m.telecom_id::text=$3
  WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
- AND (t.ip IS NULL OR t.measurement_engine<>'sing-box' OR t.checked_at <= now()-CASE
+ -- Preserve the current sample until its normal retry window. The ISP
+ -- eligibility query independently requires a fresh sing-box result.
+ AND (t.ip IS NULL OR t.checked_at <= now()-CASE
    WHEN NOT t.success THEN interval '5 minutes'
    WHEN t.speed_mib_s < CASE WHEN upper(s.country)='SG' THEN 3 ELSE 5 END THEN interval '15 minutes'
    ELSE interval '4 hours' END)
