@@ -30,13 +30,16 @@ const (
 )
 
 type availableIPSpeedResult struct {
-	status     int
-	bytesRead  int64
-	retryAfter string
-	Duration   int64   `json:"duration_ms"`
-	SpeedMiBs  float64 `json:"speed_mib_s"`
-	Engine     string  `json:"measurement_engine,omitempty"`
-	LatencyMS  int     `json:"real_latency_ms,omitempty"`
+	status      int
+	bytesRead   int64
+	retryAfter  string
+	Duration    int64   `json:"duration_ms"`
+	SpeedMiBs   float64 `json:"speed_mib_s"`
+	Engine      string  `json:"measurement_engine,omitempty"`
+	LatencyMS   int     `json:"real_latency_ms,omitempty"`
+	FirstMS     int     `json:"first_http_ms,omitempty"`
+	ReusedMS    int     `json:"reused_http_ms,omitempty"`
+	FailureKind string  `json:"failure_kind,omitempty"`
 }
 
 type availableIPSpeedSample struct {
@@ -51,6 +54,11 @@ type availableIPSpeedTest struct {
 	CheckedAt     time.Time  `json:"checked_at"`
 	Success       bool       `json:"success"`
 	LastSuccessAt *time.Time `json:"last_success_at"`
+	Engine        string     `json:"measurement_engine"`
+	LatencyMS     *int       `json:"real_latency_ms"`
+	FirstMS       *int       `json:"first_http_ms"`
+	ReusedMS      *int       `json:"reused_http_ms"`
+	FailureKind   string     `json:"failure_kind,omitempty"`
 }
 
 func (a *app) speedTestAvailableIP(w http.ResponseWriter, r *http.Request) {
@@ -93,7 +101,11 @@ func (a *app) speedTestAvailableIP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		apiError(w, 502, "测速失败：HK2-gRPC 入口无法完成下载", nil)
+		message := "测速失败：HK2-gRPC 未完成本次测量"
+		if result.FailureKind == "grpc_transport_forbidden" {
+			message = "gRPC 传输返回 403，无法判定 IP 是否可用"
+		}
+		apiError(w, 502, message, map[string]string{"failure_kind": result.FailureKind, "measurement_engine": result.Engine})
 		return
 	}
 	respond(w, http.StatusOK, result)
@@ -105,19 +117,26 @@ func (a *app) speedTestAvailableIP(w http.ResponseWriter, r *http.Request) {
 func testAvailableIPSpeed(ctx context.Context, template map[string]any, ip netip.Addr) (availableIPSpeedResult, error) {
 	t, closeProbe, err := singBoxProbeTransport(ctx, template, ip, "")
 	if err != nil {
-		return availableIPSpeedResult{}, err
+		return availableIPSpeedResult{Engine: "sing-box", FailureKind: "core_start_failed"}, err
 	}
 	defer closeProbe()
 	latencyCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	delay, err := realProxyLatency(latencyCtx, t, cloudProbeTarget)
+	latency, err := MeasureProxyLatencyDetails(latencyCtx, t, cloudProbeTarget)
 	cancel()
 	if err != nil {
-		return availableIPSpeedResult{Engine: "sing-box"}, err
+		return availableIPSpeedResult{Engine: "sing-box", FailureKind: ProbeFailureKind(err)}, err
 	}
 	result, err := testSpeedSources(func(target string) (availableIPSpeedResult, error) {
 		return downloadThroughput(ctx, t, target, availableIPAutomaticSpeedTestBytes)
 	})
-	result.Engine, result.LatencyMS = "sing-box", delay
+	result.Engine, result.LatencyMS = "sing-box", latency.BestMS
+	result.FirstMS, result.ReusedMS = latency.FirstMS, latency.ReusedMS
+	if err != nil {
+		result.FailureKind = "download_failed"
+		if ProbeFailureKind(err) == "grpc_transport_forbidden" {
+			result.FailureKind = "grpc_transport_forbidden"
+		}
+	}
 	return result, err
 }
 
@@ -296,7 +315,7 @@ func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
 
 func (a *app) measureAvailableIPSpeeds(ctx context.Context, ips []netip.Addr, countries map[netip.Addr]string, measure func(context.Context, netip.Addr) (availableIPSpeedResult, error)) {
 	pending := make([]availableIPSpeedSample, 0, availableIPSpeedSaveBatch)
-	failedCount := 0
+	failedCount, grpcForbiddenCount := 0, 0
 	lowCount := 0
 	tested := 0
 	saveErrors := 0
@@ -359,7 +378,9 @@ func (a *app) measureAvailableIPSpeeds(ctx context.Context, ips []netip.Addr, co
 				continue
 			}
 			tested++
-			if !sample.Success {
+			if sample.Result.FailureKind == "grpc_transport_forbidden" {
+				grpcForbiddenCount++
+			} else if !sample.Success {
 				failedCount++
 			} else if !dnsSpeedPassed(countries[sample.IP], sample.Result.SpeedMiBs) {
 				lowCount++
@@ -373,8 +394,8 @@ func (a *app) measureAvailableIPSpeeds(ctx context.Context, ips []netip.Addr, co
 		}
 	}
 	flush()
-	if failedCount > 0 || lowCount > 0 || saveErrors > 0 {
-		log.Printf("IP 测速完成 tested=%d failed=%d low=%d save_errors=%d", tested, failedCount, lowCount, saveErrors)
+	if failedCount > 0 || grpcForbiddenCount > 0 || lowCount > 0 || saveErrors > 0 {
+		log.Printf("IP 测速完成 tested=%d failed=%d grpc_forbidden=%d low=%d save_errors=%d", tested, failedCount, grpcForbiddenCount, lowCount, saveErrors)
 	}
 }
 
@@ -403,12 +424,15 @@ func (a *app) saveAvailableIPSpeedResults(ctx context.Context, samples []availab
 		return nil
 	}
 	rows := make([]struct {
-		IP        string  `json:"ip"`
-		Duration  int64   `json:"duration_ms"`
-		SpeedMiBs float64 `json:"speed_mib_s"`
-		Success   bool    `json:"success"`
-		Engine    string  `json:"measurement_engine"`
-		LatencyMS int     `json:"real_latency_ms"`
+		IP          string  `json:"ip"`
+		Duration    int64   `json:"duration_ms"`
+		SpeedMiBs   float64 `json:"speed_mib_s"`
+		Success     bool    `json:"success"`
+		Engine      string  `json:"measurement_engine"`
+		LatencyMS   int     `json:"real_latency_ms"`
+		FirstMS     int     `json:"first_http_ms"`
+		ReusedMS    int     `json:"reused_http_ms"`
+		FailureKind string  `json:"failure_kind"`
 	}, len(samples))
 	for i, sample := range samples {
 		rows[i].IP = sample.IP.String()
@@ -420,14 +444,16 @@ func (a *app) saveAvailableIPSpeedResults(ctx context.Context, samples []availab
 			rows[i].Engine = "legacy"
 		}
 		rows[i].LatencyMS = sample.Result.LatencyMS
+		rows[i].FirstMS, rows[i].ReusedMS = sample.Result.FirstMS, sample.Result.ReusedMS
+		rows[i].FailureKind = sample.Result.FailureKind
 	}
 	data, err := json.Marshal(rows)
 	if err != nil {
 		return err
 	}
-	_, err = a.db.Exec(ctx, `INSERT INTO available_ip_speed_tests(ip,duration_ms,speed_mib_s,checked_at,success,last_success_at,measurement_engine,real_latency_ms)
- SELECT r.ip::inet,r.duration_ms,r.speed_mib_s,now(),r.success,CASE WHEN r.success THEN now() END,r.measurement_engine,nullif(r.real_latency_ms,0)
- FROM jsonb_to_recordset($1::jsonb) AS r(ip text,duration_ms bigint,speed_mib_s double precision,success boolean,measurement_engine text,real_latency_ms int)
+	_, err = a.db.Exec(ctx, `INSERT INTO available_ip_speed_tests(ip,duration_ms,speed_mib_s,checked_at,success,last_success_at,measurement_engine,real_latency_ms,first_http_ms,reused_http_ms,failure_kind)
+ SELECT r.ip::inet,r.duration_ms,r.speed_mib_s,now(),r.success,CASE WHEN r.success THEN now() END,r.measurement_engine,nullif(r.real_latency_ms,0),nullif(r.first_http_ms,0),nullif(r.reused_http_ms,0),r.failure_kind
+ FROM jsonb_to_recordset($1::jsonb) AS r(ip text,duration_ms bigint,speed_mib_s double precision,success boolean,measurement_engine text,real_latency_ms int,first_http_ms int,reused_http_ms int,failure_kind text)
  WHERE EXISTS(SELECT 1 FROM available_ip_snapshot s WHERE s.ip=r.ip::inet)
  AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=r.ip::inet)
  ON CONFLICT(ip) DO UPDATE SET
@@ -435,6 +461,7 @@ func (a *app) saveAvailableIPSpeedResults(ctx context.Context, samples []availab
  speed_mib_s=CASE WHEN excluded.success THEN excluded.speed_mib_s ELSE available_ip_speed_tests.speed_mib_s END,
  last_success_at=CASE WHEN excluded.success THEN excluded.last_success_at ELSE available_ip_speed_tests.last_success_at END,
  checked_at=excluded.checked_at,success=excluded.success,
- measurement_engine=excluded.measurement_engine,real_latency_ms=excluded.real_latency_ms`, string(data))
+ measurement_engine=excluded.measurement_engine,real_latency_ms=excluded.real_latency_ms,
+ first_http_ms=excluded.first_http_ms,reused_http_ms=excluded.reused_http_ms,failure_kind=excluded.failure_kind`, string(data))
 	return err
 }

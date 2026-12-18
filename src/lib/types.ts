@@ -52,7 +52,7 @@ export type ASNDetail = {
 export type ScanResult = {
   certificate?: CertificateCheck;
   ip: string;
-  status: "success" | "failed";
+  status: "success" | "failed" | "inconclusive";
   delay_ms: number;
   change?: "new" | "lost" | "recovered";
   previous_delay_ms?: number;
@@ -172,6 +172,10 @@ export type AvailableIPSpeedTest = AvailableIPSpeedResult & {
 export type AvailableIPSpeedResult = {
   duration_ms: number;
   speed_mib_s: number;
+  measurement_engine?: string;
+  first_http_ms?: number | null;
+  reused_http_ms?: number | null;
+  failure_kind?: string | null;
 };
 export type LatencyProbe = {
   region?: string;

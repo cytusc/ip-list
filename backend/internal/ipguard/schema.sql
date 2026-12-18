@@ -109,6 +109,9 @@ CREATE TABLE IF NOT EXISTS available_ip_speed_tests (
 );ALTER TABLE available_ip_speed_tests ADD COLUMN IF NOT EXISTS last_success_at timestamptz;
 ALTER TABLE available_ip_speed_tests ADD COLUMN IF NOT EXISTS measurement_engine text NOT NULL DEFAULT 'legacy';
 ALTER TABLE available_ip_speed_tests ADD COLUMN IF NOT EXISTS real_latency_ms integer;
+ALTER TABLE available_ip_speed_tests ADD COLUMN IF NOT EXISTS first_http_ms integer;
+ALTER TABLE available_ip_speed_tests ADD COLUMN IF NOT EXISTS reused_http_ms integer;
+ALTER TABLE available_ip_speed_tests ADD COLUMN IF NOT EXISTS failure_kind text NOT NULL DEFAULT '';
 UPDATE available_ip_speed_tests SET last_success_at=checked_at WHERE success AND last_success_at IS NULL;
 CREATE INDEX IF NOT EXISTS nodes_enabled_config_hash_idx ON nodes((md5(share_uri))) WHERE enabled;
 CREATE OR REPLACE VIEW node_grpc_samples AS

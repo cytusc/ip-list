@@ -415,6 +415,10 @@ func (a *app) runScanTargets(parent context.Context, job scanJob, input scanInpu
 					}
 					result.Status = "failed"
 					result.Error = probeError(err)
+					if errors.Is(err, errGRPCTransportForbidden) {
+						result.Status = "inconclusive"
+						result.Error = "gRPC 传输返回 403，无法判定 IP 是否可用"
+					}
 					if job.TargetID != "" {
 						result.Error = "HTTPS 请求失败或超时"
 						if code >= 400 {

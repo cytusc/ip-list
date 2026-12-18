@@ -69,6 +69,9 @@ func deadPrefixStats(job scanJob) (dead, recovered []string) {
 	}
 	blocks := make(map[netip.Prefix]*blockStat)
 	for _, result := range job.Results {
+		if result.Status != "success" && result.Status != "failed" {
+			continue
+		}
 		ip, err := netip.ParseAddr(result.IP)
 		if err != nil || !ip.Is4() {
 			continue

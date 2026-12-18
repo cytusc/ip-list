@@ -15,23 +15,30 @@ func TestSingBoxSpeedArchivePersistsEvidence(t *testing.T) {
 	if _, err := a.db.Exec(ctx, `INSERT INTO available_ip_snapshot(ip) VALUES ($1::inet)`, ip.String()); err != nil {
 		t.Fatal(err)
 	}
-	result := availableIPSpeedResult{Duration: 700, SpeedMiBs: 6.25, Engine: "sing-box", LatencyMS: 83}
+	result := availableIPSpeedResult{Duration: 700, SpeedMiBs: 6.25, Engine: "sing-box", LatencyMS: 83, FirstMS: 251, ReusedMS: 83}
 	if err := a.saveAvailableIPSpeedResult(ctx, ip, result, true); err != nil {
 		t.Fatal(err)
 	}
 	var engine string
-	var delay int
+	var delay, first, reused int
 	var speed float64
 	var success bool
-	if err := a.db.QueryRow(ctx, `SELECT measurement_engine,real_latency_ms,speed_mib_s,success
- FROM available_ip_speed_tests WHERE ip=$1::inet`, ip.String()).Scan(&engine, &delay, &speed, &success); err != nil {
+	if err := a.db.QueryRow(ctx, `SELECT measurement_engine,real_latency_ms,speed_mib_s,success,first_http_ms,reused_http_ms
+ FROM available_ip_speed_tests WHERE ip=$1::inet`, ip.String()).Scan(&engine, &delay, &speed, &success, &first, &reused); err != nil {
 		t.Fatal(err)
 	}
-	if engine != "sing-box" || delay != 83 || speed != 6.25 || !success {
+	if engine != "sing-box" || delay != 83 || speed != 6.25 || !success || first != 251 || reused != 83 {
 		t.Fatal(engine, delay, speed, success)
 	}
-	if err := a.saveAvailableIPSpeedResult(ctx, ip, availableIPSpeedResult{Engine: "sing-box"}, false); err != nil {
+	if err := a.saveAvailableIPSpeedResult(ctx, ip, availableIPSpeedResult{Engine: "sing-box", FailureKind: "grpc_transport_forbidden"}, false); err != nil {
 		t.Fatal(err)
+	}
+	var kind string
+	var previousPreserved, currentLatencyAbsent bool
+	if err := a.db.QueryRow(ctx, `SELECT failure_kind,last_success_at IS NOT NULL AND speed_mib_s=6.25,
+ first_http_ms IS NULL AND reused_http_ms IS NULL FROM available_ip_speed_tests WHERE ip=$1`, ip.String()).
+		Scan(&kind, &previousPreserved, &currentLatencyAbsent); err != nil || kind != "grpc_transport_forbidden" || !previousPreserved || !currentLatencyAbsent {
+		t.Fatalf("403 archive evidence: %q %t %t %v", kind, previousPreserved, currentLatencyAbsent, err)
 	}
 	if err := a.db.QueryRow(ctx, `SELECT count(*) FROM (`+probeCloudSpeedMembersSQL+`) AS wanted`).Scan(&delay); err != nil || delay != 0 {
 		t.Fatalf("failed latest sample must not qualify: %d %v", delay, err)
@@ -217,5 +224,38 @@ func TestAvailableIPSpeedSurvivesOutageAndRetries(t *testing.T) {
 	}
 	if err := a.db.QueryRow(ctx, `SELECT duration_ms,speed_mib_s,success,last_success_at FROM available_ip_speed_tests WHERE ip=$1::inet`, ip.String()).Scan(&duration, &speed, &success, &retained); err != nil || duration != 2000 || speed != 30 || !success || !retained.After(lastSuccess) {
 		t.Fatalf("recovery did not replace metrics: %d %v %v %v %v", duration, speed, success, retained, err)
+	}
+}
+
+func TestInconclusiveGRPCKeepsPriorAvailability(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	const raw = "vless://test@server.invalid:443?type=grpc"
+	if _, err := a.db.Exec(ctx, "INSERT INTO nodes(name,address,port,share_uri) VALUES('fixture','server.invalid',443,$1)", raw); err != nil {
+		t.Fatal(err)
+	}
+	var hash string
+	if err := a.db.QueryRow(ctx, "SELECT md5($1::text)", raw).Scan(&hash); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	job := scanJob{Protocol: "vless/grpc", ConfigHash: hash, FinishedAt: &now}
+	job.Results = []scanResult{{IP: "192.0.2.24", Status: "success", Delay: 66}, {IP: "192.0.2.25", Status: "success", Delay: 99}}
+	if err := a.saveIPResults(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	next := now.Add(time.Minute)
+	job.FinishedAt = &next
+	job.Results = []scanResult{{IP: "192.0.2.24", Status: "inconclusive"}, {IP: "192.0.2.25", Status: "failed"}}
+	if err := a.saveIPResults(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	var available bool
+	var latency int
+	if err := a.db.QueryRow(ctx, "SELECT available,delay_ms FROM node_ip_pool WHERE ip='192.0.2.24'").Scan(&available, &latency); err != nil || !available || latency != 66 {
+		t.Fatalf("403 must not invalidate prior evidence: available=%v delay=%d err=%v", available, latency, err)
+	}
+	if err := a.db.QueryRow(ctx, "SELECT available FROM node_ip_pool WHERE ip='192.0.2.25'").Scan(&available); err != nil || available {
+		t.Fatalf("ordinary failed IP handling changed: available=%v err=%v", available, err)
 	}
 }

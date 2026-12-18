@@ -32,33 +32,9 @@ func probeXray(ctx context.Context, template map[string]any, ip netip.Addr, targ
 	}
 	defer os.RemoveAll(dir)
 	socket := filepath.Join(dir, "proxy.sock")
-	stream := map[string]any{"network": template["network"]}
-	switch template["network"] {
-	case "grpc":
-		opts, _ := template["grpc-opts"].(map[string]any)
-		stream["grpcSettings"] = map[string]any{"serviceName": opts["grpc-service-name"]}
-	case "xhttp":
-		stream["xhttpSettings"] = template["xhttp-opts"]
-	case "ws":
-		opts, _ := template["ws-opts"].(map[string]any)
-		if upgrade, _ := opts["v2ray-http-upgrade"].(bool); upgrade {
-			headers, _ := opts["headers"].(map[string]any)
-			stream["network"] = "httpupgrade"
-			stream["httpupgradeSettings"] = map[string]any{"path": opts["path"], "host": headers["Host"]}
-		} else {
-			stream["wsSettings"] = map[string]any{"path": opts["path"], "headers": opts["headers"]}
-		}
-	case "tcp", "":
-		stream["network"] = "tcp"
-	default:
-		return 0, errors.New("Xray 不支持此传输方式")
-	}
-	if tls, _ := template["tls"].(bool); tls {
-		stream["security"] = "tls"
-		stream["tlsSettings"] = map[string]any{
-			"serverName": template["servername"], "alpn": template["alpn"],
-			"allowInsecure": false, "fingerprint": template["client-fingerprint"],
-		}
+	stream, err := xrayProbeStream(template)
+	if err != nil {
+		return 0, err
 	}
 	if iface := env("PROBE_INTERFACE", ""); iface != "" {
 		stream["sockopt"] = map[string]any{"interface": iface}
@@ -130,6 +106,42 @@ func probeXray(ctx context.Context, template map[string]any, ip netip.Addr, targ
 	}
 	_ = response.Body.Close()
 	return max(1, int(time.Since(start).Milliseconds())), nil
+}
+
+func xrayProbeStream(template map[string]any) (map[string]any, error) {
+	stream := map[string]any{"network": template["network"]}
+	switch template["network"] {
+	case "grpc":
+		opts, _ := template["grpc-opts"].(map[string]any)
+		grpc := map[string]any{"serviceName": opts["grpc-service-name"]}
+		if multi, _ := opts["multi-mode"].(bool); multi {
+			grpc["multiMode"] = true
+		}
+		stream["grpcSettings"] = grpc
+	case "xhttp":
+		stream["xhttpSettings"] = template["xhttp-opts"]
+	case "ws":
+		opts, _ := template["ws-opts"].(map[string]any)
+		if upgrade, _ := opts["v2ray-http-upgrade"].(bool); upgrade {
+			headers, _ := opts["headers"].(map[string]any)
+			stream["network"] = "httpupgrade"
+			stream["httpupgradeSettings"] = map[string]any{"path": opts["path"], "host": headers["Host"]}
+		} else {
+			stream["wsSettings"] = map[string]any{"path": opts["path"], "headers": opts["headers"]}
+		}
+	case "tcp", "":
+		stream["network"] = "tcp"
+	default:
+		return nil, errors.New("Xray 不支持此传输方式")
+	}
+	if tls, _ := template["tls"].(bool); tls {
+		stream["security"] = "tls"
+		stream["tlsSettings"] = map[string]any{
+			"serverName": template["servername"], "alpn": template["alpn"],
+			"allowInsecure": false, "fingerprint": template["client-fingerprint"],
+		}
+	}
+	return stream, nil
 }
 
 func xrayOutbound(template map[string]any, ip netip.Addr, port int, stream map[string]any) map[string]any {

@@ -12,11 +12,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -113,7 +116,7 @@ func MeasureProxyURLTest(ctx context.Context, transport http.RoundTripper, targe
 
 // Give sing-box an OS-assigned loopback port. Authenticate the SOCKS inbound
 // and never log its output or put node credentials in arguments or files.
-func startSingBox(ctx context.Context, outbound map[string]any) (*http.Transport, func(), error) {
+func startSingBox(ctx context.Context, outbound map[string]any) (*singBoxProbeHTTP, func(), error) {
 	var secret [24]byte
 	if _, err := rand.Read(secret[:]); err != nil {
 		return nil, nil, err
@@ -140,11 +143,19 @@ func startSingBox(ctx context.Context, outbound map[string]any) (*http.Transport
 		return nil, nil, errors.New("cannot start sing-box: check SING_BOX_BIN")
 	}
 	portReady := make(chan string, 1)
+	var forbidden chan struct{}
+	if transport, _ := outbound["transport"].(map[string]any); transport["type"] == "grpc" {
+		forbidden = make(chan struct{})
+	}
+	var rejectOnce sync.Once
 	go func() {
 		defer reader.Close()
 		scanner := bufio.NewScanner(reader)
 		ready := false
 		for scanner.Scan() {
+			if forbidden != nil && strings.Contains(scanner.Text(), grpc403Marker) {
+				rejectOnce.Do(func() { close(forbidden) })
+			}
 			const marker = "tcp server started at 127.0.0.1:"
 			if _, port, ok := strings.Cut(scanner.Text(), marker); ok && !ready {
 				if n, err := strconv.Atoi(strings.TrimSpace(port)); err == nil && n > 0 && n <= 65535 {
@@ -163,7 +174,7 @@ func startSingBox(ctx context.Context, outbound map[string]any) (*http.Transport
 			TLSClientConfig:    &tls.Config{MinVersion: tls.VersionTLS12},
 			DisableCompression: true, MaxIdleConnsPerHost: 1,
 		}
-		return transport, func() { transport.CloseIdleConnections(); cancel(); <-done }, nil
+		return &singBoxProbeHTTP{Transport: transport, forbidden: forbidden}, func() { transport.CloseIdleConnections(); cancel(); <-done }, nil
 	case <-ctx.Done():
 		cancel()
 		<-done
@@ -174,7 +185,7 @@ func startSingBox(ctx context.Context, outbound map[string]any) (*http.Transport
 	}
 }
 
-func singBoxProbeTransport(ctx context.Context, template map[string]any, ip netip.Addr, iface string) (*http.Transport, func(), error) {
+func singBoxProbeTransport(ctx context.Context, template map[string]any, ip netip.Addr, iface string) (*singBoxProbeHTTP, func(), error) {
 	outbound, err := singBoxOutbound(template, ip, iface)
 	if err != nil {
 		return nil, nil, err
@@ -182,41 +193,115 @@ func singBoxProbeTransport(ctx context.Context, template map[string]any, ip neti
 	return startSingBox(ctx, outbound)
 }
 
-// Allow HTTP connection reuse like v2rayN and take the smaller successful
-// sample. RoundTrip does not follow redirects or use the system proxy.
-func realProxyLatency(ctx context.Context, transport http.RoundTripper, target string) (best int, err error) {
+var errGRPCTransportForbidden = errors.New("gRPC transport returned 403")
+var errLatencyTargetStatus = errors.New("latency target did not return HTTP 204")
+
+// The marker comes from the private process for this one IP, not from the
+// benchmark HTTP response. Never expose the rest of the subprocess log.
+const grpc403Marker = "v2ray-grpc: unexpected status: 403 Forbidden"
+
+type singBoxProbeHTTP struct {
+	*http.Transport
+	forbidden <-chan struct{}
+}
+
+func (p *singBoxProbeHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
+	response, err := p.Transport.RoundTrip(req)
+	if err == nil || p.forbidden == nil {
+		return response, err
+	}
+	// The process may report the failed gRPC stream just after closing SOCKS.
+	select {
+	case <-p.forbidden:
+		return nil, errGRPCTransportForbidden
+	default:
+	}
+	select {
+	case <-p.forbidden:
+		return nil, errGRPCTransportForbidden
+	case <-req.Context().Done():
+	case <-time.After(50 * time.Millisecond):
+	}
+	return nil, err
+}
+
+type ProxyLatency struct {
+	BestMS   int `json:"real_latency_ms,omitempty"`
+	FirstMS  int `json:"first_http_ms,omitempty"`
+	ReusedMS int `json:"reused_http_ms,omitempty"`
+}
+
+func ProbeFailureKind(err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, errGRPCTransportForbidden):
+		return "grpc_transport_forbidden"
+	case errors.Is(err, errLatencyTargetStatus):
+		return "target_http_status"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	default:
+		return "measurement_failed"
+	}
+}
+
+// These fields describe the first GET and a verified reused HTTP connection,
+// not TCPing. Preserve the minimum for legacy ranking callers.
+func MeasureProxyLatencyDetails(ctx context.Context, transport http.RoundTripper, target string) (result ProxyLatency, err error) {
+	var failure error
 	for i := 0; i < 2; i++ {
 		if i != 0 {
 			select {
 			case <-ctx.Done():
-				if best > 0 {
-					return best, nil
+				if result.BestMS > 0 {
+					return result, nil
 				}
-				return 0, ctx.Err()
+				if errors.Is(failure, errGRPCTransportForbidden) {
+					return result, failure
+				}
+				return result, ctx.Err()
 			case <-time.After(100 * time.Millisecond):
 			}
 		}
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 		if reqErr != nil {
-			return 0, reqErr
+			return result, reqErr
 		}
+		var reused atomic.Bool
+		req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) { reused.Store(info.Reused) },
+		}))
 		start := time.Now()
 		response, sampleErr := transport.RoundTrip(req)
 		if sampleErr == nil {
+			delay := max(1, int(time.Since(start).Milliseconds()))
 			response.Body.Close()
 			if response.StatusCode == http.StatusNoContent {
-				delay := max(1, int(time.Since(start).Milliseconds()))
-				if best == 0 || delay < best {
-					best = delay
+				if i == 0 {
+					result.FirstMS = delay
+				}
+				if i != 0 && reused.Load() {
+					result.ReusedMS = delay
+				}
+				if result.BestMS == 0 || delay < result.BestMS {
+					result.BestMS = delay
 				}
 			} else {
-				sampleErr = fmt.Errorf("latency target returned HTTP %d instead of 204", response.StatusCode)
+				sampleErr = fmt.Errorf("%w: HTTP %d", errLatencyTargetStatus, response.StatusCode)
 			}
 		}
-		err = sampleErr
+		if !errors.Is(failure, errGRPCTransportForbidden) {
+			failure = sampleErr
+		}
 	}
-	if best > 0 {
-		return best, nil
+	if result.BestMS > 0 {
+		return result, nil
 	}
-	return 0, err
+	return result, failure
+}
+
+func realProxyLatency(ctx context.Context, transport http.RoundTripper, target string) (int, error) {
+	result, err := MeasureProxyLatencyDetails(ctx, transport, target)
+	return result.BestMS, err
 }

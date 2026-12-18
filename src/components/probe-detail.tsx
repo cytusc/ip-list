@@ -156,9 +156,9 @@ export function ProbeDetail({ initial }: { initial: ScanDetail }) {
           tone="text-emerald-700"
         />
         <Metric
-          label="本轮失败"
+          label="本轮未验证可用"
           value={String(Math.max(0, record.completed - record.success))}
-          hint="超时、TLS 或上游不可用"
+          hint="包括请求失败及传输结果无法判定"
           tone="text-red-700"
         />
         <Metric
@@ -258,7 +258,7 @@ export function ProbeDetail({ initial }: { initial: ScanDetail }) {
                               : "text-red-700"
                           }
                         >
-                          {row.status === "success" ? "可用" : "失败"}
+                          {row.status === "success" ? "可用" : row.status === "inconclusive" ? "无法判定" : "失败"}
                         </Badge>
                       </TableCell>
                       <TableCell className="tabular-nums">

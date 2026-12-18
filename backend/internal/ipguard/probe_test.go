@@ -57,6 +57,7 @@ func TestShareLinkParameters(t *testing.T) {
 			raw := "vless://" + testUUID + "@original.example:443?encryption=none&security=tls&sni=sni.example&type=" + transport + "&path=%2Fhu&host=host.example&mode=packet-up&alpn=h2&serviceName=svc#Test"
 			if transport == "grpc" {
 				raw = strings.Replace(raw, "host=host.example", "host=sni.example&packetEncoding=xudp&fp=chrome", 1)
+				raw = strings.Replace(raw, "mode=packet-up", "mode=gun", 1)
 			}
 			config, _, err := parseShare(raw)
 			if err != nil {

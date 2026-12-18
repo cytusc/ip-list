@@ -92,3 +92,13 @@ func TestScanTargetsExcludingBlocksRemovesDead24(t *testing.T) {
 		}
 	}
 }
+
+func TestGRPCInconclusiveDoesNotDisablePrefix(t *testing.T) {
+	job := scanJob{Status: "completed", Total: 512, Completed: 512, Success: 1,
+		Results: append(fullBlockResults("192.0.2.0/24", false), fullBlockResults("198.51.100.0/24", true)...)}
+	job.Results[3].Status = "inconclusive"
+	dead, recovered := deadPrefixStats(job)
+	if len(dead) != 0 || len(recovered) != 1 || recovered[0] != "198.51.100.0/24" {
+		t.Fatalf("inconclusive is not negative prefix evidence: dead=%v recovered=%v", dead, recovered)
+	}
+}

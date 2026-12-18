@@ -16,7 +16,13 @@ import (
 
 // Validate the supported URI fields once; candidate substitution changes only
 // the dial address, never the original TLS name or HTTP authority.
+var ErrGRPCMultiRequiresXray = errors.New("gRPC multi mode requires explicit Xray diagnostics")
+
 func parseShare(raw string) (map[string]any, *url.URL, error) {
+	return parseShareForCore(raw, false)
+}
+
+func parseShareForCore(raw string, explicitXray bool) (map[string]any, *url.URL, error) {
 	u, err := url.Parse(raw)
 	if err != nil || u == nil || (u.Scheme != "vless" && u.Scheme != "trojan") || u.User == nil || u.Hostname() == "" || len(raw) > 8192 || strings.ContainsAny(raw, "\r\n\t ") {
 		return nil, nil, errors.New("请输入一条有效的 VLESS 或 Trojan 链接")
@@ -38,6 +44,10 @@ func parseShare(raw string) (map[string]any, *url.URL, error) {
 	allowed := map[string]bool{"encryption": true, "security": true, "sni": true, "type": true, "path": true, "host": true, "mode": true, "alpn": true, "serviceName": true, "fp": true}
 	if u.Scheme == "vless" {
 		allowed["packetEncoding"] = true
+	}
+	// v2rayN exports an empty authority for gRPC. It means no override.
+	if u.Scheme == "vless" && q.Get("type") == "grpc" && len(q["authority"]) == 1 && q.Get("authority") == "" {
+		q.Del("authority")
 	}
 	for key, values := range q {
 		if !allowed[key] || len(values) != 1 {
@@ -61,6 +71,17 @@ func parseShare(raw string) (map[string]any, *url.URL, error) {
 	case "httpupgrade", "xhttp", "grpc", "ws", "tcp", "":
 	default:
 		return nil, nil, errors.New("目前支持 HTTPUpgrade、XHTTP、gRPC、WS 和 TCP")
+	}
+	if q.Get("type") == "grpc" {
+		switch q.Get("mode") {
+		case "", "gun":
+		case "multi":
+			if !explicitXray || u.Scheme != "vless" || q.Get("security") != "tls" {
+				return nil, nil, ErrGRPCMultiRequiresXray
+			}
+		default:
+			return nil, nil, errors.New("unsupported gRPC mode")
+		}
 	}
 	if q.Get("type") == "xhttp" {
 		switch q.Get("mode") {
@@ -127,7 +148,11 @@ func proxyTemplateFromURI(u *url.URL, q url.Values, port int) map[string]any {
 	addTLSOptions(template, q.Get("alpn"), q.Get("fp"), tlsEnabled && u.Scheme != "trojan")
 	switch network {
 	case "grpc":
-		template["grpc-opts"] = map[string]any{"grpc-service-name": q.Get("serviceName")}
+		opts := map[string]any{"grpc-service-name": q.Get("serviceName")}
+		if q.Get("mode") == "multi" {
+			opts["multi-mode"] = true
+		}
+		template["grpc-opts"] = opts
 	case "ws", "httpupgrade":
 		path := q.Get("path")
 		if path == "" {
@@ -188,14 +213,14 @@ func expandPrefixes(cidrs []string) ([]netip.Addr, error) {
 }
 
 // Reuse the parsed template, but never share a process between candidate IPs.
-type URLTestProbeFactory func(context.Context, netip.Addr) (*http.Transport, func(), error)
+type URLTestProbeFactory func(context.Context, netip.Addr) (http.RoundTripper, func(), error)
 
 func NewURLTestProbe(raw, iface string) (URLTestProbeFactory, error) {
 	template, err := preferredProbeTemplate(raw, iface)
 	if err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context, ip netip.Addr) (*http.Transport, func(), error) {
+	return func(ctx context.Context, ip netip.Addr) (http.RoundTripper, func(), error) {
 		return singBoxProbeTransport(ctx, template, ip, iface)
 	}, nil
 }
@@ -325,7 +350,11 @@ func vmessWSTemplate(raw string) (map[string]any, error) {
 }
 
 func vlessGRPCProbeTemplate(raw, iface string) (map[string]any, error) {
-	template, share, err := parseShare(raw)
+	return vlessGRPCProbeTemplateForCore(raw, iface, false)
+}
+
+func vlessGRPCProbeTemplateForCore(raw, iface string, explicitXray bool) (map[string]any, error) {
+	template, share, err := parseShareForCore(raw, explicitXray)
 	if err != nil {
 		return nil, err
 	}

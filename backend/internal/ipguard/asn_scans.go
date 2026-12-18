@@ -518,9 +518,12 @@ func (a *app) updateASNSeedStats(ctx context.Context, job scanJob) error {
 	if job.ConfigHash == "" || job.Input.ASNID == "" || len(job.CIDRs) != 1 {
 		return nil
 	}
-	attempts := len(job.Results)
-	successes := 0
+	attempts, successes := 0, 0
 	for _, result := range job.Results {
+		if result.Status != "success" && result.Status != "failed" {
+			continue
+		}
+		attempts++
 		if result.Status == "success" {
 			successes++
 		}

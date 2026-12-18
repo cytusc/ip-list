@@ -80,7 +80,7 @@ func (a *app) saveIPPoolResults(ctx context.Context, job scanJob, successesOnly 
 	_, err = tx.Exec(ctx, `INSERT INTO node_ip_pool(protocol,ip,available,delay_ms,checked_at,config_hash,certificate)
  SELECT $1,r.ip::inet,r.status='success',r.delay_ms,$3,$4,COALESCE(r.certificate,'{}'::jsonb)
  FROM jsonb_to_recordset($2::jsonb) AS r(ip text,status text,delay_ms integer,certificate jsonb)
- WHERE NOT $5 OR r.status='success'
+ WHERE r.status IN ('success','failed') AND (NOT $5 OR r.status='success')
  ON CONFLICT(protocol,ip) DO UPDATE SET available=excluded.available,
  delay_ms=excluded.delay_ms,checked_at=excluded.checked_at,config_hash=excluded.config_hash,
  certificate=CASE WHEN node_ip_pool.config_hash=excluded.config_hash
@@ -268,7 +268,7 @@ func (a *app) availableIPs(w http.ResponseWriter, r *http.Request) {
 		dbError(w, err)
 		return
 	}
-	speedRows, err := a.db.Query(r.Context(), `SELECT host(ip),duration_ms,speed_mib_s,checked_at,success,last_success_at
+	speedRows, err := a.db.Query(r.Context(), `SELECT host(ip),duration_ms,speed_mib_s,checked_at,success,last_success_at,measurement_engine,real_latency_ms,first_http_ms,reused_http_ms,failure_kind
  FROM available_ip_speed_tests WHERE ip=ANY($1::inet[])`, ips)
 	if err != nil {
 		dbError(w, err)
@@ -278,7 +278,7 @@ func (a *app) availableIPs(w http.ResponseWriter, r *http.Request) {
 	for speedRows.Next() {
 		var ip string
 		var result availableIPSpeedTest
-		if err = speedRows.Scan(&ip, &result.Duration, &result.SpeedMiBs, &result.CheckedAt, &result.Success, &result.LastSuccessAt); err != nil {
+		if err = speedRows.Scan(&ip, &result.Duration, &result.SpeedMiBs, &result.CheckedAt, &result.Success, &result.LastSuccessAt, &result.Engine, &result.LatencyMS, &result.FirstMS, &result.ReusedMS, &result.FailureKind); err != nil {
 			dbError(w, err)
 			return
 		}

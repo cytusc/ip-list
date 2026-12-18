@@ -441,8 +441,11 @@ export function AvailableIPList({
                       {item.speed_test && <>
                         <p className={`inline-flex items-center gap-1.5 text-xs tabular-nums ${item.speed_passed ? "text-emerald-700" : "text-rose-700"}`}>
                           <i className={`size-2 rounded-full ${item.speed_passed ? "bg-emerald-500" : "bg-rose-500"}`} aria-hidden="true" />
-                          {item.speed_test.success ? `${item.speed_test.speed_mib_s.toFixed(2)} MiB/s · ${(item.speed_test.duration_ms / 1000).toFixed(2)}s` : "最近测速失败 / 未达标"}
+                          {item.speed_test.success ? `${item.speed_test.speed_mib_s.toFixed(2)} MiB/s · ${(item.speed_test.duration_ms / 1000).toFixed(2)}s` : item.speed_test.failure_kind === "grpc_transport_forbidden" ? "gRPC 返回 403，IP 可用性未确认" : "最近测速失败 / 未达标"}
                         </p>
+                        {(item.speed_test.first_http_ms ?? item.speed_test.reused_http_ms) != null && <p className="text-xs text-muted-foreground">
+                          {item.speed_test.measurement_engine} · 首次 {item.speed_test.first_http_ms ?? "—"} ms · 复用 {item.speed_test.reused_http_ms ?? "—"} ms
+                        </p>}
                         <p className="text-xs text-muted-foreground">{formatTime(item.speed_test.checked_at)}</p>
                         {!item.speed_test.success && item.speed_test.last_success_at && <p className="text-xs text-muted-foreground">
                           上次成功：{item.speed_test.speed_mib_s.toFixed(2)} MiB/s<br />{formatTime(item.speed_test.last_success_at)}

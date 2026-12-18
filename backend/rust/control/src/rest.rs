@@ -1960,7 +1960,9 @@ async fn available_ip_data_for_pair(
            '[]'::json AS probe_delays,
            CASE WHEN st.ip IS NULL THEN NULL ELSE json_build_object(
              'duration_ms',st.duration_ms,'speed_mib_s',st.speed_mib_s,'checked_at',st.checked_at,
-             'success',st.success,'last_success_at',st.last_success_at) END AS speed_test,
+             'success',st.success,'last_success_at',st.last_success_at,'measurement_engine',st.measurement_engine,
+             'real_latency_ms',st.real_latency_ms,'first_http_ms',st.first_http_ms,'reused_http_ms',st.reused_http_ms,
+             'failure_kind',NULLIF(st.failure_kind,'')) END AS speed_test,
            CASE upper(c.country)
              WHEN 'HK' THEN COALESCE(st.success AND st.speed_mib_s > 10,false)
              WHEN 'SG' THEN COALESCE(st.success AND st.speed_mib_s >= 3,false)
