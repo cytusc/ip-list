@@ -65,7 +65,8 @@ func TestDNSSingaporeSpeedRetryThreshold(t *testing.T) {
  ('9.9.9.9',1000,2.99,now()-interval '20 minutes',true)`); err != nil {
 		t.Fatal(err)
 	}
-	a.runAvailableIPSpeedTests(ctx)
+	installSpeedTestTemplate(t, a)
+	a.runAvailableIPSpeedRound(ctx, syntheticSpeedFailure)
 	rows, err := a.db.Query(ctx, `SELECT host(ip),success FROM available_ip_speed_tests`)
 	if err != nil {
 		t.Fatal(err)
