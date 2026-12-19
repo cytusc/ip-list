@@ -16,6 +16,7 @@ import (
 )
 
 const (
+	availableIPSpeedRoundInterval      = 5 * time.Minute
 	availableIPAutomaticSpeedTestBytes = 32 << 20
 	availableIPSpeedTestURL            = "https://speed.cloudflare.com/__down?bytes=33554432"
 	// A second CDN gives slow or regionally routed exits a fair measurement
@@ -25,6 +26,9 @@ const (
 	availableIPSpeedSaveBatch       = 20
 	availableIPSpeedTestWorkers     = 4
 	availableIPSpeedTestRoundLimit  = 200
+	availableIPSpeedGateSample      = 24
+	availableIPSpeedGateForbidden   = 6
+	availableIPSpeedGateNetworks    = 4
 	availableIPSpeedMeasureWindow   = 10 * time.Second
 	availableIPSpeedTestTimeout     = 25 * time.Second
 )
@@ -229,7 +233,7 @@ func downloadThroughput(ctx context.Context, transport http.RoundTripper, target
 }
 
 func (a *app) maintainAvailableIPSpeedTests(ctx context.Context) {
-	ticker := time.NewTicker(5 * time.Minute)
+	ticker := time.NewTicker(availableIPSpeedRoundInterval)
 	defer ticker.Stop()
 	for {
 		a.runAvailableIPSpeedTests(ctx)
@@ -318,6 +322,28 @@ func (a *app) runAvailableIPSpeedRound(ctx context.Context, measure func(context
 }
 
 func (a *app) measureAvailableIPSpeeds(ctx context.Context, ips []netip.Addr, countries map[netip.Addr]string, measure func(context.Context, netip.Addr) (availableIPSpeedResult, error)) {
+	// A set of different prefixes failing at the same gRPC transport before
+	// any HTTP 204 is evidence against the shared path, not against each IP.
+	var pilot []availableIPSpeedSample
+	if len(ips) >= availableIPSpeedGateSample {
+		// Deferred rounds leave the queue unchanged. Rotate the pilot so
+		// the next round does not repeatedly sample the same blocked subset.
+		slot := time.Now().Unix() / int64(availableIPSpeedRoundInterval/time.Second)
+		offset := int(slot * availableIPSpeedGateSample % int64(len(ips)))
+		first, rest := availableIPSpeedPilotIPs(ips, offset)
+		for sample := range a.startAvailableIPSpeedSamples(ctx, first, measure) {
+			pilot = append(pilot, sample)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if blocked, forbidden, networks := availableIPSpeedPilotBlocked(pilot); blocked {
+			log.Printf("IP speed batch deferred: reason=shared_grpc_403 pilot_tested=%d pilot_grpc_forbidden=%d pilot_forbidden_networks=%d skipped=%d persisted=0",
+				len(pilot), forbidden, networks, len(rest))
+			return
+		}
+		ips = rest
+	}
 	pending := make([]availableIPSpeedSample, 0, availableIPSpeedSaveBatch)
 	failedCount, grpcForbiddenCount, latencyPassed, downloadPassed, downloadFailed := 0, 0, 0, 0, 0
 	lowCount := 0
@@ -332,6 +358,102 @@ func (a *app) measureAvailableIPSpeeds(ctx context.Context, ips []netip.Addr, co
 		}
 		pending = pending[:0]
 	}
+	record := func(sample availableIPSpeedSample) {
+		tested++
+		if sample.Result.LatencyMS > 0 {
+			latencyPassed++
+			if !sample.Success {
+				downloadFailed++
+			}
+		}
+		if sample.Success {
+			downloadPassed++
+		}
+		if sample.Result.FailureKind == "grpc_transport_forbidden" {
+			grpcForbiddenCount++
+		} else if !sample.Success {
+			failedCount++
+		} else if !dnsSpeedPassed(countries[sample.IP], sample.Result.SpeedMiBs) {
+			lowCount++
+		}
+		pending = append(pending, sample)
+		if len(pending) >= availableIPSpeedSaveBatch {
+			flush()
+		}
+	}
+	for _, sample := range pilot {
+		record(sample)
+	}
+	flush()
+	samples := a.startAvailableIPSpeedSamples(ctx, ips, measure)
+	// Under pressure, group short measurements but keep slow batches visible.
+	ticker := time.NewTicker(time.Second * time.Duration(1+a.scanPressure.level.Load()))
+	defer ticker.Stop()
+	for samples != nil {
+		select {
+		case sample, ok := <-samples:
+			if !ok {
+				samples = nil
+				continue
+			}
+			record(sample)
+		case <-ticker.C:
+			flush()
+		}
+	}
+	flush()
+	if tested > 0 {
+		log.Printf("IP 测速完成 tested=%d failed=%d grpc_forbidden=%d low=%d save_errors=%d latency_passed=%d download_passed=%d download_failed_after_204=%d",
+			tested, failedCount, grpcForbiddenCount, lowCount, saveErrors, latencyPassed, downloadPassed, downloadFailed)
+	}
+}
+
+// Sample one candidate per /24 before using additional candidates from the
+// same prefix. The remainder keeps its original queue order.
+func availableIPSpeedPilotIPs(ips []netip.Addr, offset int) ([]netip.Addr, []netip.Addr) {
+	first := make([]netip.Addr, 0, availableIPSpeedGateSample)
+	chosen := make(map[netip.Addr]bool)
+	seen := make(map[netip.Prefix]bool)
+	for i := range ips {
+		ip := ips[(offset+i)%len(ips)]
+		prefix := netip.PrefixFrom(ip, 24).Masked()
+		if !seen[prefix] {
+			first = append(first, ip)
+			seen[prefix], chosen[ip] = true, true
+			if len(first) == cap(first) {
+				break
+			}
+		}
+	}
+	rest := make([]netip.Addr, 0, len(ips)-len(first))
+	for _, ip := range ips {
+		if chosen[ip] {
+			continue
+		}
+		if len(first) < cap(first) {
+			first = append(first, ip)
+		} else {
+			rest = append(rest, ip)
+		}
+	}
+	return first, rest
+}
+
+func availableIPSpeedPilotBlocked(pilot []availableIPSpeedSample) (bool, int, int) {
+	forbidden, passed := 0, false
+	networks := make(map[netip.Prefix]bool)
+	for _, sample := range pilot {
+		if sample.Success || sample.Result.LatencyMS > 0 {
+			passed = true
+		} else if sample.Result.FailureKind == "grpc_transport_forbidden" {
+			forbidden++
+			networks[netip.PrefixFrom(sample.IP, 24).Masked()] = true
+		}
+	}
+	return !passed && forbidden >= availableIPSpeedGateForbidden && len(networks) >= availableIPSpeedGateNetworks, forbidden, len(networks)
+}
+
+func (a *app) startAvailableIPSpeedSamples(ctx context.Context, ips []netip.Addr, measure func(context.Context, netip.Addr) (availableIPSpeedResult, error)) <-chan availableIPSpeedSample {
 	jobs := make(chan netip.Addr, len(ips))
 	for _, ip := range ips {
 		jobs <- ip
@@ -371,46 +493,7 @@ func (a *app) measureAvailableIPSpeeds(ctx context.Context, ips []netip.Addr, co
 		wg.Wait()
 		close(samples)
 	}()
-	// Under pressure, group short measurements but keep slow batches visible.
-	ticker := time.NewTicker(time.Second * time.Duration(1+a.scanPressure.level.Load()))
-	defer ticker.Stop()
-	for samples != nil {
-		select {
-		case sample, ok := <-samples:
-			if !ok {
-				samples = nil
-				continue
-			}
-			tested++
-			if sample.Result.LatencyMS > 0 {
-				latencyPassed++
-				if !sample.Success {
-					downloadFailed++
-				}
-			}
-			if sample.Success {
-				downloadPassed++
-			}
-			if sample.Result.FailureKind == "grpc_transport_forbidden" {
-				grpcForbiddenCount++
-			} else if !sample.Success {
-				failedCount++
-			} else if !dnsSpeedPassed(countries[sample.IP], sample.Result.SpeedMiBs) {
-				lowCount++
-			}
-			pending = append(pending, sample)
-			if len(pending) >= availableIPSpeedSaveBatch {
-				flush()
-			}
-		case <-ticker.C:
-			flush()
-		}
-	}
-	flush()
-	if tested > 0 {
-		log.Printf("IP 测速完成 tested=%d failed=%d grpc_forbidden=%d low=%d save_errors=%d latency_passed=%d download_passed=%d download_failed_after_204=%d",
-			tested, failedCount, grpcForbiddenCount, lowCount, saveErrors, latencyPassed, downloadPassed, downloadFailed)
-	}
+	return samples
 }
 
 func (a *app) saveAvailableIPSpeedResult(ctx context.Context, ip netip.Addr, result availableIPSpeedResult, success bool) error {

@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -329,5 +330,96 @@ func TestAvailableIPSpeedRoundReportsOutcomeWithoutInventingResults(t *testing.T
 				t.Fatalf("rows=%d successes=%d err=%v", rows, successes, err)
 			}
 		})
+	}
+}
+
+func TestAvailableIPSpeedPilotRequiresSharedTransportEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		denials, prefixes int
+		got204, want      bool
+	}{
+		{"cross-prefix rejection and no 204", 6, 4, false, true},
+		{"only one rejected prefix", 24, 1, false, false},
+		{"sparse rejection", 5, 5, false, false},
+		{"only timeout", 0, 8, false, false},
+		{"reaches target before download fails", 12, 8, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pilot []availableIPSpeedSample
+			for i := range availableIPSpeedGateSample {
+				result := availableIPSpeedResult{FailureKind: "timeout"}
+				if i < tc.denials {
+					result.FailureKind = "grpc_transport_forbidden"
+				}
+				if tc.got204 && i == availableIPSpeedGateSample-1 {
+					result = availableIPSpeedResult{LatencyMS: 42, FailureKind: "download_failed"}
+				}
+				pilot = append(pilot, availableIPSpeedSample{IP: netip.AddrFrom4([4]byte{192, 0, byte(i % tc.prefixes), byte(i + 1)}), Result: result})
+			}
+			if blocked, _, _ := availableIPSpeedPilotBlocked(pilot); blocked != tc.want {
+				t.Fatalf("blocked=%t want %t", blocked, tc.want)
+			}
+		})
+	}
+}
+
+func TestAvailableIPSpeedPilotRotatesWithoutReorderingRemainder(t *testing.T) {
+	ips := make([]netip.Addr, 30)
+	for i := range ips {
+		ips[i] = netip.AddrFrom4([4]byte{198, 18, byte(i), 1})
+	}
+	first, rest := availableIPSpeedPilotIPs(ips, 24)
+	if len(first) != 24 || first[0] != ips[24] || first[6] != ips[0] || len(rest) != 6 {
+		t.Fatalf("unexpected rotated selection: pilot=%v rest=%v", first, rest)
+	}
+	for i, ip := range rest {
+		if ip != ips[18+i] {
+			t.Fatalf("rest[%d]=%s instead of %s", i, ip, ips[18+i])
+		}
+	}
+}
+
+func TestAvailableIPSpeedPilotLimitsOutageAndResumesWithFreshResults(t *testing.T) {
+	a := paginationApp(t)
+	ctx := context.Background()
+	installSpeedTestTemplate(t, a)
+	if _, err := a.db.Exec(ctx, "INSERT INTO available_ip_snapshot(ip,country) SELECT ('198.18.'|| n ||'.1')::inet,'HK' FROM generate_series(1,30) n; "+
+		"INSERT INTO available_ip_speed_tests(ip,duration_ms,speed_mib_s,checked_at,success,last_success_at,measurement_engine,real_latency_ms) VALUES ('198.18.1.1',1000,20,now()-interval '5 hours 59 minutes',true,now()-interval '5 hours 59 minutes','sing-box',60), "+
+		"('198.18.2.1',1000,20,now()-interval '6 hours 1 minute',true,now()-interval '6 hours 1 minute','sing-box',60)"); err != nil {
+		t.Fatal(err)
+	}
+	var before time.Time
+	if err := a.db.QueryRow(ctx, "SELECT checked_at FROM available_ip_speed_tests WHERE ip='198.18.1.1'").Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	var hits atomic.Int32
+	a.runAvailableIPSpeedRound(ctx, func(context.Context, map[string]any, netip.Addr) (availableIPSpeedResult, error) {
+		hits.Add(1)
+		return availableIPSpeedResult{Engine: "sing-box", FailureKind: "grpc_transport_forbidden"}, errors.New("synthetic 403")
+	})
+	if hits.Load() != availableIPSpeedGateSample {
+		t.Fatalf("outage measured %d candidates, want %d", hits.Load(), availableIPSpeedGateSample)
+	}
+	var after time.Time
+	var success bool
+	if err := a.db.QueryRow(ctx, "SELECT checked_at,success FROM available_ip_speed_tests WHERE ip='198.18.1.1'").Scan(&after, &success); err != nil || !success || !after.Equal(before) {
+		t.Fatalf("outage replaced qualifying prior evidence: %v %t %v", after, success, err)
+	}
+	var count int
+	if err := a.db.QueryRow(ctx, "SELECT count(*) FROM available_ip_speed_tests").Scan(&count); err != nil || count != 2 {
+		t.Fatalf("outage created false candidate records: %d %v", count, err)
+	}
+	var fresh, expired bool
+	if err := a.db.QueryRow(ctx, "SELECT coalesce(bool_or(ip='198.18.1.1'),false),coalesce(bool_or(ip='198.18.2.1'),false) FROM ("+probeCloudSpeedMembersSQL+") AS candidates").Scan(&fresh, &expired); err != nil || !fresh || expired {
+		t.Fatalf("outage changed six-hour eligibility: fresh=%t expired=%t err=%v", fresh, expired, err)
+	}
+	hits.Store(0)
+	a.runAvailableIPSpeedRound(ctx, func(context.Context, map[string]any, netip.Addr) (availableIPSpeedResult, error) {
+		hits.Add(1)
+		return availableIPSpeedResult{Engine: "sing-box", Duration: 1000, LatencyMS: 60, SpeedMiBs: 6}, nil
+	})
+	if err := a.db.QueryRow(ctx, "SELECT count(*) FROM available_ip_speed_tests WHERE success AND checked_at>$1 AND last_success_at=checked_at", before).Scan(&count); err != nil || count != 30 || hits.Load() != 30 {
+		t.Fatalf("recovery did not archive each candidate exactly once: rows=%d calls=%d err=%v", count, hits.Load(), err)
 	}
 }
