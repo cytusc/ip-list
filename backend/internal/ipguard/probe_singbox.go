@@ -143,18 +143,17 @@ func startSingBox(ctx context.Context, outbound map[string]any) (*singBoxProbeHT
 		return nil, nil, errors.New("cannot start sing-box: check SING_BOX_BIN")
 	}
 	portReady := make(chan string, 1)
-	var forbidden chan struct{}
+	var forbidden *grpcRejections
 	if transport, _ := outbound["transport"].(map[string]any); transport["type"] == "grpc" {
-		forbidden = make(chan struct{})
+		forbidden = &grpcRejections{next: make(chan struct{})}
 	}
-	var rejectOnce sync.Once
 	go func() {
 		defer reader.Close()
 		scanner := bufio.NewScanner(reader)
 		ready := false
 		for scanner.Scan() {
 			if forbidden != nil && strings.Contains(scanner.Text(), grpc403Marker) {
-				rejectOnce.Do(func() { close(forbidden) })
+				forbidden.record()
 			}
 			const marker = "tcp server started at 127.0.0.1:"
 			if _, port, ok := strings.Cut(scanner.Text(), marker); ok && !ready {
@@ -200,24 +199,50 @@ var errLatencyTargetStatus = errors.New("latency target did not return HTTP 204"
 // benchmark HTTP response. Never expose the rest of the subprocess log.
 const grpc403Marker = "v2ray-grpc: unexpected status: 403 Forbidden"
 
+// Each sequential request watches only new evidence, never a prior request's
+// 403. The core can log just after SOCKS returns, so keep a short grace period.
+type grpcRejections struct {
+	mu   sync.Mutex
+	next chan struct{}
+}
+
+func (r *grpcRejections) watch() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.next
+}
+
+func (r *grpcRejections) record() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	close(r.next)
+	r.next = make(chan struct{})
+}
+
 type singBoxProbeHTTP struct {
 	*http.Transport
-	forbidden <-chan struct{}
+	forbidden *grpcRejections
 }
 
 func (p *singBoxProbeHTTP) RoundTrip(req *http.Request) (*http.Response, error) {
+	var rejected <-chan struct{}
+	if p.forbidden != nil {
+		rejected = p.forbidden.watch()
+	}
 	response, err := p.Transport.RoundTrip(req)
-	if err == nil || p.forbidden == nil {
+	if err == nil || rejected == nil {
 		return response, err
 	}
-	// The process may report the failed gRPC stream just after closing SOCKS.
 	select {
-	case <-p.forbidden:
+	case <-rejected:
 		return nil, errGRPCTransportForbidden
 	default:
 	}
+	if req.Context().Err() != nil {
+		return nil, err
+	}
 	select {
-	case <-p.forbidden:
+	case <-rejected:
 		return nil, errGRPCTransportForbidden
 	case <-req.Context().Done():
 	case <-time.After(50 * time.Millisecond):

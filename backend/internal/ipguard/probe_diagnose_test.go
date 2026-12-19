@@ -54,6 +54,29 @@ func TestProxyLatencyDetailsDistinguishesReuseAndTargetStatus(t *testing.T) {
 	}
 }
 
+func TestSingBoxTransportDoesNotCarryOld403IntoNextRequest(t *testing.T) {
+	reject := &grpcRejections{next: make(chan struct{})}
+	var call int
+	transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		call++
+		if call == 1 || call == 3 {
+			reject.record()
+			return nil, io.EOF
+		}
+		return nil, context.DeadlineExceeded
+	}}
+	probe := &singBoxProbeHTTP{Transport: transport, forbidden: reject}
+	for i, want := range []error{errGRPCTransportForbidden, context.DeadlineExceeded, errGRPCTransportForbidden} {
+		req, err := http.NewRequest(http.MethodGet, "http://example.invalid/generate_204", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := probe.RoundTrip(req); !errors.Is(err, want) {
+			t.Fatalf("request %d got %v, want %v", i+1, err, want)
+		}
+	}
+}
+
 func grpcFixtureCertificate(t *testing.T, server *httptest.Server) (cert, key, domain string) {
 	t.Helper()
 	c := server.TLS.Certificates[0]
@@ -240,11 +263,10 @@ func startXrayGRPCTestNode(t *testing.T, ctx context.Context, binary, id, cert, 
 }
 
 func TestGRPCForbiddenReadFromPrivateTransport(t *testing.T) {
-	ch := make(chan struct{})
-	close(ch)
+	reject := &grpcRejections{next: make(chan struct{})}
 	tr := &singBoxProbeHTTP{Transport: &http.Transport{
-		DialContext: func(context.Context, string, string) (net.Conn, error) { return nil, io.EOF },
-	}, forbidden: ch}
+		DialContext: func(context.Context, string, string) (net.Conn, error) { reject.record(); return nil, io.EOF },
+	}, forbidden: reject}
 	m, err := MeasureProxyLatencyDetails(context.Background(), tr, "https://127.0.0.1:1")
 	if !errors.Is(err, errGRPCTransportForbidden) || m.BestMS != 0 {
 		t.Fatalf("private marker should classify failure without a latency: %#v %v", m, err)

@@ -246,6 +246,22 @@ func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
 		log.Print("sing-box missing; skip cloud throughput batch and preserve existing measurements")
 		return
 	}
+	a.runAvailableIPSpeedRound(ctx, testAvailableIPSpeed)
+}
+
+func (a *app) runAvailableIPSpeedRound(ctx context.Context, measure func(context.Context, map[string]any, netip.Addr) (availableIPSpeedResult, error)) {
+	var raw string
+	if err := a.db.QueryRow(ctx, `SELECT share_uri FROM nodes WHERE name='HK2-gRPC' AND enabled AND share_uri<>'' ORDER BY id LIMIT 1`).Scan(&raw); err != nil {
+		if ctx.Err() == nil {
+			log.Print("定时 IP 测速跳过：无法读取已启用的 HK2-gRPC 测速模板；保留上次测量")
+		}
+		return
+	}
+	template, _, err := parseShare(raw)
+	if err != nil || template["network"] != "grpc" {
+		log.Print("定时 IP 测速跳过：HK2-gRPC 测速模板无效；保留上次测量")
+		return
+	}
 	primary, secondary := pingTierProbeIDs()
 	// Give each region's oldest due T1 a turn before filling the batch from the ordinary queue.
 	rows, err := a.db.Query(ctx, `SELECT host(s.ip),s.country FROM available_ip_snapshot s
@@ -296,26 +312,14 @@ func (a *app) runAvailableIPSpeedTests(ctx context.Context) {
 	if len(ips) == 0 {
 		return
 	}
-	var raw string
-	if err = a.db.QueryRow(ctx, `SELECT share_uri FROM nodes WHERE name='HK2-gRPC' AND enabled AND share_uri<>'' ORDER BY id LIMIT 1`).Scan(&raw); err != nil {
-		log.Printf("定时 IP 测速未找到启用的 HK2-gRPC 节点: %v", err)
-		a.saveAvailableIPSpeedFailures(ctx, ips)
-		return
-	}
-	template, _, err := parseShare(raw)
-	if err != nil || template["network"] != "grpc" {
-		log.Print("定时 IP 测速的 HK2-gRPC 节点配置无效")
-		a.saveAvailableIPSpeedFailures(ctx, ips)
-		return
-	}
 	a.measureAvailableIPSpeeds(ctx, ips, countries, func(ctx context.Context, ip netip.Addr) (availableIPSpeedResult, error) {
-		return testAvailableIPSpeed(ctx, template, ip)
+		return measure(ctx, template, ip)
 	})
 }
 
 func (a *app) measureAvailableIPSpeeds(ctx context.Context, ips []netip.Addr, countries map[netip.Addr]string, measure func(context.Context, netip.Addr) (availableIPSpeedResult, error)) {
 	pending := make([]availableIPSpeedSample, 0, availableIPSpeedSaveBatch)
-	failedCount, grpcForbiddenCount := 0, 0
+	failedCount, grpcForbiddenCount, latencyPassed, downloadPassed, downloadFailed := 0, 0, 0, 0, 0
 	lowCount := 0
 	tested := 0
 	saveErrors := 0
@@ -378,6 +382,15 @@ func (a *app) measureAvailableIPSpeeds(ctx context.Context, ips []netip.Addr, co
 				continue
 			}
 			tested++
+			if sample.Result.LatencyMS > 0 {
+				latencyPassed++
+				if !sample.Success {
+					downloadFailed++
+				}
+			}
+			if sample.Success {
+				downloadPassed++
+			}
 			if sample.Result.FailureKind == "grpc_transport_forbidden" {
 				grpcForbiddenCount++
 			} else if !sample.Success {
@@ -394,21 +407,9 @@ func (a *app) measureAvailableIPSpeeds(ctx context.Context, ips []netip.Addr, co
 		}
 	}
 	flush()
-	if failedCount > 0 || grpcForbiddenCount > 0 || lowCount > 0 || saveErrors > 0 {
-		log.Printf("IP 测速完成 tested=%d failed=%d grpc_forbidden=%d low=%d save_errors=%d", tested, failedCount, grpcForbiddenCount, lowCount, saveErrors)
-	}
-}
-
-func (a *app) saveAvailableIPSpeedFailures(ctx context.Context, ips []netip.Addr) {
-	if len(ips) == 0 {
-		return
-	}
-	samples := make([]availableIPSpeedSample, 0, len(ips))
-	for _, ip := range ips {
-		samples = append(samples, availableIPSpeedSample{IP: ip})
-	}
-	if err := a.saveAvailableIPSpeedResults(ctx, samples); err != nil && ctx.Err() == nil {
-		log.Printf("批量保存 IP 测速失败状态失败 count=%d: %v", len(samples), err)
+	if tested > 0 {
+		log.Printf("IP 测速完成 tested=%d failed=%d grpc_forbidden=%d low=%d save_errors=%d latency_passed=%d download_passed=%d download_failed_after_204=%d",
+			tested, failedCount, grpcForbiddenCount, lowCount, saveErrors, latencyPassed, downloadPassed, downloadFailed)
 	}
 }
 

@@ -1,9 +1,13 @@
 package ipguard
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 )
@@ -116,8 +120,8 @@ func TestDNSSpeedQueueReservesOneDueT1PerRegion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Without a speed-test template the worker timestamps the selected batch without network I/O.
-	a.runAvailableIPSpeedTests(ctx)
+	installSpeedTestTemplate(t, a)
+	a.runAvailableIPSpeedRound(ctx, syntheticSpeedFailure)
 	var selected, singapore int
 	var oldestSelected bool
 	err = a.db.QueryRow(ctx, `SELECT count(*),count(*) FILTER (WHERE s.country='SG'),
@@ -169,8 +173,18 @@ func TestAvailableIPSpeedSurvivesOutageAndRetries(t *testing.T) {
 	if err := a.db.QueryRow(ctx, `SELECT checked_at FROM available_ip_speed_tests WHERE ip='192.0.2.3'`).Scan(&recentFailure); err != nil {
 		t.Fatal(err)
 	}
-	// No HK2-gRPC template: selected due IPs receive failure states without network traffic.
-	a.runAvailableIPSpeedTests(ctx)
+	// No template means no attempt: neither overwrite old success nor create a failure.
+	a.runAvailableIPSpeedRound(ctx, func(context.Context, map[string]any, netip.Addr) (availableIPSpeedResult, error) {
+		panic("measurement called without a template")
+	})
+	if err := a.db.QueryRow(ctx, `SELECT count(*) FROM available_ip_speed_tests WHERE ip='192.0.2.2' AND success`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("missing template changed old success: %d %v", count, err)
+	}
+	if err := a.db.QueryRow(ctx, `SELECT count(*) FROM available_ip_speed_tests WHERE ip='192.0.2.5'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("missing template created an unmeasured result: %d %v", count, err)
+	}
+	installSpeedTestTemplate(t, a)
+	a.runAvailableIPSpeedRound(ctx, syntheticSpeedFailure)
 	var success bool
 	var checked time.Time
 	if err := a.db.QueryRow(ctx, `SELECT success FROM available_ip_speed_tests WHERE ip='192.0.2.1'`).Scan(&success); err != nil || !success {
@@ -257,5 +271,63 @@ func TestInconclusiveGRPCKeepsPriorAvailability(t *testing.T) {
 	}
 	if err := a.db.QueryRow(ctx, "SELECT available FROM node_ip_pool WHERE ip='192.0.2.25'").Scan(&available); err != nil || available {
 		t.Fatalf("ordinary failed IP handling changed: available=%v err=%v", available, err)
+	}
+}
+
+func installSpeedTestTemplate(t *testing.T, a *app) {
+	t.Helper()
+	if _, err := a.db.Exec(context.Background(), `INSERT INTO nodes(name,address,port,share_uri,enabled)
+	VALUES('HK2-gRPC','sample.invalid',443,'vless://49f2f964-46d4-4ba6-a5f7-3fd4234a89a1@sample.invalid:443?type=grpc&security=tls',true)`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func syntheticSpeedFailure(context.Context, map[string]any, netip.Addr) (availableIPSpeedResult, error) {
+	return availableIPSpeedResult{Engine: "sing-box", FailureKind: "timeout"}, errors.New("synthetic measurement failure")
+}
+
+func TestAvailableIPSpeedRoundReportsOutcomeWithoutInventingResults(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantLog        string
+		run, invalidTemplate bool
+		result               availableIPSpeedResult
+		measureErr           error
+		rows, successes      int
+	}{
+		{name: "not run"},
+		{name: "invalid template", run: true, invalidTemplate: true, wantLog: "定时 IP 测速跳过：HK2-gRPC 测速模板无效"},
+		{name: "download failed after 204", run: true, wantLog: "latency_passed=1 download_passed=0 download_failed_after_204=1", result: availableIPSpeedResult{Engine: "sing-box", LatencyMS: 40, FailureKind: "download_failed"}, measureErr: errors.New("synthetic download timeout"), rows: 1},
+		{name: "download passed below threshold", run: true, wantLog: "low=1 save_errors=0 latency_passed=1 download_passed=1 download_failed_after_204=0", result: availableIPSpeedResult{Engine: "sing-box", LatencyMS: 40, SpeedMiBs: 0.5}, rows: 1, successes: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := paginationApp(t)
+			ctx := context.Background()
+			if _, err := a.db.Exec(ctx, `INSERT INTO available_ip_snapshot(ip,country) VALUES ('192.0.2.1','HK')`); err != nil {
+				t.Fatal(err)
+			}
+			installSpeedTestTemplate(t, a)
+			if tc.invalidTemplate {
+				if _, err := a.db.Exec(ctx, `UPDATE nodes SET share_uri='not-a-valid-node' WHERE name='HK2-gRPC'`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var output bytes.Buffer
+			writer := log.Writer()
+			log.SetOutput(&output)
+			t.Cleanup(func() { log.SetOutput(writer) })
+			if tc.run {
+				a.runAvailableIPSpeedRound(ctx, func(context.Context, map[string]any, netip.Addr) (availableIPSpeedResult, error) {
+					return tc.result, tc.measureErr
+				})
+			}
+			logged := output.String()
+			if tc.wantLog == "" && logged != "" || tc.wantLog != "" && !strings.Contains(logged, tc.wantLog) {
+				t.Fatalf("unexpected round log: %q, want %q", logged, tc.wantLog)
+			}
+			var rows, successes int
+			if err := a.db.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE success) FROM available_ip_speed_tests`).Scan(&rows, &successes); err != nil || rows != tc.rows || successes != tc.successes {
+				t.Fatalf("rows=%d successes=%d err=%v", rows, successes, err)
+			}
+		})
 	}
 }
