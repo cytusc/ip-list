@@ -84,7 +84,7 @@ URLTest 结果提交遇到超时、EOF 或 HTTP 5xx 时，在三分钟租约剩�
 
 #### 在线自动测速
 
-在 worker 的 `/etc/ip-list.env` 中按 `.env.example` 设置 `URLTEST_NODES`，用大写国家代码映射已购节点的 TLS SNI，必须包含 `HK`。模板取自 `node_proxy_samples` 中启用的 VLESS gRPC TLS 样本。确认 `PING_TIER_PRIMARY_PROBE_ID` 为联通、`PING_TIER_SECONDARY_PROBE_ID` 为电信，两个 ID 必须不同。仅使用可信探针，两台都会通过 HTTPS 收到含凭据的完整节点链接。配置缺失时停止派发，查询返回 503。
+在 worker 的 `/etc/ip-list.env` 中按 `.env.example` 设置 `URLTEST_NODES`，用大写国家代码映射已购节点的 TLS SNI，必须包含 `HK`。模板取自 `node_proxy_samples` 中启用的 VLESS gRPC TLS 样本。确认 `PING_TIER_SECONDARY_PROBE_ID` 为本机电信（必填），`PING_TIER_PRIMARY_PROBE_ID` 为家里云联通（可选；留空即单探针模式，仅维护电信线路）。非空时两个 ID 必须不同。仅使用可信探针，配置的探针都会通过 HTTPS 收到含凭据的完整节点链接。配置缺失时停止派发，查询返回 503。
 
 在仅供 worker 读取的环境文件中设置 `URLTEST_VMESS_NODES`，用大写国家代码映射完整 `vmess://` 分享链接，必须包含 `HK`。使用 WS + TLS 模板，保留 Host、SNI 和路径。文件权限设为 `0600`。模板应使用固定地址和名称，避免入口轮换导致历史测量失效。两个协议独立派单、上报和排名。VMess 三轮至少两轮有效，按绝对差值取中间一对，两轮时取较大差值。
 
@@ -210,7 +210,7 @@ Go worker 与 Rust 控制面都会读取根目录 `.env`；Next.js 自动读取�
 - `backend/rust/control`：Rust 控制面，负责静态页面、bcrypt 登录、Redis 会话、原生 CRUD/聚合/DNS/扫描/探针接口以及内部断言。
 - `backend/rust/latency-probe`：Rust 延迟探针（ICMP/TCP、物理网卡绑定、TLS pin）。
 
-可用 IP 页和 DNS 同步共用双探针分级。`PING_TIER_PRIMARY_PROBE_ID`（家里云联通）和 `PING_TIER_SECONDARY_PROBE_ID`（本机电信）绑定两台不同的 ICMP 探针，控制端和 worker 使用同一配置。两条线路的最新有效样本均达到 IP 所在地区的延迟阈值时进入 T1。资格按 IP 和探针对保存。入选后，单线可达、延迟超标、探针离线或样本过期均保留 T1。只有两条线路的最新有效样本均明确失败才退出，重新入选仍需双线达标。未入选的 IP 可在达标的运营商线路进入 T2。DNS 发布另需通过节点或网站的健康检查。
+可用 IP 页和 DNS 同步共用双探针分级。`PING_TIER_PRIMARY_PROBE_ID`（家里云联通，可留空）和 `PING_TIER_SECONDARY_PROBE_ID`（本机电信，必填）绑定两台不同的 ICMP 探针，控制端和 worker 使用同一配置；留空主探针 ID 时只使用电信探针，`scripts/sync_preferred.py` 也只输出电信条目并移除旧联通条目。两条线路的最新有效样本均达到 IP 所在地区的延迟阈值时进入 T1。资格按 IP 和探针对保存。入选后，单线可达、延迟超标、探针离线或样本过期均保留 T1。只有两条线路的最新有效样本均明确失败才退出，重新入选仍需双线达标。未入选的 IP 可在达标的运营商线路进入 T2。DNS 发布另需通过节点或网站的健康检查。
 
 先升级控制端和 worker，再更新探针。发布包中的 Go 探针按轮分批上报，失败批次保留在配置文件目录（无配置文件时为用户缓存目录），重启后继续补传。原始样本超过 24 小时不再写入。
 

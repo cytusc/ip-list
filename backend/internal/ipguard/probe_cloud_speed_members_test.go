@@ -19,8 +19,8 @@ func TestCloudSpeedProbeOnlyUsesBoundISPIdentities(t *testing.T) {
 		t.Fatal("must be opt-in")
 	}
 	t.Setenv("PROBE_CLOUD_SPEED_ONLY", "1")
-	if !cloudSpeedProbe("unicom") || !cloudSpeedProbe("telecom") || cloudSpeedProbe("cloud") {
-		t.Fatal("must select exactly the two configured identities")
+	if !cloudSpeedProbe("unicom") || cloudSpeedProbe("telecom") || cloudSpeedProbe("cloud") {
+		t.Fatal("must select only the primary home identity")
 	}
 	t.Setenv("PING_TIER_SECONDARY_PROBE_ID", "unicom")
 	if cloudSpeedProbe("unicom") {
@@ -45,7 +45,8 @@ func TestCloudSpeedProbeTargetsAndIngest(t *testing.T) {
 		}
 		return id
 	}
-	t.Setenv("PING_TIER_PRIMARY_PROBE_ID", register(unicom, 60))
+	unicomID := register(unicom, 60)
+	t.Setenv("PING_TIER_PRIMARY_PROBE_ID", unicomID)
 	t.Setenv("PING_TIER_SECONDARY_PROBE_ID", register(telecom, 1800))
 	t.Setenv("PROBE_CLOUD_SPEED_ONLY", "1")
 	if _, err := a.db.Exec(ctx, `INSERT INTO available_ip_snapshot(ip) SELECT inet '198.18.92.0'+i FROM generate_series(1,8) i;
@@ -75,7 +76,10 @@ INSERT INTO available_ip_speed_tests(ip,measurement_engine,success,checked_at,sp
 		return res
 	}
 	hit(http.MethodGet, "/probe-agent/targets", unicom, "", http.StatusConflict)
-	res := hit(http.MethodGet, "/probe-agent/targets", telecom, "", http.StatusOK)
+	if _, err := a.db.Exec(ctx, "UPDATE latency_probes SET interval_seconds=1800 WHERE id::text=$1", unicomID); err != nil {
+		t.Fatal(err)
+	}
+	res := hit(http.MethodGet, "/probe-agent/targets", unicom, "", http.StatusOK)
 	var task struct {
 		IPs      []string `json:"ips"`
 		Interval int      `json:"interval_seconds"`
@@ -86,6 +90,12 @@ INSERT INTO available_ip_speed_tests(ip,measurement_engine,success,checked_at,sp
 	if task.Interval != 1800 || !reflect.DeepEqual(task.IPs, []string{"198.18.92.1"}) {
 		t.Fatalf("unexpected task: %s", res.Body.String())
 	}
+	// The local telecom probe must keep the ordinary latency pool instead of
+	// inheriting the retired home probe's cloud-speed-only restriction.
+	res = hit(http.MethodGet, "/probe-agent/targets", telecom, "", http.StatusOK)
+	if !strings.Contains(res.Body.String(), "198.18.92.2") {
+		t.Fatalf("telecom probe lost ordinary targets: %s", res.Body.String())
+	}
 	now := time.Now().UTC()
 	body, err := json.Marshal(map[string]any{"results": []latencyProbeReport{
 		{IP: "198.18.92.1", CheckedAt: now, Success: true, DelayMS: 12},
@@ -94,7 +104,7 @@ INSERT INTO available_ip_speed_tests(ip,measurement_engine,success,checked_at,sp
 	if err != nil {
 		t.Fatal(err)
 	}
-	res = hit(http.MethodPost, "/probe-agent/results", telecom, string(body), http.StatusOK)
+	res = hit(http.MethodPost, "/probe-agent/results", unicom, string(body), http.StatusOK)
 	if strings.TrimSpace(res.Body.String()) != `{"saved":1}` {
 		t.Fatalf("unexpected ingest: %s", res.Body.String())
 	}

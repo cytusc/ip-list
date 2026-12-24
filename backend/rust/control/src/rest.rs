@@ -27,7 +27,7 @@ fn cloud_speed_probe(id: &str) -> bool {
     let (unicom, telecom) = ping_tier_probe_ids();
     std::env::var("PROBE_CLOUD_SPEED_ONLY").as_deref() == Ok("1")
         && !unicom.is_empty() && !telecom.is_empty() && unicom != telecom
-        && (id == unicom || id == telecom)
+        && id == unicom
 }
 const REFRESH_PING_T1: &str = "SELECT refresh_ping_t1($1,$2,$3::text[]::inet[],$4::text::jsonb)";
 

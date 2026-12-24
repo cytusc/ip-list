@@ -46,7 +46,8 @@ func loadPreferredConfig(w http.ResponseWriter, r *http.Request) (preferredConfi
 	}
 	cfg.unicom, cfg.telecom = pingTierProbeIDs()
 	if json.Unmarshal([]byte(os.Getenv(key)), &cfg.nodes) != nil || cfg.nodes["HK"] == "" ||
-		cfg.telecom == cfg.unicom || validate.Var(cfg.telecom, "uuid") != nil || validate.Var(cfg.unicom, "uuid") != nil {
+		validate.Var(cfg.telecom, "uuid") != nil ||
+		(cfg.unicom != "" && (cfg.unicom == cfg.telecom || validate.Var(cfg.unicom, "uuid") != nil)) {
 		return cfg, false
 	}
 	for code, name := range cfg.nodes {
@@ -100,7 +101,7 @@ func (a *app) urlTestProbe(w http.ResponseWriter, r *http.Request) (preferredCon
 	if cfg.protocol == "" {
 		return cfg, ""
 	}
-	if !enabled || (id != cfg.telecom && id != cfg.unicom) {
+	if !enabled || (id != cfg.telecom && (cfg.unicom == "" || id != cfg.unicom)) {
 		if strings.HasSuffix(r.URL.Path, "/claim") {
 			respond(w, 200, URLTestTask{})
 		} else {
@@ -136,7 +137,7 @@ func qualityEntry(r *http.Request) string {
 
 // Only one download lease across both protocols and probes.
 func (a *app) claimSpeed(r *http.Request, cfg preferredConfig, id, entry string) (URLTestTask, error) {
-	if id == cfg.unicom && os.Getenv("HOME_SELECTOR_REFERENCE_PROBE_ID") != "" {
+	if id == cfg.unicom && cfg.unicom != "" && os.Getenv("HOME_SELECTOR_REFERENCE_PROBE_ID") != "" {
 		return URLTestTask{}, nil
 	}
 	ctx := r.Context()
@@ -215,7 +216,7 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
 	if pool {
 		if published := readPublishedNodes(a.publishedNodesPath, cfg.protocol); published != nil {
 			line := "telecom"
-			if id == cfg.unicom {
+			if cfg.unicom != "" && id == cfg.unicom {
 				line = "unicom"
 			}
 			for _, group := range published.Nodes {
@@ -519,7 +520,7 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !enabled {
-		apiError(w, 503, "请配置优选节点及电信、联通探针", nil)
+		apiError(w, 503, "请配置优选节点及电信探针（可选联通探针）", nil)
 		return
 	}
 	query := r.URL.Query()
@@ -546,23 +547,27 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 	decisions := make(map[string]map[string]preferredCandidateV2)
 	v2 := make(map[string]map[string][]string)
 	resultsByCountry := make(map[string]string)
+	var unicomProbe any
+	if cfg.unicom != "" {
+		unicomProbe = cfg.unicom
+	}
 	rows, err := a.db.Query(r.Context(), `
  WITH templates AS (`+cfg.templates+`), profiles AS MATERIALIZED (
  SELECT n.country,q.*,`+qualityVerifiedSQL+` AS http_204_verified,
  q.measured_at>now()-`+qualityFreshFor+` AS fresh,`+qualityScoreSQL+` AS score,`+qualityScoreV2SQL+` AS latency_v2
  FROM route_quality q JOIN templates n ON n.node_hash=q.node_hash
- WHERE q.probe_id IN ($2,$3) AND q.protocol=$4
+ WHERE q.probe_id IN ($2::uuid,$3::uuid) AND q.protocol=$4
  ), live AS (
- SELECT * FROM ping_tier_samples($3::uuid::text,$2::uuid::text,ARRAY(SELECT ip FROM profiles),'[]'::jsonb)
+ SELECT * FROM ping_tier_samples(coalesce($3::uuid::text,''),$2::uuid::text,ARRAY(SELECT ip FROM profiles),'[]'::jsonb)
  ), downloads AS MATERIALIZED (
  SELECT DISTINCT ON (d.probe_id,d.country,d.node_hash) d.*
  FROM preferred_download_trials d
- WHERE d.probe_id IN ($2,$3) AND d.protocol=$4 AND d.source='cloudflare-4mib-v1'
+ WHERE d.probe_id IN ($2::uuid,$3::uuid) AND d.protocol=$4 AND d.source='cloudflare-4mib-v1'
  AND d.completed_at>now()-interval '6 hours'
  ORDER BY d.probe_id,d.country,d.node_hash,d.completed_at DESC
  ), results AS (
  SELECT q.*,
- coalesce(CASE WHEN q.probe_id=$2 THEN l.telecom_ok ELSE l.unicom_ok END,false) AS online
+ coalesce(CASE WHEN q.probe_id=$2::uuid THEN l.telecom_ok ELSE l.unicom_ok END,false) AS online
  FROM profiles q LEFT JOIN live l ON l.ip=q.ip
  )
  SELECT u.country,u.probe_id::text,host(u.ip),u.score,u.online AND u.fresh AND u.http_204_verified,
@@ -582,8 +587,8 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
  JOIN available_ip_snapshot s ON s.ip=u.ip AND s.country=u.country
  LEFT JOIN ip_location_overrides o ON o.ip=s.ip
  LEFT JOIN dns_ip_locations l ON l.ip=s.ip AND l.policy_version=3
- WHERE u.country=COALESCE(o.country,l.country,s.country)
- AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)`, cfg.nodes, cfg.telecom, cfg.unicom, cfg.protocol)
+ AND u.country=COALESCE(o.country,l.country,s.country)
+ AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)`, cfg.nodes, cfg.telecom, unicomProbe, cfg.protocol)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -602,7 +607,7 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		carrier := "telecom"
-		if probe == cfg.unicom {
+		if cfg.unicom != "" && probe == cfg.unicom {
 			carrier = "unicom"
 		}
 		if profile != nil {

@@ -28,22 +28,28 @@ class PreferredTest(unittest.TestCase):
 
     def test_replace_keep_and_refresh(self):
         first, entries = sync.rewrite(self.content, "JP", self.countries)
-        self.assertEqual(entries["vless"]["unicom"], ("8.8.8.8", "HK"))
-        self.assertEqual(entries["vmess"]["unicom"], ("8.8.4.4", "HK"))
-        self.assertEqual(sync.decode(first.splitlines()[4], "JP")[1], "1.0.0.1")
-        self.assertEqual(len(first.splitlines()), 6)
-        self.assertEqual(first.splitlines()[::3], ["ss://other", "hysteria2://other"])
-        self.assertIn("uuid@1.1.1.1:443", first)
-        self.assertIn("serviceName=jp", first)
-        self.countries["vless"]["HK"]["unicom"] = []
+        self.assertEqual(entries["vless"], {"telecom": ("1.1.1.1", "JP")})
+        self.assertEqual(entries["vmess"], {"telecom": ("1.0.0.1", "JP")})
+        lines = first.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertEqual((lines[0], lines[2]), ("ss://other", "hysteria2://other"))
+        self.assertIn("uuid@1.1.1.1:443", lines[1])
+        self.assertIn("serviceName=jp", lines[1])
+        name, ip, _ = sync.decode(lines[3], "JP")
+        self.assertTrue(name.endswith("-电信"))
+        self.assertEqual(ip, "1.0.0.1")
+        # Retired unicom rankings must neither change nor resurrect the line.
         self.assertEqual(sync.rewrite(first, "JP", self.countries)[0], first)
         self.countries["vless"]["JP"]["unicom"] = ["9.9.9.9"]
+        self.countries["vmess"]["JP"]["unicom"] = ["8.8.4.4"]
+        self.assertEqual(sync.rewrite(first, "JP", self.countries)[0], first)
+        self.countries["vless"]["JP"]["telecom"] = ["9.9.9.9"]
         second, _ = sync.rewrite(first, "JP", self.countries)
-        for index in (2, 5):
-            name, ip, template = sync.decode(second.splitlines()[index], "JP")
-            self.assertEqual(ip, "9.9.9.9" if index == 2 else "8.8.4.4")
-            self.assertTrue(name.endswith("-联通"))
-            self.assertEqual(template, sync.decode(first.splitlines()[index], "JP")[2])
+        name, ip, template = sync.decode(second.splitlines()[1], "JP")
+        self.assertEqual(ip, "9.9.9.9")
+        self.assertTrue(name.endswith("-电信"))
+        self.assertEqual(template, sync.decode(first.splitlines()[1], "JP")[2])
+        self.assertNotIn("-联通", second)
 
     def test_center_confirmation_requires_new_measurement_and_never_preserves_blacklist(self):
         first, _ = sync.rewrite(self.content, "JP", self.countries)
@@ -70,8 +76,8 @@ class PreferredTest(unittest.TestCase):
             self.assertNotIn("telecom_measured_at", result["JP"])
 
     def test_fail_closed(self):
-        for value in ([], ["127.0.0.1"], ["bad"]):
-            self.countries["vmess"]["HK"]["unicom"] = value
+        for value in ([], ["127.0.0.1"], ["bad"], ["1.1.1.1", "2.2.2.2"]):
+            self.countries["vmess"]["JP"]["telecom"] = value
             with self.assertRaises(ValueError):
                 sync.rewrite(self.content, "JP", self.countries)
 
@@ -88,26 +94,27 @@ class PreferredTest(unittest.TestCase):
             sync.sync(self.countries, True, path)
             saved = path.read_bytes()
             self.assertNotIn(b"uuid", saved)
-            self.assertEqual(json.loads(saved)["nodes"]["vmess"]["JP"]["unicom"], "8.8.4.4")
+            self.assertEqual(json.loads(saved)["nodes"]["vmess"]["JP"], {"telecom": "1.0.0.1"})
             with self.assertRaises(sync.SyncIncomplete):
                 sync.sync(self.countries, True, path)
             reconciled = json.loads(path.read_bytes())
             self.assertEqual(reconciled["nodes"]["vmess"], {})
             self.assertEqual(reconciled["unconfirmed_regions"], {"JP": "write_unconfirmed"})
 
-    def test_home_controls_unicom_only(self):
-        content, _ = sync.rewrite(self.content, "JP", self.countries)
-        self.countries["vmess"]["JP"]["unicom"] = ["9.9.9.9"]
-        active = {"vmess-JP": dict(ip="1.1.1.1", timestamp=20000)}
-        with patch.object(reader, "read_local", side_effect=lambda p: self.countries[p]), \
-                patch.object(reader, "home_rankings", return_value=active), patch.object(reader.time, "time", return_value=34000):
-            _, entries = sync.rewrite(content, "JP", reader.rankings(True))
-            active["vmess-JP"]["timestamp"] = 0
-            self.assertEqual(sync.rewrite(content, "JP", reader.rankings(True))[0], content)
-            with patch.object(reader, "home_rankings", side_effect=TimeoutError):
-                self.assertEqual(sync.rewrite(content, "JP", reader.rankings(True))[0], content)
-        self.assertEqual(entries["vmess"]["unicom"], ("1.1.1.1", "JP"))
-        self.assertEqual(entries["vmess"]["telecom"], ("1.0.0.1", "JP"))
+    def test_retired_unicom_and_telecom_hk_fallback(self):
+        self.countries["vless"]["HK"]["telecom"] = ["8.8.8.8"]
+        self.countries["vmess"]["HK"]["telecom"] = ["8.8.4.4"]
+        self.countries["vless"]["JP"]["telecom"] = []
+        self.countries["vmess"]["JP"]["telecom"] = []
+        self.countries["vmess"]["JP"].update(unicom=["9.9.9.9"], home_managed=True)
+        content, entries = sync.rewrite(self.content, "JP", self.countries)
+        self.assertEqual(entries["vless"], {"telecom": ("8.8.8.8", "HK")})
+        self.assertEqual(entries["vmess"], {"telecom": ("8.8.4.4", "HK")})
+        self.assertNotIn("-联通", content)
+        lines = content.splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(all(sync.decode(lines[i], "JP")[0].endswith("-电信") for i in (1, 3)))
+        self.assertTrue(all("联通" not in sync.decode(lines[i], "JP")[0] for i in (1, 3)))
 
     def test_concurrent_edit(self):
         original = dict(name="日本优选", source="local", content=self.content)
@@ -127,20 +134,15 @@ class PreferredTest(unittest.TestCase):
         with patch.object(reader, "read_local", side_effect=OSError), \
                 patch.object(reader, "home_rankings", side_effect=TimeoutError):
             unavailable = reader.rankings(True)
-        result, plan = sync.rewrite(current, "JP", unavailable, {"8.8.4.4"})
-        self.assertEqual(plan["vless"]["unicom"], ("8.8.8.8", "keep"))
+        result, plan = sync.rewrite(current, "JP", unavailable)
+        self.assertEqual(plan["vless"], {"telecom": ("1.1.1.1", "keep")})
         self.assertEqual(plan["vmess"], {"telecom": ("1.0.0.1", "keep")})
         self.assertEqual(sync.rewrite(result, "JP", unavailable)[0], result)
-        restored, next_plan = sync.rewrite(result, "JP", self.countries)
+        with self.assertRaises(sync.PolicyHold):
+            sync.rewrite(current, "JP", unavailable, {"1.0.0.1"})
+        restored, next_plan = sync.rewrite(current, "JP", self.countries)
         self.assertEqual(restored, current)
-        self.assertEqual(next_plan["vmess"]["unicom"][0], "8.8.4.4")
-
-    def test_blocked_home_ranking_does_not_override_allowed_incumbent(self):
-        current, _ = sync.rewrite(self.content, "JP", self.countries)
-        self.countries["vmess"]["JP"].update(unicom=["9.9.9.9"], home_managed=True)
-        result, plan = sync.rewrite(current, "JP", self.countries, {"9.9.9.9"})
-        self.assertEqual(plan["vmess"]["unicom"], ("8.8.4.4", "keep"))
-        self.assertEqual(result, current)
+        self.assertEqual(next_plan["vmess"]["telecom"], ("1.0.0.1", "JP"))
 
     def two_regions(self):
         initial = json.dumps(dict(status="success", data=dict(name="日本优选", source="local", content=self.content)))

@@ -11,8 +11,8 @@
 
 1. 按现有发布流程应用增加 `measurement_engine` 和 `real_latency_ms` 的两列并升级新代码；不改原始 Ping 历史。云端安装并核验可执行文件，建议使用本轮检查过的 sing-box 1.14.9。
 2. 云端 worker 和广州专用参考 agent 配置 `PROBE_KERNEL=sing-box`、`SING_BOX_BIN`。启动后先核对新记录、成功率和有效候选数，保持电信/联通探针开关关闭直至候选已填充。一般节点扫描的 XHTTP 仍明确走现有 Xray 适配（sing-box 1.14.9 无 XHTTP），需保留 Xray；CF 直连检测和现有 DNS 设置不改。
-3. 核对两个 ISP 注册 ID、接口和 1800 秒间隔后，在 control 和 worker 设置 `PROBE_CLOUD_SPEED_ONLY=1`。确认各自经过至少两轮 30 分钟上报，仅对可用高速 IP 执行 Ping，不再领取 URLTest 或 AB/BA 下载任务。现有 DNS 依赖的轻量站点 HTTPS 健康检查不属于 IP 测速，保留以避免 DNS 证据失效。这个开关不改变家里云 Bowel 独立选路任务。
-4. 若候选池为空或速度样本过期，不让探针自动扫整个池。先关 `PROBE_CLOUD_SPEED_ONLY`，恢复两个探针之前的频率。若确实要恢复 Mihomo 内核，必须回退到仍包含 Mihomo 的上一版 worker 和相关测速探针，并还原其配置；新版不接受 `PROBE_KERNEL=mihomo`。保留测速记录和新增列。
+3. 核对两个 ISP 注册 ID、接口和 1800 秒间隔后，在 control 和 worker 设置 `PROBE_CLOUD_SPEED_ONLY=1`。确认各自经过至少两轮 30 分钟上报，仅对可用高速 IP 执行 Ping，不再领取 URLTest 或 AB/BA 下载任务。现有 DNS 依赖的轻量站点 HTTPS 健康检查不属于 IP 测速，保留以避免 DNS 证据失效。这个开关不改变家里云 Bowel 独立选路任务。停用家里云联通探针后，`PROBE_CLOUD_SPEED_ONLY=1` 只作用于主探针 ID；本机电信探针保持完整的延迟与 URLTest/下载任务，不受 1800 秒云速专用池限制。
+4. 若候选池为空或速度样本过期，不让探针自动扫整个池。先关 `PROBE_CLOUD_SPEED_ONLY`，恢复探针之前的频率。若确实要恢复 Mihomo 内核，必须回退到仍包含 Mihomo 的上一版 worker 和相关测速探针，并还原其配置；新版不接受 `PROBE_KERNEL=mihomo`。保留测速记录和新增列。
 
 ## 内核边界
 

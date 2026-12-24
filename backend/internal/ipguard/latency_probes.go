@@ -48,11 +48,13 @@ func pingTierProbeIDs() (string, string) {
 		strings.ToLower(strings.TrimSpace(env("PING_TIER_SECONDARY_PROBE_ID", "")))
 }
 
-// Scope the opt-in only to the two explicitly bound, different ISP probe IDs.
+// Only the home Unicom probe may be restricted to cloud-speed ping batches.
+// The local telecom probe stays a full latency/quality probe because it is the
+// sole carrier-quality source after the home probe is retired.
 func cloudSpeedProbe(id string) bool {
 	unicom, telecom := pingTierProbeIDs()
 	return env("PROBE_CLOUD_SPEED_ONLY", "") == "1" && unicom != "" && telecom != "" &&
-		unicom != telecom && (id == unicom || id == telecom)
+		unicom != telecom && id == unicom
 }
 
 type latencyProbe struct {

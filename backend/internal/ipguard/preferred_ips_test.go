@@ -94,6 +94,31 @@ func TestPreferredRanking(t *testing.T) {
 	}
 }
 
+func TestPreferredConfigAllowsSingleTelecomProbe(t *testing.T) {
+	const telecom = "01234567-89ab-4cde-8123-456789abcdef"
+	const other = "11234567-89ab-4cde-8123-456789abcdef"
+	t.Setenv("URLTEST_NODES", `{"HK":"vless://example"}`)
+	t.Setenv("PING_TIER_PRIMARY_PROBE_ID", "")
+	t.Setenv("PING_TIER_SECONDARY_PROBE_ID", telecom)
+	cfg, ok := loadPreferredConfig(httptest.NewRecorder(), httptest.NewRequest("GET", "/available-ips/preferred", nil))
+	if !ok || cfg.unicom != "" || cfg.telecom != telecom {
+		t.Fatalf("single telecom probe should be accepted: %+v %v", cfg, ok)
+	}
+	t.Setenv("PING_TIER_PRIMARY_PROBE_ID", other)
+	if cfg, ok = loadPreferredConfig(httptest.NewRecorder(), httptest.NewRequest("GET", "/available-ips/preferred", nil)); !ok || cfg.unicom != other || cfg.telecom != telecom {
+		t.Fatalf("dual probe config should remain accepted: %+v %v", cfg, ok)
+	}
+	t.Setenv("PING_TIER_SECONDARY_PROBE_ID", "")
+	if _, ok = loadPreferredConfig(httptest.NewRecorder(), httptest.NewRequest("GET", "/available-ips/preferred", nil)); ok {
+		t.Fatal("missing telecom probe must stay disabled")
+	}
+	t.Setenv("PING_TIER_SECONDARY_PROBE_ID", telecom)
+	t.Setenv("PING_TIER_PRIMARY_PROBE_ID", telecom)
+	if _, ok = loadPreferredConfig(httptest.NewRecorder(), httptest.NewRequest("GET", "/available-ips/preferred", nil)); ok {
+		t.Fatal("duplicate probe IDs must stay rejected")
+	}
+}
+
 func vmessFixture(host string) string {
 	return "vmess://" + base64.StdEncoding.EncodeToString([]byte(`{"ps":"test","add":"example.org","id":"01234567-89ab-4cde-8123-456789abcdef","net":"ws","tls":"tls","host":"`+host+`","path":"/ws","port":"443"}`))
 }

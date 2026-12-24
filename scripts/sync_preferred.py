@@ -15,6 +15,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 REGIONS = {"HK": "香港", "GB": "英国", "SG": "新加坡", "JP": "日本", "US": "美国"}
 LINES = {"telecom": "电信", "unicom": "联通"}
+# The home Unicom probe has been retired; keep parsing both legacy carrier
+# suffixes so existing subscriptions can be rewritten, but only emit the
+# locally maintained Telecom entries.
+MAINTAINED_LINES = ("telecom",)
 PROTOCOLS = ("vless", "vmess")
 PREFERRED_API = "http://127.0.0.1:3000/api/available-ips/preferred"
 
@@ -137,6 +141,8 @@ def rewrite(content, code, rankings, blocked=frozenset(), confirmations=None, no
         for index in indices:
             replacements[index] = []
         for key, label in LINES.items():
+            if key not in MAINTAINED_LINES:
+                continue
             ranked = [ip for ip in choices(countries, code, key) if ip not in blocked]
             fallback = [ip for ip in choices(countries, "HK", key) if ip not in blocked]
             incumbent = previous.get(label)
@@ -241,7 +247,7 @@ def sync(rankings, apply, snapshot=None, confirmation_path=None):
         for _, _, _, _, previous in templates(item["content"].splitlines(), code):
             candidates.update(previous.values())
         for protocol in PROTOCOLS:
-            for line in LINES:
+            for line in MAINTAINED_LINES:
                 candidates.update(choices(rankings[protocol], code, line))
                 candidates.update(choices(rankings[protocol], "HK", line))
     blocked = blocked_addresses(candidates)

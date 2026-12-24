@@ -194,30 +194,32 @@ func strictPreferredDownload(ctx context.Context, transport http.RoundTripper, t
 // An explicitly authorized external collector can measure the home's current
 // pair as a reference. Its throughput must not be presented as a home result.
 func (a *app) preferredDownloadProbe(w http.ResponseWriter, r *http.Request) (preferredConfig, string, bool) {
-	ref := os.Getenv("HOME_SELECTOR_REFERENCE_PROBE_ID")
-	if ref == "" {
-		cfg, id := a.urlTestProbe(w, r)
-		return cfg, id, false
-	}
-	cfg, enabled := loadPreferredConfig(w, r)
-	if cfg.protocol == "" {
-		return cfg, "", false
-	}
-	value := r.Header.Get("Authorization")
-	scheme, token, hasToken := strings.Cut(value, " ")
-	digest, err := hex.DecodeString(os.Getenv("HOME_SELECTOR_REFERENCE_TOKEN_HASH"))
-	authenticated := hasToken && strings.EqualFold(scheme, "Bearer") && len(token) >= 32 && len(token) <= 128 &&
-		err == nil && subtle.ConstantTimeCompare(probeTokenHash(token), digest) == 1
-	if !authenticated || !enabled || ref == cfg.unicom || ref == cfg.telecom ||
-		validate.Var(ref, "uuid") != nil || os.Getenv("HOME_SELECTOR_REFERENCE_INTERFACE") == "" {
-		if strings.HasSuffix(r.URL.Path, "/claim") {
-			respond(w, 200, PreferredDownloadTask{})
-		} else {
-			apiError(w, http.StatusForbidden, "Probe is not the reference collector", nil)
+	ref := strings.ToLower(strings.TrimSpace(os.Getenv("HOME_SELECTOR_REFERENCE_PROBE_ID")))
+	if ref != "" {
+		value := r.Header.Get("Authorization")
+		scheme, token, hasToken := strings.Cut(value, " ")
+		digest, err := hex.DecodeString(os.Getenv("HOME_SELECTOR_REFERENCE_TOKEN_HASH"))
+		authenticated := hasToken && strings.EqualFold(scheme, "Bearer") && len(token) >= 32 && len(token) <= 128 &&
+			err == nil && subtle.ConstantTimeCompare(probeTokenHash(token), digest) == 1
+		if authenticated {
+			cfg, enabled := loadPreferredConfig(w, r)
+			if cfg.protocol == "" {
+				return cfg, "", false
+			}
+			if !enabled || cfg.unicom == "" || ref == cfg.unicom || ref == cfg.telecom ||
+				validate.Var(ref, "uuid") != nil || os.Getenv("HOME_SELECTOR_REFERENCE_INTERFACE") == "" {
+				if strings.HasSuffix(r.URL.Path, "/claim") {
+					respond(w, 200, PreferredDownloadTask{})
+				} else {
+					apiError(w, http.StatusForbidden, "Probe is not the reference collector", nil)
+				}
+				return cfg, "", false
+			}
+			return cfg, ref, true
 		}
-		return cfg, "", false
 	}
-	return cfg, ref, true
+	cfg, id := a.urlTestProbe(w, r)
+	return cfg, id, false
 }
 
 func (a *app) claimPreferredDownload(w http.ResponseWriter, r *http.Request) {
@@ -250,7 +252,7 @@ func (a *app) claimPreferredDownloadWithPairs(w http.ResponseWriter, r *http.Req
 	if isReference {
 		latencyProbe, line = cfg.unicom, "unicom"
 	}
-	if id == cfg.unicom {
+	if cfg.unicom != "" && id == cfg.unicom {
 		// On the default topology the home selector owns the Unicom
 		// byte budget. Opt in here only when that lane is not running.
 		if os.Getenv("PREFERRED_DOWNLOAD_UNICOM_CENTRAL") != "1" {
