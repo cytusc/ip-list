@@ -241,7 +241,7 @@ func TestDNSPartialSetDistinguishesPureAdditionUnknownAndConfirmedSafetyEvidence
 			{[]string{one, old}, []string{one, two, old}, []string{old}, nil},
 			{[]string{old}, []string{one, two, old}, []string{old}, dnsBadAddresses{{!website, old}: true}},
 			{[]string{old}, []string{one, two}, nil, dnsBadAddresses{{website, old}: true}},
-			{[]string{old, "1.1.1.4"}, []string{old, "1.1.1.4"}, nil, dnsBadAddresses{{website, old}: true}},
+			{[]string{old, "1.1.1.4"}, []string{one, two, "1.1.1.4"}, []string{"1.1.1.4"}, dnsBadAddresses{{website, old}: true}},
 		} {
 			remote := []dnsRemoteRecord{{Name: name, Type: "A", Line: "default_view", TTL: c.TTL, Status: "ACTIVE", Values: tc.current}}
 			p := dnsBuildPlan(c, items, remote, nil, false, tc.proof)

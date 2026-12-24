@@ -3,7 +3,6 @@ package ipguard
 import (
 	"context"
 	"errors"
-	"slices"
 	"sync"
 	"testing"
 )
@@ -70,10 +69,15 @@ func TestWebsiteHTTPSPlanIsolation(t *testing.T) {
 	for _, outage := range []bool{false, true} {
 		plan := dnsBuildPlan(c, items, remote, map[string]bool{"url.reiiv.com/A": true}, outage)
 		// Only one of the removed addresses has a confirmed TLS failure; an
-		// underfull replacement must not evict the other, unknown address.
+		// underfull replacement removes only that address and retains the other,
+		// unknown address in the remaining capacity.
 		want := remote[0].Values
 		action := "hold"
-		if len(plan) != 1 || plan[0].Action != action || !slices.Equal(plan[0].Desired, want) {
+		if !outage {
+			want = []string{"1.0.0.1", "1.1.1.1", "9.9.9.9"}
+			action = "update"
+		}
+		if len(plan) != 1 || plan[0].Action != action || !sameSet(plan[0].Desired, want) {
 			t.Fatalf("outage=%v plan=%+v", outage, plan)
 		}
 	}

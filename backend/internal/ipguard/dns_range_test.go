@@ -65,28 +65,37 @@ func TestDNSRangeProtectionHolds(t *testing.T) {
 	const h, u, b = "8.8.8.8", "9.9.9.9", "1.1.1.1"
 	c := dnsTestConfig()
 	for _, tc := range []struct {
-		name  string
-		cur   []string
-		limit int
-		ttl   int32
-		proof dnsBadAddresses
-		why   string
+		name     string
+		cur      []string
+		limit    int
+		ttl      int32
+		proof    dnsBadAddresses
+		action   string
+		desired  []string
+		retained []string
+		why      string
 	}{
-		{"no new safe changes", []string{u, h}, 5, 300, nil, "没有可安全变更"},
-		{"capacity", []string{u, b}, 2, 300, nil, "超过上限"},
-		{"old metadata", []string{u}, 5, 60, nil, "TTL"},
-		{"duplicate", []string{u, u}, 5, 300, nil, "唯一的公网"},
-		{"non-IP", []string{"bogus"}, 5, 300, nil, "唯一的公网"},
-		{"private", []string{"10.0.0.1"}, 5, 300, nil, "唯一的公网"},
-		{"new plus mixed evidence", []string{u, b}, 5, 300, dnsBadAddresses{{false, b}: true}, "不混合增删"},
-		{"existing plus mixed evidence", []string{u, b, h}, 5, 300, dnsBadAddresses{{false, b}: true}, "不混合增删"},
+		{"no new safe changes", []string{u, h}, 5, 300, nil, "hold", []string{u, h}, nil, "没有可安全变更"},
+		{"capacity trims unknown old", []string{u, b}, 2, 300, nil, "update", []string{b, h}, []string{b}, ""},
+		{"old metadata", []string{u}, 5, 60, nil, "hold", []string{u}, nil, "TTL"},
+		{"duplicate", []string{u, u}, 5, 300, nil, "hold", []string{u, u}, nil, "唯一的公网"},
+		{"non-IP", []string{"bogus"}, 5, 300, nil, "hold", []string{"bogus"}, nil, "唯一的公网"},
+		{"private", []string{"10.0.0.1"}, 5, 300, nil, "hold", []string{"10.0.0.1"}, nil, "唯一的公网"},
+		{"new plus mixed evidence", []string{u, b}, 5, 300, dnsBadAddresses{{false, b}: true}, "update", []string{h, u}, []string{u}, "明确依据"},
+		{"existing plus mixed evidence", []string{u, b, h}, 5, 300, dnsBadAddresses{{false, b}: true}, "update", []string{h, u}, []string{u}, "明确依据"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c.MaxIPs = tc.limit
 			item := dnsCandidate{IP: h, Country: "JP", Line: "default_view", State: "healthy"}
 			old := dnsRemoteRecord{Name: "jp." + c.Domain, Type: "A", Line: item.Line, TTL: tc.ttl, Status: "ACTIVE", Values: tc.cur}
 			r := dnsBuildHuaweiPlan(c, []dnsCandidate{item}, []dnsRemoteRecord{old}, false, tc.proof)[0]
-			if r.Action != "hold" || !sameSet(r.Desired, tc.cur) || !strings.Contains(r.Reason, tc.why) || len(r.RetainedIPs) != 0 {
+			if r.Action != tc.action || !sameSet(r.Desired, tc.desired) || !sameSet(r.RetainedIPs, tc.retained) {
+				t.Fatal(r)
+			}
+			if tc.action == "hold" && (len(r.RetainedIPs) != 0 || !strings.Contains(r.Reason, tc.why)) {
+				t.Fatal(r)
+			}
+			if tc.why == "明确依据" && !strings.Contains(r.Reason, tc.why) {
 				t.Fatal(r)
 			}
 		})

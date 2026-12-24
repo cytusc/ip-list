@@ -176,40 +176,43 @@ func dnsProtectPublishedIPs(r *dnsPlanRecord, c dnsConfig, existing []dnsRemoteR
 			keep = append(keep, old)
 		}
 	}
-	if len(keep) > 0 {
+	if len(keep) == 0 {
 		if removedBad {
-			hold("旧 IP 同时包含已确认失效和未确认失效的地址，本轮不混合增删")
-			return
+			r.Reason = strings.TrimPrefix(r.Reason+"；拟移出的地址均有黑名单、证书失败或持续 HTTPS 失败的明确依据", "；")
 		}
-		if existing[0].TTL != c.TTL || existing[0].unsafeCarry {
-			hold("增补时不能保持现有记录的 TTL 或代理设置")
-			return
-		}
-		// Do not use an update to normalize duplicate, private or malformed
-		// cloud records that were never admitted by this worker.
-		for i, value := range r.Current { // sorted by dnsBuildLinePlan
-			ip, err := netip.ParseAddr(value)
-			if err != nil || !ip.Is4() || !publicMetadataPrefix(netip.PrefixFrom(ip, 32)) || (i > 0 && value == r.Current[i-1]) {
-				hold("已有地址不是唯一的公网 IPv4，需人工核对")
-				return
-			}
-		}
-		n := len(r.Desired)
-		if n+len(keep) > limit {
-			hold(fmt.Sprintf("同时保留 %d 个未确认失效的旧 IP、纳入 %d 个合格 IP 会超过上限 %d", len(keep), n, limit))
-			return
-		}
-		merged := append(slices.Clone(r.Desired), keep...)
-		sort.Strings(merged)
-		if slices.Equal(merged, r.Current) {
-			hold(fmt.Sprintf("%d 个 IP 已合格，另 %d 个旧 IP 未确认失效，没有可安全变更的地址", n, len(keep)))
-			return
-		}
-		r.Desired, r.RetainedIPs = merged, keep
-		r.Reason = strings.TrimPrefix(r.Reason+fmt.Sprintf("；本轮 %d 个合格 IP；另保留 %d 个未确认失效的旧 IP（不计入合格数）", n, len(keep)), "；")
+		return
 	}
+	if existing[0].TTL != c.TTL || existing[0].unsafeCarry {
+		hold("增补时不能保持现有记录的 TTL 或代理设置")
+		return
+	}
+	// Do not use an update to normalize duplicate, private or malformed
+	// cloud records that were never admitted by this worker.
+	for i, value := range r.Current { // sorted by dnsBuildLinePlan
+		ip, err := netip.ParseAddr(value)
+		if err != nil || !ip.Is4() || !publicMetadataPrefix(netip.PrefixFrom(ip, 32)) || (i > 0 && value == r.Current[i-1]) {
+			hold("已有地址不是唯一的公网 IPv4，需人工核对")
+			return
+		}
+	}
+	// Healthy candidates take priority and fill the record first; old addresses
+	// without current evidence only occupy the remaining capacity. This keeps
+	// an explicitly failed address from pinning the whole record, while still
+	// retaining as many unconfirmed published addresses as the limit allows.
+	n := len(r.Desired)
+	if room := limit - n; len(keep) > room {
+		keep = keep[:room]
+	}
+	merged := append(slices.Clone(r.Desired), keep...)
+	sort.Strings(merged)
+	if slices.Equal(merged, r.Current) {
+		hold(fmt.Sprintf("%d 个 IP 已合格，另 %d 个旧 IP 未确认失效，没有可安全变更的地址", n, len(keep)))
+		return
+	}
+	r.Desired, r.RetainedIPs = merged, keep
+	r.Reason = strings.TrimPrefix(r.Reason+fmt.Sprintf("；本轮 %d 个合格 IP；另保留 %d 个未确认失效的旧 IP（不计入合格数）", n, len(keep)), "；")
 	if removedBad {
-		r.Reason = strings.TrimPrefix(r.Reason+"；拟移出的地址均有黑名单或本用途证书失败的明确依据", "；")
+		r.Reason = strings.TrimPrefix(r.Reason+"；拟移出的地址均有黑名单、证书失败或持续 HTTPS 失败的明确依据", "；")
 	}
 }
 
