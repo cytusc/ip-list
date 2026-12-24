@@ -23,6 +23,8 @@ func TestWebsiteProbeAdmission(t *testing.T) {
 		{"no probes", nil, "unknown"},
 		{"stale", []websiteProbe{{Region: "guangzhou", Online: true, Samples: passed[:1]}, {Region: "shanghai", Online: true, Samples: passed}}, "unknown"},
 		{"offline", []websiteProbe{{Online: true, Samples: passed}, {Samples: passed}}, "unknown"},
+		{"offline probe does not block", []websiteProbe{{Region: "guangzhou", Online: true, Samples: passed}, {Region: "shanghai", Online: true, Samples: passed}, {Samples: passed}}, "healthy"},
+		{"online probe without samples ignored", []websiteProbe{{Region: "guangzhou", Online: true, Samples: passed}, {Region: "shanghai", Online: true, Samples: passed}, {Region: "hongkong", Online: true}}, "healthy"},
 		{"certificate", []websiteProbe{{Online: true, Samples: passed}, {Online: true, Samples: []websiteSample{{dnsSample: dnsSample{At: now}, ErrorKind: "certificate"}}}}, "failed"},
 		{"transient", []websiteProbe{{Online: true, Samples: passed}, {Online: true, ControlOK: true, Samples: []websiteSample{{dnsSample: dnsSample{At: now}, ErrorKind: "timeout"}}}}, "unknown"},
 	} {
@@ -45,6 +47,27 @@ func TestWebsiteProbeAdmission(t *testing.T) {
 		}
 		if state := verdict.state(); state != want {
 			t.Fatalf("control=%v got %s want %s", control, state, want)
+		}
+		if control && !websiteExplicitFailure(verdict) {
+			t.Fatalf("controlled sustained HTTPS failure must be explicit removal evidence: %v", verdict)
+		}
+		if !control && websiteExplicitFailure(verdict) {
+			t.Fatalf("uncorroborated failure must not be explicit removal evidence: %v", verdict)
+		}
+	}
+	for _, test := range []struct {
+		verdict websiteVerdict
+		want    bool
+	}{
+		{websiteHealthy, false},
+		{websiteInsufficient, false},
+		{websiteCertificateOnly, true},
+		{websiteSustainedOnly, true},
+		{websiteBoth, true},
+		{websiteBlacklisted, true},
+	} {
+		if got := websiteExplicitFailure(test.verdict); got != test.want {
+			t.Fatalf("explicitFailure(%v) = %v, want %v", test.verdict, got, test.want)
 		}
 	}
 }

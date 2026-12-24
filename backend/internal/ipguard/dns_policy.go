@@ -159,7 +159,7 @@ type nodeHealthAttempt struct {
 }
 
 type dnsCandidate struct {
-	explicitFailure bool                // current blacklist or verified TLS failure; never inferred from a missing candidate
+	explicitFailure bool                // current blacklist, verified TLS failure or controlled sustained HTTPS failure; never inferred from a missing candidate
 	Line            string              `json:"line,omitempty"`
 	HealthAttempts  []nodeHealthAttempt `json:"health_attempts,omitempty"`
 	HealthControl   bool                `json:"-"`

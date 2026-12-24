@@ -22,6 +22,7 @@ type websiteProbe struct {
 // as the verdict; a later read cannot reliably reconstruct their intersection.
 func dnsWebsiteProbeVerdict(probes []websiteProbe, now time.Time, c dnsConfig) (websiteVerdict, float64) {
 	healthy := 0
+	evaluated := 0
 	regions := map[string]bool{}
 	worstDelay := 0.0
 	var cert, sustained bool
@@ -34,6 +35,10 @@ func dnsWebsiteProbeVerdict(probes []websiteProbe, now time.Time, c dnsConfig) (
 		if now.Sub(latest.At) > freshness {
 			continue
 		}
+		// Only probes that actually supplied fresh samples take part in the
+		// admission decision. An offline or silent probe is missing evidence,
+		// not a failure of every candidate; at least two regions still must pass.
+		evaluated++
 		cert = cert || latest.ErrorKind == "certificate"
 		if cert && sustained {
 			return websiteBoth, 0
@@ -70,7 +75,7 @@ func dnsWebsiteProbeVerdict(probes []websiteProbe, now time.Time, c dnsConfig) (
 	if sustained {
 		return websiteSustainedOnly, 0
 	}
-	if len(regions) >= 2 && healthy == len(probes) {
+	if len(regions) >= 2 && evaluated > 0 && healthy == evaluated {
 		return websiteHealthy, worstDelay
 	}
 	return websiteInsufficient, 0
@@ -160,14 +165,14 @@ func (a *app) checkDNSWebsite(ctx context.Context, c dnsConfig, candidates []dns
 			checks = append(checks, probe)
 		}
 		verdict, delay := dnsWebsiteProbeVerdict(checks, time.Now(), c)
-		item.explicitFailure = verdict == websiteCertificateOnly || verdict == websiteBoth
+		item.explicitFailure = websiteExplicitFailure(verdict)
 		summary.add(item.Country, verdict)
 		state := verdict.state()
 		item.HTTPSURL, item.HTTPSState = c.WebsiteURL, state
 		switch state {
 		case "healthy":
 			item.Delay = delay
-			item.HTTPSReason = "所有启用探针的近期真实 HTTPS 验证通过，覆盖至少两个地区"
+			item.HTTPSReason = "所有在线探针的近期真实 HTTPS 验证通过，覆盖至少两个地区"
 		case "failed":
 			item.State = "failed"
 			item.HTTPSReason = "HTTPS 证书错误或有健康对照的探针持续失败"

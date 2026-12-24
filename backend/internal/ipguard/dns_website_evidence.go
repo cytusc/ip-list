@@ -22,6 +22,13 @@ func (v websiteVerdict) state() string {
 	}
 }
 
+// A certificate failure or a controlled sustained HTTPS failure is explicit
+// evidence that a published address is unusable; missing or transient samples
+// are never treated as explicit failure evidence.
+func websiteExplicitFailure(v websiteVerdict) bool {
+	return v == websiteCertificateOnly || v == websiteBoth || v == websiteSustainedOnly || v == websiteBlacklisted
+}
+
 // One candidate, one counter. Sustained is the existing >=5m failure
 // corroborated by the probe's control. Both can be observed on one or more
 // probes. Blacklist is a separate policy exclusion, not a failed HTTPS probe.
