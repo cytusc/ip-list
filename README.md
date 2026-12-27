@@ -71,6 +71,8 @@ URLTest 结果提交遇到超时、EOF 或 HTTP 5xx 时，在三分钟租约剩�
 - macOS：安装到 `~/Library/Application Support/ip-list-probe`，通过 LaunchAgent 在登录后自动运行，日志位于该目录 `probe.log`。
 - Linux：使用 sudo 安装到 `/opt/ip-list-probe`，注册 systemd 服务 `ip-list-probe`。需要 curl、系统 ping 和 systemd；日志 `journalctl -u ip-list-probe -f`。
 - Windows：PowerShell 下载到 `%LOCALAPPDATA%\ip-list-probe`，使用当前用户的计划任务在登录后运行。
+  若当前用户无权注册计划任务，可在确认没有其他启动项后，把 `scripts/latency-probe/watch-user.ps1` 放到探针安装目录，使用当前用户的启动文件夹快捷方式运行 `powershell.exe -NoProfile -File "<安装目录>\watch-user.ps1"`。该脚本在登录后守护单个实例，退出 60 秒后重启，日志在 `supervisor.log` 和 `probe-live.log`。切回计划任务前，删除此快捷方式，按日志中的 PID 先停止守护进程再停止探针。
+  优选 URLTest 还需要 sing-box。可设置 `SING_BOX_BIN` 指向程序，或将其放入 `PATH`。使用上述守护脚本时，也可将可信的 `sing-box.exe` 放在探针安装目录。`-check` 只验证连接、鉴权和测量环境，恢复后还应检查服务端收到的实际配对数与 HTTP 204 建档结果。
 
 每台电脑安装一个探针，重复安装会更新该电脑的配置。配置文件只允许当前用户读取（Linux 为 root），密钥不放在后台进程参数或下载链接中。安装前会校验站点连接、密钥、系统 ping 和物理出口网卡，失败时保留原安装。手动运行支持 `-server`、`-token`、`-tls-pin` 或 `-config config.json`；`-check` 检查连接、鉴权和物理出口后退出。
 
@@ -106,7 +108,9 @@ URLTest 结果提交遇到超时、EOF 或 HTTP 5xx 时，在三分钟租约剩�
 
 用 `psql -f scripts/urltest-leases.sql` 按协议、地区和探针统计池内租约。`active` 为有效租约，`expired_reusable` 为普通结果仍在复用期，`expired_unreported` 和 `expired_stale` 分别表示过期未回报和旧结果已过刷新期。实际可领取量还受节点配置、黑名单和档案约束。
 
-优选接口的 `quality[IP][telecom|unicom]` 用 `online` 表示服务器确认的共用入口连通性，`server_checked_at` 为通过检查的时间。服务器每 5 分钟复查，要求 15 分钟内通过当前样本集检查并满足恢复条件。离线或检查过期时退出排名，恢复后复用原档案。该状态不保证各运营商实时可达。
+优选接口的 `quality[IP][telecom|unicom]` 用 `online` 表示服务器确认的共用入口连通性，`server_checked_at` 为通过检查的时间。只有 15 分钟内通过当前完整样本集检查并满足恢复条件的入口才可入选。离线或检查过期时退出排名，恢复后复用原档案。该状态不保证各运营商实时可达。
+
+服务器每 3 分钟安排一轮节点复查，网站 HTTPS 检查保持独立的 5 分钟周期。轻量预检每轮最多 120 个 IP、12 个并发、25 秒，按订阅在用、当前配置已通过 HTTP 204、下载达标和其余入口分组，目标间隔依次为 3、6、45 和 120 分钟。实际间隔受预算和排队影响。`node_screen` 记录单样本预检数量，只影响调度。`node_recheck` 记录完整复查，优先在用入口和已通过检查、需要连续恢复的候选，同时保留 DNS 地区优先和全池轮转。预检结果只存在于 worker 内存中，不能更新健康时间或发布资格。
 
 档案的 `measured_at` 保留实际采样时间。为兼容已有客户端，当前模板的档案继续返回 `fresh=true`，不再因时间失效。排名仍要求 `http_204_verified`，由 `route_quality.http_204_at` 与采样时间核对。默认排序分数越低越好，计算方式为 URLTest P95 + 绝对差 P95 + Ping P95 / 4 + 每轮失败 100 ms。
 

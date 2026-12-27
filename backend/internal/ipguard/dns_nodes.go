@@ -28,15 +28,36 @@ type nodeCheckHistory struct {
 
 func orderNodeChecks(candidates []dnsCandidate, history map[string]nodeCheckHistory, published map[string]bool, regions map[string]string, now time.Time) {
 	priorityBefore := now.Add(-5 * time.Minute)
-	sort.SliceStable(candidates, func(i, j int) bool {
-		a, b := candidates[i].IP, candidates[j].IP
-		first := published[a] && history[a].at.Before(priorityBefore)
-		second := published[b] && history[b].at.Before(priorityBefore)
-		if first != second {
-			return first
+	// Materialize sort keys once. Sorting large candidates directly repeatedly
+	// copies evidence and looks up history on every comparison.
+	type key struct {
+		at       time.Time
+		index    int
+		priority bool
+	}
+	keys := make([]key, len(candidates))
+	for i := range candidates {
+		ip := candidates[i].IP
+		at := history[ip].at
+		keys[i] = key{at, i, published[ip] && at.Before(priorityBefore)}
+	}
+	slices.SortFunc(keys, func(a, b key) int {
+		if a.priority != b.priority {
+			if a.priority {
+				return -1
+			}
+			return 1
 		}
-		return history[a].at.Before(history[b].at)
+		if d := a.at.Compare(b.at); d != 0 {
+			return d
+		}
+		return a.index - b.index
 	})
+	order := make([]int, len(keys))
+	for i := range keys {
+		order[i] = keys[i].index
+	}
+	applyNodeOrder(candidates, order)
 	if len(regions) == 0 {
 		return
 	}
@@ -136,18 +157,35 @@ func (a *app) dnsCheckNodes(ctx context.Context, candidates []dnsCandidate) erro
 
 const nodeGroupSize = nodeCheckWorkers / nodeIPChecks
 
+// Consume a destination-to-source permutation, moving each candidate once.
+func applyNodeOrder(items []dnsCandidate, order []int) {
+	for i := range order {
+		if order[i] == i {
+			continue
+		}
+		first := items[i]
+		j := i
+		for order[j] != i {
+			next := order[j]
+			items[j], order[j] = items[next], j
+			j = next
+		}
+		items[j], order[j] = first, j
+	}
+}
+
 // Keep the first regional/published group intact, then rotate one slot per group.
 func rotateNodeChecks(items []dnsCandidate, cursor string) {
 	if len(items) <= nodeGroupSize {
 		return
 	}
-	priority := slices.Clone(items)
+	priority := make([]int, len(items))
 	order := make([]int, len(items))
 	for i := range order {
 		order[i] = i
 	}
-	sort.Slice(order, func(i, j int) bool { return priority[order[i]].IP < priority[order[j]].IP })
-	rotation := sort.Search(len(order), func(i int) bool { return priority[order[i]].IP > cursor })
+	slices.SortFunc(order, func(i, j int) int { return strings.Compare(items[i].IP, items[j].IP) })
+	rotation := sort.Search(len(order), func(i int) bool { return items[order[i]].IP > cursor })
 	used := make([]bool, len(items))
 	next := 0
 	for i := range items {
@@ -162,8 +200,9 @@ func rotateNodeChecks(items []dnsCandidate, cursor string) {
 			index = order[rotation%len(order)]
 		}
 		used[index] = true
-		items[i] = priority[index]
+		priority[i] = index
 	}
+	applyNodeOrder(items, priority)
 }
 
 type dnsNodeCheck func(context.Context, map[string]any, netip.Addr) (*certificateCheck, error)
@@ -180,7 +219,7 @@ func checkDNSNode(ctx context.Context, template map[string]any, ip netip.Addr) (
 	return certificate, err
 }
 
-func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate, budget time.Duration, source string, regions map[string]string, check dnsNodeCheck) (roundErr error) {
+func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate, budget time.Duration, source string, plan *nodeReviewPlan, check dnsNodeCheck) (roundErr error) {
 	roundStart := time.Now()
 	needed, completed, unfinished, attempted := 0, 0, 0, 0
 	skipped := false
@@ -281,7 +320,20 @@ func (a *app) dnsCheckNodesWithin(ctx context.Context, candidates []dnsCandidate
 	if err != nil {
 		return err
 	}
+	var regions map[string]string
+	if plan != nil && source == "background" {
+		regions = plan.regions
+		plan.screen(ctx, templates, candidates, started, check)
+		started = time.Now().UTC()
+	}
 	orderNodeChecks(candidates, checked, published, regions, started)
+	if plan != nil && source == "background" {
+		candidates = plan.prioritize(candidates, checked, published, started)
+		needed = len(candidates)
+		if needed == 0 {
+			return nil
+		}
+	}
 	if source == "background" {
 		rotateNodeChecks(candidates, a.recheckCursor)
 	}

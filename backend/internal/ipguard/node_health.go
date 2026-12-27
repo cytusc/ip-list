@@ -61,14 +61,20 @@ func (a *app) saveNodeHealth(ctx context.Context, samplesHash string, started ti
 // Recheck even when DNS sync is disabled. Unknown results expire without
 // turning a checker outage into permanent failures; old evidence is retried.
 func (a *app) maintainNodeHealth(ctx context.Context) {
-	timer := time.NewTicker(5 * time.Minute)
+	// Keep website checks on their own five-minute cadence.
+	go runHealthChecks(ctx, 5*time.Minute, "网站", a.recheckWebsiteHealth)
+	plan := &nodeReviewPlan{}
+	runHealthChecks(ctx, 3*time.Minute, "节点", func(ctx context.Context) error {
+		return a.recheckNodeHealth(ctx, plan)
+	})
+}
+
+func runHealthChecks(ctx context.Context, interval time.Duration, name string, check func(context.Context) error) {
+	timer := time.NewTicker(interval)
 	defer timer.Stop()
 	for ctx.Err() == nil {
-		if err := a.recheckNodeHealth(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("节点可用池复查失败: %v", err)
-		}
-		if err := a.recheckWebsiteHealth(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("网站可用池复查失败: %v", err)
+		if err := check(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("%s可用池复查失败: %v", name, err)
 		}
 		select {
 		case <-ctx.Done():
@@ -78,7 +84,7 @@ func (a *app) maintainNodeHealth(ctx context.Context) {
 	}
 }
 
-func (a *app) recheckNodeHealth(ctx context.Context) error {
+func (a *app) recheckNodeHealth(ctx context.Context, plan *nodeReviewPlan) error {
 	ctx, cancel := context.WithTimeout(ctx, 210*time.Second)
 	defer cancel()
 	rows, err := a.db.Query(ctx, `SELECT host(p.ip) FROM node_ip_evidence p
@@ -104,14 +110,18 @@ func (a *app) recheckNodeHealth(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	regions, err := a.nodeRecheckRegions(ctx, items)
+	plan.reset(items, a.publishedNodesPath)
+	if err := plan.loadProfiles(ctx, a); err != nil {
+		log.Printf("读取优选档案优先级失败，继续在用节点和常规复查: %v", err)
+	}
+	plan.regions, err = a.nodeRecheckRegions(ctx, items, plan)
 	if err != nil {
 		log.Printf("读取 T1 地区复查优先级失败，继续常规复查: %v", err)
 	}
-	return a.dnsCheckNodesWithin(ctx, items, nodeRecoveryBudget, "background", regions, checkDNSNode)
+	return a.dnsCheckNodesWithin(ctx, items, nodeRecoveryBudget, "background", plan, checkDNSNode)
 }
 
-func (a *app) nodeRecheckRegions(ctx context.Context, items []dnsCandidate) (map[string]string, error) {
+func (a *app) nodeRecheckRegions(ctx context.Context, items []dnsCandidate, plan *nodeReviewPlan) (map[string]string, error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
@@ -128,6 +138,7 @@ func (a *app) nodeRecheckRegions(ctx context.Context, items []dnsCandidate) (map
 	for _, item := range items {
 		if country := countries[item.IP]; country != "" {
 			item.Country = country
+			plan.entries[item.IP].country = country
 			located = append(located, item)
 		}
 	}
@@ -138,6 +149,7 @@ func (a *app) nodeRecheckRegions(ctx context.Context, items []dnsCandidate) (map
 	for _, item := range located {
 		if item.State == "healthy" {
 			ips = append(ips, item.IP)
+			plan.entries[item.IP].fast = true
 		}
 	}
 	if len(ips) == 0 {
