@@ -1544,9 +1544,14 @@ async fn agent_targets(State(state): State<AppState>, headers: HeaderMap, reques
         PROBE_TARGET_POOL
     };
     let sql = format!(
-        "SELECT COALESCE(json_agg(host(ip) ORDER BY ip),'[]'::json)::text FROM (SELECT DISTINCT ip FROM ({pool}) p WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)) t"
+        "SELECT COALESCE(json_agg(host(ip) ORDER BY ip),'[]'::json)::text FROM (
+           SELECT DISTINCT ip FROM ({pool}) p WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)
+           AND ($2 OR NOT EXISTS (
+             SELECT FROM route_quality q WHERE q.probe_id=$1::text::uuid AND q.ip=p.ip
+             AND q.http_204_at IS NOT DISTINCT FROM q.measured_at))) t"
     );
-    let text: String = match client.query_one(&sql, &[]).await {
+    let keep_all = mode != "icmp" || cloud_speed_probe(&id);
+    let text: String = match client.query_one(&sql, &[&id, &keep_all]).await {
         Ok(row) => row.get(0),
         Err(err) => return db_failure(err),
     };

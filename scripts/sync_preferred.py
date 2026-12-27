@@ -5,13 +5,14 @@ import ipaddress
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from collections.abc import Set
+from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
-
 
 REGIONS = {"HK": "香港", "GB": "英国", "SG": "新加坡", "JP": "日本", "US": "美国"}
 LINES = {"telecom": "电信", "unicom": "联通"}
@@ -24,12 +25,13 @@ PREFERRED_API = "http://127.0.0.1:3000/api/available-ips/preferred"
 
 
 class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
 
 
 def fetch(url, headers=None, patch=None):
-    request = Request(url, headers={"User-Agent": "Mozilla/5.0", **(headers or {})})
+    check(urlsplit(url).scheme in {"http", "https"}, "invalid request scheme")
+    request = Request(url, headers={"User-Agent": "Mozilla/5.0", **(headers or {})})  # noqa: S310 - restricted to HTTP(S) above
     if patch is not None:
         request.method = "PATCH"
         request.add_header("Content-Type", "application/json")
@@ -77,6 +79,7 @@ def templates(rows, code):
         indices = [index for index, row in enumerate(rows) if row.startswith(protocol + "://")]
         check(len(indices) in (1, 2), "unexpected template count")
         previous = {}
+        original = None
         for index in indices:
             name, server, template = decode(rows[index], code)
             if protocol == "vless":
@@ -88,10 +91,12 @@ def templates(rows, code):
             else:
                 check(len(indices) == 1, "unexpected carrier pair")
                 base = name
-            if index == indices[0]:
+            if original is None:
                 original = base, template
             check((base, template) == original, "carrier templates differ")
-        yield protocol, indices, base, template, previous
+        if original is None:
+            raise ValueError("missing template")
+        yield protocol, indices, *original, previous
 
 
 def choices(countries, code, key):
@@ -127,11 +132,11 @@ def confirm_candidate(pending, lane, identity, stamp, now):
             return True
         if received <= before:
             return False
-    pending[lane] = dict(identity=identity, observed=received)
+    pending[lane] = {"identity": identity, "observed": received}
     return False
 
 
-def rewrite(content, code, rankings, blocked=frozenset(), confirmations=None, now=None):
+def rewrite(content, code, rankings, blocked: Set[str] = frozenset(), confirmations=None, now=None):
     rows = content.splitlines()
     replacements = {}
     entries = {}
@@ -196,7 +201,7 @@ def blocked_addresses(ips):
 
 
 def attach_quality(data):
-    # measured_at is a probe observation, not the time the API was queried.
+    # Confirm changes on independent server checks. Older APIs only expose the probe time.
     countries = data["countries"]
     quality = data.get("quality") or {}
     if not isinstance(quality, dict):
@@ -211,7 +216,7 @@ def attach_quality(data):
             by_carrier = quality.get(ranked[0])
             profile = by_carrier.get(carrier, {}) if isinstance(by_carrier, dict) else {}
             if isinstance(profile, dict) and all(profile.get(key) is True for key in ("online", "fresh", "http_204_verified")):
-                group[carrier + "_measured_at"] = profile.get("measured_at")
+                group[carrier + "_measured_at"] = profile.get("server_checked_at", profile.get("measured_at"))
     return countries
 
 
@@ -255,7 +260,7 @@ def sync(rankings, apply, snapshot=None, confirmation_path=None):
     if confirmation_path:
         confirmations = json.loads(confirmation_path.read_text(encoding="utf-8")) if confirmation_path.exists() else {}
         check(isinstance(confirmations, dict), "invalid confirmation state")
-    observed_now = datetime.now(timezone.utc).timestamp()
+    observed_now = datetime.now(UTC).timestamp()
     decisions = {protocol: {} for protocol in PROTOCOLS}
     pending = {}
     unconfirmed = {}
@@ -294,11 +299,9 @@ def sync(rankings, apply, snapshot=None, confirmation_path=None):
                 unconfirmed[code] = "blacklist_changed"
                 print(code, "not written; blacklist changed before write", flush=True)
                 continue
-            try:
+            # The request may have landed even when its response was lost.
+            with suppress(OSError, ValueError):
                 sub(name, {"name": name, "content": content})
-            except (OSError, ValueError):
-                # The request may have landed even when its response was lost.
-                pass
             check(sub(name)["content"] == content, "subscription verification failed")
         except (OSError, ValueError, KeyError, TypeError) as error:
             unconfirmed[code] = "write_unconfirmed"
@@ -312,8 +315,8 @@ def sync(rankings, apply, snapshot=None, confirmation_path=None):
         Path(output.name).replace(confirmation_path)
     if snapshot:
         with NamedTemporaryFile(mode="w", dir=snapshot.parent, delete=False) as output:
-            json.dump(dict(verified_at=datetime.now(timezone.utc).isoformat(), nodes=published,
-                           unconfirmed_regions=unconfirmed, decisions=decisions), output)
+            json.dump({"verified_at": datetime.now(UTC).isoformat(), "nodes": published,
+                       "unconfirmed_regions": unconfirmed, "decisions": decisions}, output)
         temp = Path(output.name)
         temp.chmod(0o644)
         temp.replace(snapshot)

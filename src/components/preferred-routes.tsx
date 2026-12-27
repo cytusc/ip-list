@@ -129,7 +129,7 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
       const codes = selected.get(ip + line) ?? [];
       const node = nodes.filter(n => n.ip === ip && n.line === line).map(n => countryName(n.code)).join("、");
       const status = !profile.http_204_verified ? "未验证 HTTP 204"
-        : !profile.fresh ? "档案过期" : profile.online ? "在线" : "未确认在线";
+        : profile.online ? "在线" : "未确认在线";
       return [{ ...profile, ip, codes, provider: provider || "未知", asn: asn || "—", location, carrier: carriers[line], region: codes.join("、"),
         node, status, time: Date.parse(profile.measured_at) }];
     });
@@ -225,7 +225,7 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
             {filterSelect("provider", "服务商", providers)}
             {filterSelect("carrier", "运营商", Object.values(carriers))}
             {published && filterSelect("node", "代理节点", ["已使用", "未使用"])}
-            {filterSelect("status", "状态", ["在线", "未确认在线", "未验证 HTTP 204", "档案过期", "待复测"])}
+            {filterSelect("status", "状态", ["在线", "未确认在线", "未验证 HTTP 204", "待复测"])}
             {filterSelect("download", "测速情况", ["有下载样本", "无下载样本"])}
             {filterSelect("region", "入选地区", ["未入选", ...regions.map(([code]) => code)])}
             <Button variant="outline" onClick={() => { setSearch(""); setFilters(initialFilters); setSort(undefined); setPage(1); }}>重置</Button>
@@ -249,7 +249,7 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
               </ul>
             </details>
           ) : <p className="text-sm text-muted-foreground">暂无优选订阅核验记录，代理节点使用情况未知。</p>}
-          <p className="text-sm text-muted-foreground">按入口 IP 和运营商分别建档。五轮中至少三轮配对成功即建档，下载测速随后独立进行。在线状态取自近期 Ping。点击 IP 可在可用池搜索。</p>
+          <p className="text-sm text-muted-foreground">按入口 IP 和运营商分别建档。五轮中至少三轮配对成功即建档，下载测速随后独立进行。延迟档案长期保留，在线状态由服务器连通性检查确定。点击 IP 可在可用池搜索。</p>
           <div className="overflow-hidden rounded-xl border bg-white">
             <Table aria-label="质量档案" className="tabular-nums">
               <TableHeader className="bg-slate-50">
@@ -313,7 +313,7 @@ function Routes({ protocol, profiles, initialIP }: { protocol: string; profiles:
       ) : (
         <>
           <p className="text-sm leading-6 text-muted-foreground">
-            每地区按运营商各选一条。只使用 24 小时内验证过 HTTP 204 的在线档案，兼顾 URLTest、Ping、两者差值和五轮成功率。点击 IP 可在可用池搜索。
+            每地区按运营商各选一条。只使用 服务器确认在线且已验证 HTTP 204 的档案，兼顾 URLTest、Ping、两者差值和五轮成功率。点击 IP 可在可用池搜索。
           </p>
           <div className="overflow-hidden rounded-xl border bg-white text-sm">
             <div className="hidden grid-cols-[1fr_2fr_2fr] gap-4 bg-slate-50 px-5 py-3 font-medium md:grid">

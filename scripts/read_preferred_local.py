@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 def attach_quality(data):
-    # measured_at is a probe observation, not the time the API was queried.
+    # Confirm changes on independent server checks. Older APIs only expose the probe time.
     countries = data["countries"]
     quality = data.get("quality") or {}
     if not isinstance(quality, dict):
@@ -24,7 +24,7 @@ def attach_quality(data):
             by_carrier = quality.get(ranked[0])
             profile = by_carrier.get(carrier, {}) if isinstance(by_carrier, dict) else {}
             if isinstance(profile, dict) and all(profile.get(key) is True for key in ("online", "fresh", "http_204_verified")):
-                group[carrier + "_measured_at"] = profile.get("measured_at")
+                group[carrier + "_measured_at"] = profile.get("server_checked_at", profile.get("measured_at"))
     return countries
 
 
@@ -54,9 +54,11 @@ def read_local(protocol):
 
 
 def home_rankings():
-    with socket.create_connection(("100.64.0.2", 28199), timeout=5) as connection:
-        with connection.makefile("rb") as stream:
+    with socket.create_connection(("100.64.0.2", 28199), timeout=5) as connection, connection.makefile("rb") as stream:
+        try:
             result = json.loads(stream.read(65536))
+        except json.JSONDecodeError as error:
+            raise ValueError("invalid home snapshot") from error
     if not isinstance(result, dict):
         raise ValueError("invalid home snapshot")
     return result

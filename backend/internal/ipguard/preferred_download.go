@@ -298,7 +298,7 @@ func (a *app) claimPreferredDownloadWithPairs(w http.ResponseWriter, r *http.Req
  LEFT JOIN ip_location_overrides o ON o.ip=s.ip
  LEFT JOIN dns_ip_locations l ON l.ip=s.ip AND l.policy_version=3
  WHERE q.probe_id=$6 AND q.protocol=$3 AND q.paired>=4 AND `+qualityVerifiedSQL+`
- AND q.measured_at>now()-`+qualityFreshFor+` AND s.country=coalesce(o.country,l.country,s.country)
+ AND q.ip IN (`+preferredLiveIPsSQL+`) AND s.country=coalesce(o.country,l.country,s.country)
  AND NOT EXISTS(SELECT FROM ip_blacklist b WHERE b.ip=s.ip)
 ), normal_choice AS (
  SELECT incumbent.country,incumbent.node_hash,incumbent.share_uri,incumbent.ip AS a,challenger.ip AS b

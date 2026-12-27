@@ -67,6 +67,13 @@ class PreferredTest(unittest.TestCase):
         _, entries = sync.rewrite(first, "JP", self.countries, {"1.1.1.1"}, {}, 1060)
         self.assertEqual(entries["vless"]["telecom"], ("9.9.9.9", "JP"))
 
+    def test_old_profile_uses_the_server_check_for_confirmation(self):
+        for consumer in (reader, sync):
+            profile = {"online": True, "fresh": True, "http_204_verified": True,
+                       "measured_at": "2026-10-01T00:00:00Z", "server_checked_at": "2026-12-17T00:00:00Z"}
+            data = {"countries": {"JP": {"telecom": ["1.1.1.1"]}}, "quality": {"1.1.1.1": {"telecom": profile}}}
+            self.assertEqual(consumer.attach_quality(data)["JP"]["telecom_measured_at"], profile["server_checked_at"])
+
     def test_legacy_or_unconfirmed_profiles_have_no_confirmation_timestamp(self):
         for consumer in (reader, sync):
             result = consumer.attach_quality({"countries": {"JP": {"telecom": ["1.1.1.1"]}},

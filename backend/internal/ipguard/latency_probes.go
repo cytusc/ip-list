@@ -413,7 +413,9 @@ RETURNING interval_seconds,timeout_ms,concurrency,interface_name,mode,tcp_port`,
 	}
 	rows, err := a.db.Query(r.Context(), `SELECT host(p.ip) FROM (`+pool+`) p
 WHERE NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=p.ip)
-GROUP BY p.ip ORDER BY p.ip`)
+AND ($2 OR NOT EXISTS (
+ SELECT FROM route_quality q WHERE q.probe_id=$1 AND q.ip=p.ip AND `+qualityVerifiedSQL+`))
+GROUP BY p.ip ORDER BY p.ip`, id, cloudSpeedOnly || mode != "icmp")
 	if err != nil {
 		dbError(w, err)
 		return

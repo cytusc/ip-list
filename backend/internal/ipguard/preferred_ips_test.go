@@ -306,6 +306,7 @@ func TestPreferredWorkflow(t *testing.T) {
 	}
 	call("results", tokens[0], URLTestReport{legacy.Batch, []URLTestSample{{"192.0.2.1", 20, 50, nil}}}, 200)
 	exec(`INSERT INTO available_ip_snapshot(ip,country) VALUES ('192.0.2.2','HK'),('192.0.2.3','HK'),('192.0.2.4','HK'),('192.0.2.5','HK')`)
+	verifyPreferredPool(t, app)
 	if err := json.Unmarshal([]byte(call("claim?quality=entry&speed=only", tokens[0], nil, 200)), &reused); err != nil || len(reused.Targets) != 0 {
 		t.Fatal(err, reused)
 	}
@@ -344,10 +345,11 @@ func TestPreferredWorkflow(t *testing.T) {
 		var response struct {
 			Quality map[string]map[string]struct {
 				qualitySummary
-				Online   bool
-				Fresh    bool
-				Verified bool    `json:"http_204_verified"`
-				Success  float64 `json:"success_rate"`
+				Online          bool
+				Fresh           bool
+				ServerCheckedAt *string `json:"server_checked_at"`
+				Verified        bool    `json:"http_204_verified"`
+				Success         float64 `json:"success_rate"`
 			}
 		}
 		if err := json.Unmarshal([]byte(got), &response); err != nil {
@@ -355,6 +357,7 @@ func TestPreferredWorkflow(t *testing.T) {
 		}
 		profile := response.Quality["192.0.2.1"]["telecom"]
 		if profile.Online != online || profile.Fresh != fresh || profile.Verified != verified ||
+			(profile.ServerCheckedAt != nil) != online ||
 			profile.Success != 0.8 || profile.Ping95 != 40 || profile.URL95 != 50 || profile.Gap95 != 30 || profile.Ping50 != 27.5 || profile.Speed != 6 ||
 			strings.Contains(got, `"telecom":["192.0.2.1"]`) != eligible {
 			t.Fatal(got)
@@ -363,7 +366,7 @@ func TestPreferredWorkflow(t *testing.T) {
 	exec(`UPDATE latency_probes SET last_seen=now(); INSERT INTO latency_probe_results(probe_id,ip,success,checked_at) SELECT id,'192.0.2.1',true,now() FROM latency_probes WHERE name='SECONDARY'`)
 	check(true, false, true, false)
 	exec(`UPDATE route_quality SET measured_at=now()-interval '30 days'; UPDATE urltest_results SET assigned_at=now()-interval '2 days' WHERE ip='192.0.2.1'`)
-	check(true, false, false, false)
+	check(true, false, true, false)
 	claim(tokens[0], 0)
 	for _, valid := range []bool{false, true} {
 		if err := json.Unmarshal([]byte(call("claim?quality=entry", tokens[0], nil, 200)), &entryTask); err != nil || len(entryTask.Targets) != 1 || !entryTask.Targets[0].Quality {
@@ -381,7 +384,7 @@ func TestPreferredWorkflow(t *testing.T) {
 				t.Fatal("zero pairs retried too early", err, retry)
 			}
 		}
-		check(true, valid, valid, valid)
+		check(true, valid, true, valid)
 		exec(`UPDATE urltest_results SET assigned_at=now()-interval '2 days' WHERE ip='192.0.2.1'`)
 	}
 	var pending bool
@@ -429,7 +432,19 @@ func TestPreferredWorkflow(t *testing.T) {
 		t.Fatal(err, ok, before, after)
 	}
 	exec(`INSERT INTO latency_probe_results(probe_id,ip,success,checked_at) SELECT id,'192.0.2.1',false,now() FROM latency_probes WHERE name='SECONDARY'`)
+	check(true, true, true, true)
+	exec(`UPDATE route_quality SET measured_at=now()-interval '30 days',http_204_at=now()-interval '30 days';
+ DELETE FROM latency_probe_results; UPDATE latency_probes SET last_seen=now()-interval '1 day'`)
+	check(true, true, true, true)
+	speedClaim("", 0)
+	exec(`UPDATE node_ip_health SET status='failed' WHERE ip='192.0.2.1'`)
 	check(false, false, true, true)
+	exec(`UPDATE node_ip_health SET status='passed',checked_at=now()-interval '16 minutes' WHERE ip='192.0.2.1';
+ UPDATE ip_health_recovery SET checked_at=now()-interval '16 minutes' WHERE ip='192.0.2.1'`)
+	check(false, false, true, true)
+	verifyPoolFixture(t, app.db)
+	check(true, true, true, true)
+	speedClaim("", 0)
 	exec(`UPDATE node_test_samples SET share_uri=share_uri||'&serviceName=new' WHERE name='hk'`)
 	if got := call("?country=HK", "", nil, 200); strings.Contains(got, "192.0.2.1") {
 		t.Fatal(got)
@@ -445,6 +460,7 @@ func TestPreferredWorkflow(t *testing.T) {
  FROM (SELECT * FROM urltest_results WHERE ip='192.0.2.1' LIMIT 1) u
  CROSS JOIN available_ip_snapshot s WHERE s.ip IN ('192.0.2.13','192.0.2.14');
  UPDATE available_ip_snapshot SET provider='DMIT',asn='AS906' WHERE ip='192.0.2.13'`)
+	verifyPreferredPool(t, app)
 	app.publishedNodesPath = filepath.Join(t.TempDir(), "nodes.json")
 	nodes := map[string]map[string]string{}
 	for _, code := range []string{"HK", "JP", "SG", "GB", "US"} {
@@ -494,9 +510,14 @@ func TestPreferredWorkflow(t *testing.T) {
 	}
 	missed := URLTestSample{IP: second.Targets[0].IP, Quality: &QualityMeasurements{Pairs: make([]QualityPair, 5)}}
 	call("results?quality=pool", tokens[0], URLTestReport{second.Batch, []URLTestSample{missed}}, 200)
+	// Only the ordinary result is online. It cannot substitute for a verified profile.
+	exec(`UPDATE node_ip_health SET status='failed' WHERE ip<>'192.0.2.13'`)
 	if got := call("?country=HK", "", nil, 200); !strings.Contains(got, `"telecom":[]`) {
 		t.Fatal("ordinary delay must not replace missing 204 evidence", got)
 	}
+	poolClaim("", 0)
+	poolClaim("&speed=only", 0)
+	verifyPoolFixture(t, app.db)
 	poolClaim("", 0)
 	failure := URLTestSample{IP: download.Targets[0].IP, Quality: &QualityMeasurements{SpeedOnly: true, Speeds: []float64{0, 0, 0}}}
 	call("results?quality=pool&speed=only", tokens[0], URLTestReport{download.Batch, []URLTestSample{failure}}, 200)
@@ -569,7 +590,21 @@ func TestPreferredScoreBalancesLatencyGapAndFailures(t *testing.T) {
 	}
 }
 
-func TestPreferredRenewalShortlistBound(t *testing.T) {
+func verifyPreferredPool(t *testing.T, a *app) {
+	t.Helper()
+	if _, err := a.db.Exec(context.Background(), `INSERT INTO nodes(name,address,port,share_uri)
+ SELECT 'preferred-fixture','fixture.invalid',443,'vless://test@fixture.invalid:443?security=tls&type=grpc'
+ WHERE NOT EXISTS(SELECT FROM nodes WHERE name='preferred-fixture');
+ INSERT INTO node_ip_pool(protocol,ip,available,delay_ms,checked_at,config_hash,certificate)
+ SELECT 'grpc',s.ip,true,20,now(),md5(n.share_uri),'{"status":"passed"}'
+ FROM available_ip_snapshot s CROSS JOIN nodes n WHERE n.name='preferred-fixture'
+ ON CONFLICT(protocol,ip) DO NOTHING`); err != nil {
+		t.Fatal(err)
+	}
+	verifyPoolFixture(t, a.db)
+}
+
+func TestPreferredProfilesSkipRepeatMeasurements(t *testing.T) {
 	app := paginationApp(t)
 	ctx := context.Background()
 	token := strings.Repeat("x", 40)
@@ -595,14 +630,15 @@ func TestPreferredRenewalShortlistBound(t *testing.T) {
  WHERE p.name='SECONDARY'`); err != nil {
 		t.Fatal(err)
 	}
+	verifyPreferredPool(t, app)
 	app.publishedNodesPath = filepath.Join(t.TempDir(), "published.json")
 	if err := os.WriteFile(app.publishedNodesPath, []byte(`{"verified_at":"2026-12-14T08:00:00Z","nodes":{"vless":{"HK":{"telecom":"203.0.114.10"}}}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	claim := func(n int) []URLTestTarget {
+	claimFor := func(line, protocol string, n int) []URLTestTarget {
 		t.Helper()
-		req := httptest.NewRequest("POST", "/probe-agent/urltest/claim?quality=pool", nil)
-		req.Header.Set("Authorization", "Bearer "+token+"SECONDARY")
+		req := httptest.NewRequest("POST", "/probe-agent/urltest/claim?quality=pool&protocol="+protocol, nil)
+		req.Header.Set("Authorization", "Bearer "+token+line)
 		w := httptest.NewRecorder()
 		app.InternalHandler().ServeHTTP(w, req)
 		var task URLTestTask
@@ -611,6 +647,28 @@ func TestPreferredRenewalShortlistBound(t *testing.T) {
 		}
 		return task.Targets
 	}
+	claim := func(n int) []URLTestTarget { return claimFor("SECONDARY", "vless", n) }
+	t.Setenv("URLTEST_VMESS_NODES", `{"HK":"`+vmessFixture("hk.example.org")+`"}`)
+	claimFor("SECONDARY", "vmess", 4)
+	claimFor("PRIMARY", "vless", 4)
+	for _, policy := range []string{"0", "1"} {
+		t.Setenv("PREFERRED_POLICY_V2", policy)
+		claim(0)
+	}
+	for _, line := range []string{"SECONDARY", "PRIMARY"} {
+		req := httptest.NewRequest("GET", "/probe-agent/targets", nil)
+		req.Header.Set("Authorization", "Bearer "+token+line)
+		w := httptest.NewRecorder()
+		app.InternalHandler().ServeHTTP(w, req)
+		var response struct{ IPs []string }
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || response.IPs == nil ||
+			(line == "SECONDARY" && len(response.IPs) != 0) || (line == "PRIMARY" && len(response.IPs) != 12) {
+			t.Fatal(line, w.Code, w.Body.String())
+		}
+	}
+	if _, err := app.db.Exec(ctx, `UPDATE route_quality SET http_204_at=NULL WHERE ip IN ('203.0.114.10','203.0.114.1','203.0.114.2','203.0.114.3')`); err != nil {
+		t.Fatal(err)
+	}
 	targets := claim(4)
 	for i, ip := range []string{"203.0.114.10", "203.0.114.1", "203.0.114.2", "203.0.114.3"} {
 		if targets[i].IP != ip || !targets[i].Quality {
@@ -618,9 +676,12 @@ func TestPreferredRenewalShortlistBound(t *testing.T) {
 		}
 	}
 	claim(0)
-	if _, err := app.db.Exec(ctx, `UPDATE route_quality SET recheck_requested=true WHERE ip='203.0.114.12'`); err != nil {
+	if _, err := app.db.Exec(ctx, `UPDATE route_quality SET recheck_requested=true WHERE ip='203.0.114.12';
+ UPDATE node_ip_health SET status='failed' WHERE ip='203.0.114.12'`); err != nil {
 		t.Fatal(err)
 	}
+	claim(0)
+	verifyPoolFixture(t, app.db)
 	if targets := claim(1); targets[0].IP != "203.0.114.12" {
 		t.Fatal(targets)
 	}

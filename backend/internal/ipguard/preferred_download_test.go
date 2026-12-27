@@ -97,6 +97,7 @@ func TestPreferredDownloadAPI(t *testing.T) {
 	if _, err := a.db.Exec(ctx, `INSERT INTO available_ip_snapshot(ip,country) VALUES('1.1.1.1','HK'),('8.8.8.8','HK')`); err != nil {
 		t.Fatal(err)
 	}
+	verifyPreferredPool(t, a)
 	if _, err := a.db.Exec(ctx, `INSERT INTO route_quality(probe_id,ip,protocol,node_hash,measured_at,http_204_at,paired,
  ping_p50_ms,ping_p95_ms,urltest_p50_ms,urltest_p95_ms,gap_p50_ms,gap_p95_ms,downloads)
  SELECT $1,ip,'vmess',encode(sha256(convert_to($2,'UTF8')),'hex'),now(),now(),5,30,32,110,120,80,90,0 FROM available_ip_snapshot`,

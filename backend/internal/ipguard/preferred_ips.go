@@ -118,7 +118,7 @@ const preferredNodesSQL = `SELECT DISTINCT ON (c.key) c.key AS country,n.share_u
  WHERE n.share_uri LIKE 'vless://%' AND substring(n.share_uri FROM '[?&]type=([^&#]+)')='grpc'
  ORDER BY c.key,n.config_hash`
 
-const qualityFreshFor = "interval '24 hours'"
+const preferredLiveIPsSQL = `SELECT ip FROM current_node_ip_pool WHERE protocol='grpc' AND available`
 const qualityScoreSQL = "q.urltest_p95_ms+q.gap_p95_ms+q.ping_p95_ms/4+100*(5-q.paired)"
 
 // An older worker may update measured_at, but cannot give that new sample 204 evidence.
@@ -156,7 +156,7 @@ func (a *app) claimSpeed(r *http.Request, cfg preferredConfig, id, entry string)
  WHERE p.id=$2 AND p.enabled AND u.probe_id=p.id AND ($3='' OR u.ip=NULLIF($3,'')::inet) AND s.ip=u.ip AND s.country=u.country
  AND (u.country,u.node_hash)=(n.country,n.node_hash)
  AND (q.probe_id,q.protocol,q.ip,q.node_hash)=(p.id,$4,u.ip,u.node_hash)
- AND `+qualityVerifiedSQL+` AND q.measured_at>now()-`+qualityFreshFor+`
+ AND `+qualityVerifiedSQL+` AND q.ip IN (`+preferredLiveIPsSQL+`)
  AND NOT EXISTS(SELECT FROM preferred_download_trials WHERE
    completed_at IS NULL AND leased_at>now()-interval '3 minutes'
    OR stopped_for_limit AND leased_at>now()-interval '30 minutes')
@@ -229,17 +229,6 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
 	rows, err := a.db.Query(r.Context(), `
  WITH templates AS MATERIALIZED (`+cfg.templates+`), job AS (
  SELECT gen_random_uuid() AS batch,interface_name FROM latency_probes WHERE id=$2 AND enabled
- ), renewal_shortlist AS MATERIALIZED (
- SELECT ip FROM (
-  SELECT s.ip,row_number() OVER(PARTITION BY s.country ORDER BY `+qualityVerifiedSQL+` DESC,CASE WHEN $8 THEN q.paired ELSE 0 END DESC,
-     CASE WHEN $8 THEN `+qualityScoreV2SQL+` ELSE `+qualityScoreSQL+` END,s.ip) AS rank
-  FROM available_ip_snapshot s JOIN templates n ON n.country=s.country
-  JOIN route_quality q ON q.probe_id=$2 AND q.protocol=$3 AND q.ip=s.ip AND q.node_hash=n.node_hash
-  LEFT JOIN ip_location_overrides o ON o.ip=s.ip
-  LEFT JOIN dns_ip_locations l ON l.ip=s.ip AND l.policy_version=3
-  WHERE $6 AND s.country=COALESCE(o.country,l.country,s.country)
-    AND NOT EXISTS(SELECT 1 FROM ip_blacklist b WHERE b.ip=s.ip)
- ) ranked WHERE rank<=3 ORDER BY rank,ip LIMIT 15
  ), candidates AS (
  SELECT s.ip,s.country,n.node_hash,u.xmin AS version FROM available_ip_snapshot s JOIN templates n ON n.country=s.country
  LEFT JOIN `+cfg.table+` u ON u.probe_id=$2 AND u.ip=s.ip
@@ -247,23 +236,14 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
  AND (NOT $6 OR (masklen(s.ip)=32 AND NOT (s.ip <<= ANY(ARRAY['0.0.0.0/8','10.0.0.0/8','127.0.0.0/8','169.254.0.0/16',
  '172.16.0.0/12','192.168.0.0/16','224.0.0.0/3']::inet[]))))
  AND NOT EXISTS(SELECT 1 FROM route_quality q WHERE q.probe_id=$2 AND q.protocol=$3 AND q.ip=s.ip AND q.node_hash=n.node_hash
- AND NOT (
-     (($6 OR s.ip IS NOT DISTINCT FROM NULLIF($5,'')::inet) AND q.recheck_requested)
-     OR ((s.ip IS NOT DISTINCT FROM NULLIF($5,'')::inet
-          OR ($6 AND (s.ip=ANY($7::text[]::inet[]) OR s.ip IN (SELECT ip FROM renewal_shortlist))))
-         AND (NOT `+qualityVerifiedSQL+` OR q.measured_at<=now()-`+qualityFreshFor+`
-               OR ($8 AND (q.measured_at<=now()-interval '2 hours'
-                 OR u.last_quality_attempt @> '{"proxy_failures":1}'
-                 AND (u.last_quality_attempt->>'proxy_failed_at')::timestamptz
-                   > greatest(q.measured_at,now()-interval '2 hours')))))
- ))
+ AND (NOT ($6 OR s.ip IS NOT DISTINCT FROM NULLIF($5,'')::inet)
+      OR (`+qualityVerifiedSQL+` AND NOT q.recheck_requested)))
+ AND (NOT ($6 OR s.ip IS NOT DISTINCT FROM NULLIF($5,'')::inet)
+      OR s.ip IN (`+preferredLiveIPsSQL+`))
  AND (u.assigned_at IS NULL OR (u.country,u.node_hash) IS DISTINCT FROM (s.country,n.node_hash)
       OR ((u.batch IS NULL OR u.assigned_at < now()-interval '3 minutes') AND CASE
           WHEN u.measured_at IS NULL OR u.last_quality_attempt ? 'paired' THEN u.batch IS NOT NULL OR u.assigned_at < now()-CASE
-              WHEN $8 AND u.last_quality_attempt @> '{"proxy_failures":1,"http_204_verified":true}'
-                    AND (s.ip=ANY($7::text[]::inet[]) OR s.ip IN (SELECT ip FROM renewal_shortlist))
-                    THEN interval '30 minutes'
-               WHEN u.last_quality_attempt @> '{"paired":0,"failures":{"probe":0}}' THEN interval '6 hours'
+              WHEN u.last_quality_attempt @> '{"paired":0,"failures":{"probe":0}}' THEN interval '6 hours'
               ELSE interval '30 minutes' END
           WHEN $6 OR s.ip=NULLIF($5,'')::inet THEN true
           ELSE u.measured_at < now()-CASE WHEN u.ping_ms>0 AND u.urltest_ms>0 THEN interval '20 hours' ELSE interval '6 hours' END
@@ -282,7 +262,7 @@ func (a *app) claimURLTest(w http.ResponseWriter, r *http.Request) {
  )
  SELECT j.batch::text,j.interface_name,host(c.ip),n.share_uri FROM claimed c
  JOIN job j ON j.batch=c.batch JOIN templates n ON n.country=c.country
- ORDER BY (c.ip=ANY($7::text[]::inet[])) DESC, c.ip`, cfg.nodes, id, cfg.protocol, limit, entry, pool, priority, preferredPolicyV2Enabled())
+ ORDER BY (c.ip=ANY($7::text[]::inet[])) DESC, c.ip`, cfg.nodes, id, cfg.protocol, limit, entry, pool, priority)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -379,7 +359,7 @@ func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
 	result, err := a.db.Exec(r.Context(), `
  WITH samples AS (SELECT * FROM jsonb_to_recordset($3::jsonb) AS x(ip inet,ping_ms float8,urltest_ms int,node_hash text,failures jsonb,speed_only bool,attempts jsonb,http_204_verified bool,
  paired int,ping_p50_ms float8,ping_p95_ms float8,urltest_p50_ms float8,urltest_p95_ms float8,gap_p50_ms float8,gap_p95_ms float8,downloads int,speed_mib_s float8)),
- matched AS (SELECT x.*,u.last_quality_attempt AS prior_quality FROM `+cfg.table+` u JOIN samples x ON u.ip=x.ip
+ matched AS (SELECT x.* FROM `+cfg.table+` u JOIN samples x ON u.ip=x.ip
  WHERE u.probe_id=$1 AND u.batch=$2 AND (x.node_hash IS NULL OR x.node_hash=u.node_hash)
  AND x.speed_only=coalesce(u.last_quality_attempt ? 'speed_only',false)
  AND (x.node_hash IS NULL OR (EXISTS(SELECT FROM available_ip_snapshot s WHERE s.ip=u.ip AND s.country=u.country)
@@ -404,11 +384,7 @@ func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
  speed_mib_s=coalesce(excluded.speed_mib_s,route_quality.speed_mib_s)
  WHERE (excluded.http_204_at IS NOT NULL OR route_quality.http_204_at IS DISTINCT FROM route_quality.measured_at)
  AND (route_quality.recheck_requested OR
-      excluded.http_204_at IS NOT NULL AND
-      (route_quality.http_204_at IS DISTINCT FROM route_quality.measured_at OR route_quality.measured_at<=now()-`+qualityFreshFor+`
-        OR ($6 AND (route_quality.measured_at<=now()-interval '2 hours'
-             OR EXISTS(SELECT FROM matched last WHERE last.ip=excluded.ip
-               AND (last.prior_quality->>'proxy_failed_at')::timestamptz>route_quality.measured_at))))))
+      excluded.http_204_at IS NOT NULL AND route_quality.http_204_at IS DISTINCT FROM route_quality.measured_at))
  UPDATE `+cfg.table+` u SET batch=NULL,measured_at=CASE WHEN m.node_hash IS NULL THEN now() WHEN m.paired<3 THEN u.measured_at END,
  last_quality_attempt=CASE WHEN m.speed_only THEN u.last_quality_attempt || jsonb_build_object(
  'speed_reported_at',now(),'downloads',m.downloads,'attempts',m.attempts)
@@ -427,7 +403,7 @@ func (a *app) reportURLTest(w http.ResponseWriter, r *http.Request) {
  urltest_ms=CASE WHEN m.node_hash IS NULL THEN m.urltest_ms WHEN m.paired<3 THEN u.urltest_ms END
  FROM matched m WHERE u.probe_id=$1 AND u.ip=m.ip AND u.batch=$2
  AND (NOT m.speed_only OR EXISTS(SELECT FROM filled WHERE ip=m.ip))
- AND (SELECT count(*) FROM matched)=$4`, id, report.Batch, values, len(values), cfg.protocol, pool && preferredPolicyV2Enabled())
+ AND (SELECT count(*) FROM matched)=$4`, id, report.Batch, values, len(values), cfg.protocol)
 	if err != nil {
 		dbError(w, err)
 		return
@@ -554,11 +530,9 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
 	rows, err := a.db.Query(r.Context(), `
  WITH templates AS (`+cfg.templates+`), profiles AS MATERIALIZED (
  SELECT n.country,q.*,`+qualityVerifiedSQL+` AS http_204_verified,
- q.measured_at>now()-`+qualityFreshFor+` AS fresh,`+qualityScoreSQL+` AS score,`+qualityScoreV2SQL+` AS latency_v2
+ true AS fresh,`+qualityScoreSQL+` AS score,`+qualityScoreV2SQL+` AS latency_v2
  FROM route_quality q JOIN templates n ON n.node_hash=q.node_hash
  WHERE q.probe_id IN ($2::uuid,$3::uuid) AND q.protocol=$4
- ), live AS (
- SELECT * FROM ping_tier_samples(coalesce($3::uuid::text,''),$2::uuid::text,ARRAY(SELECT ip FROM profiles),'[]'::jsonb)
  ), downloads AS MATERIALIZED (
  SELECT DISTINCT ON (d.probe_id,d.country,d.node_hash) d.*
  FROM preferred_download_trials d
@@ -566,11 +540,10 @@ func (a *app) preferredIPs(w http.ResponseWriter, r *http.Request) {
  AND d.completed_at>now()-interval '6 hours'
  ORDER BY d.probe_id,d.country,d.node_hash,d.completed_at DESC
  ), results AS (
- SELECT q.*,
- coalesce(CASE WHEN q.probe_id=$2::uuid THEN l.telecom_ok ELSE l.unicom_ok END,false) AS online
- FROM profiles q LEFT JOIN live l ON l.ip=q.ip
+ SELECT q.*,h.checked_at IS NOT NULL AS online,h.checked_at AS server_checked_at
+ FROM profiles q LEFT JOIN node_ip_health h ON h.ip=q.ip AND h.ip IN (`+preferredLiveIPsSQL+`)
  )
- SELECT u.country,u.probe_id::text,host(u.ip),u.score,u.online AND u.fresh AND u.http_204_verified,
+ SELECT u.country,u.probe_id::text,host(u.ip),u.score,u.online AND u.http_204_verified,
  (to_jsonb(u)-ARRAY['probe_id','ip','node_hash','country','protocol','http_204_at','score']) ||
  jsonb_build_object('success_rate',u.paired/5.0,'download_success_rate',u.downloads/3.0),
  u.paired,u.latency_v2,CASE WHEN (attempt.last_quality_attempt->>'proxy_failed_at')::timestamptz

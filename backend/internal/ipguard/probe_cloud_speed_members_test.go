@@ -63,6 +63,7 @@ INSERT INTO available_ip_speed_tests(ip,measurement_engine,success,checked_at,sp
 ('198.18.92.9','sing-box',true,now(),50);`); err != nil {
 		t.Fatal(err)
 	}
+	verifyPreferredPool(t, a)
 	hit := func(method, url, token, body string, status int) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, url, strings.NewReader(body))
