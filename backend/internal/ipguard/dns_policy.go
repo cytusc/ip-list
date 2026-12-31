@@ -159,6 +159,7 @@ type nodeHealthAttempt struct {
 }
 
 type dnsCandidate struct {
+	websiteProbeID  string              // set only by fresh HTTPS validation from the explicitly selected website probe
 	explicitFailure bool                // current blacklist or verified TLS failure; never inferred from a missing candidate
 	Line            string              `json:"line,omitempty"`
 	HealthAttempts  []nodeHealthAttempt `json:"health_attempts,omitempty"`

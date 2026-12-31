@@ -269,6 +269,9 @@ func dnsBuildHuaweiPlan(c dnsConfig, candidates []dnsCandidate, remote []dnsRemo
 				key := dnsRecordKey(record.Name, record.Type)
 				if replacement, ok := localT1[key]; ok && record.Line == line && len(lineDesired[key].Desired) == 0 {
 					replacement.Reason = "本运营商暂无合格 T2，使用已通过代理检测的 T1 兜底"
+					if dnsWebsiteProbeID() != "" && record.Name == "url."+c.Domain {
+						replacement.Reason = "使用指定网站探针已验证的 HTTPS 入口"
+					}
 					lineDesired[key] = replacement
 				}
 			}

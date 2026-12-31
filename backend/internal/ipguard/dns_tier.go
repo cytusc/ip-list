@@ -15,7 +15,13 @@ import (
 
 func dnsAdmitHuaweiRoutes(ctx context.Context, candidates []dnsCandidate) error {
 	var targets []string
-	for _, item := range candidates {
+	for index := range candidates {
+		item := &candidates[index]
+		item.Line = ""
+		if dnsIndependentWebsiteCandidate(*item) {
+			item.Line = "default_view"
+			continue
+		}
 		if ip, err := netip.ParseAddr(item.IP); err == nil && ip.Is4() && item.needsDNSMeasurements() {
 			targets = append(targets, item.IP)
 		}
@@ -30,7 +36,9 @@ func dnsAdmitHuaweiRoutes(ctx context.Context, candidates []dnsCandidate) error 
 	err := dnsControlQuery(ctx, "/internal/dns-routes", targets, &routes)
 	for index := range candidates {
 		item := &candidates[index]
-		item.Line = ""
+		if dnsIndependentWebsiteCandidate(*item) {
+			continue
+		}
 		if !item.needsDNSMeasurements() {
 			continue
 		}
@@ -47,7 +55,7 @@ func dnsAdmitHuaweiRoutes(ctx context.Context, candidates []dnsCandidate) error 
 func dnsAdmitT1(ctx context.Context, candidates []dnsCandidate) error {
 	var targets []string
 	for _, item := range candidates {
-		if ip, err := netip.ParseAddr(item.IP); err == nil && ip.Is4() && item.State == "healthy" {
+		if ip, err := netip.ParseAddr(item.IP); err == nil && ip.Is4() && item.State == "healthy" && !dnsIndependentWebsiteCandidate(item) {
 			targets = append(targets, item.IP)
 		}
 	}
@@ -59,7 +67,7 @@ func dnsAdmitT1(ctx context.Context, candidates []dnsCandidate) error {
 	websiteT1 := false
 	var websites []string
 	for _, item := range candidates {
-		if dnsWebsiteTierCandidate(item) {
+		if dnsWebsiteTierCandidate(item) && !dnsIndependentWebsiteCandidate(item) {
 			websites = append(websites, item.IP)
 			websiteT1 = websiteT1 || eligible[item.IP]
 		}
@@ -74,6 +82,9 @@ func dnsAdmitT1(ctx context.Context, candidates []dnsCandidate) error {
 	}
 	for index := range candidates {
 		item := &candidates[index]
+		if dnsIndependentWebsiteCandidate(*item) {
+			continue
+		}
 		if err == nil && !websiteT1 && dnsWebsiteTierCandidate(*item) {
 			sample := fallback[item.IP]
 			delay, source := sample.Unicom, "家里云联通"
@@ -92,6 +103,12 @@ func dnsAdmitT1(ctx context.Context, candidates []dnsCandidate) error {
 		}
 	}
 	return err
+}
+
+func dnsIndependentWebsiteCandidate(item dnsCandidate) bool {
+	probeID := dnsWebsiteProbeID()
+	return probeID != "" && item.websiteProbeID == probeID && item.HTTPSURL != "" &&
+		dnsWebsiteTierCandidate(item) && dnsValidProbeDelay(&item.Delay)
 }
 
 func dnsWebsiteTierCandidate(item dnsCandidate) bool {
